@@ -1,70 +1,51 @@
-# Frontend Build Instructions / 前端构建说明 / フロントエンド構築手順
+# public / defaultTheme
+
+## 中文（默认）
+
+### 项目介绍
+
+该目录用于存放 wait-monitor 服务端提供的静态资源，尤其是默认前端主题文件（`defaultTheme`）。
+
+### 部署教程
+
+1. 在前端仓库构建产物：
+
+```bash
+cd /path/to/wait-web
+npm install
+npm run build
+```
+
+2. 将前端构建结果复制到后端：
+
+```bash
+cp -r dist /path/to/wait-main/public/defaultTheme
+```
+
+3. 确保 `public/defaultTheme/dist/index.html` 存在后，重启后端服务。
+
+---
 
 ## English
 
-### Frontend Repository
+### Project Introduction
 
-- **Frontend project repository**: https://github.com/wait/wait-web
+This directory stores static assets served by wait-monitor, especially the default frontend theme (`defaultTheme`).
 
-### Build Requirements
+### Deployment Guide
 
-1. Clone the frontend repository and build the static files
-2. Copy the generated static files to the `defaultTheme` folder in the wait backend project root directory
-3. Ensure the `defaultTheme/dist` folder contains `index.html`
-
-### Important Note
-
-⚠️ **The projects under Akizon77's personal repository are no longer maintained. Please use the projects under the organization (wait).**
-
----
-
-## 中文
-
-### 前端项目仓库
-
-- **前端项目地址**: https://github.com/wait/wait-web
-
-### 构建要求
-
-1. 克隆前端仓库并构建静态文件
-2. 将生成的静态文件复制到 wait 后端项目根目录下的 `defaultTheme` 文件夹
-3. 确保 `dist` 文件夹内包含 `index.html`
-
-### 重要提醒
-
-⚠️ **Akizon77 个人仓库的项目已经不再使用，请使用组织（wait）下的项目。**
-
----
-
-## 日本語
-
-### フロントエンドプロジェクトリポジトリ
-
-- **フロントエンドプロジェクトアドレス**: https://github.com/wait/wait-web
-
-### ビルド要件
-
-1. フロントエンドリポジトリをクローンして静的ファイルをビルドする
-2. 生成された静的ファイルを wait バックエンドプロジェクトのルートディレクトリ下の `defaultTheme` フォルダーにコピーする
-3. `dist` フォルダー内に `index.html` が含まれていることを確認する
-
-### 重要な注意事項
-
-⚠️ **Akizon77 の個人リポジトリのプロジェクトは使用されなくなりました。組織（wait）下のプロジェクトを使用してください。**
-
----
-
-## Quick Setup / 快速设置 / クイックセットアップ
+1. Build frontend assets in the web repo:
 
 ```bash
-# Clone frontend repository / 克隆前端仓库 / フロントエンドリポジトリをクローン
-git clone https://github.com/wait/wait-web
-cd wait-web
-
-# Install dependencies and build / 安装依赖并构建 / 依存関係をインストールしてビルド
+cd /path/to/wait-web
 npm install
 npm run build
-
-# Copy dist folder to wait backend project / 将 dist 文件夹复制到 wait 后端项目 / dist フォルダーを wait バックエンドプロジェクトにコピー
-cp -r dist /path/to/wait/public/defaultTheme
 ```
+
+2. Copy the build output to backend:
+
+```bash
+cp -r dist /path/to/wait-main/public/defaultTheme
+```
+
+3. Ensure `public/defaultTheme/dist/index.html` exists, then restart the backend service.

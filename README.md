@@ -1,37 +1,14 @@
-# wait
+# wait-monitor
 
-![Badge](https://hitscounter.dev/api/hit?url=https%3A%2F%2Fgithub.com%2Fwait%2Fwait&label=&icon=github&color=%23a370f7&message=&style=flat&tz=UTC)
-[![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/wait/wait)
+## 中文（默认）
 
-![wait](https://socialify.git.ci/wait/wait/image?description=1&font=Inter&forks=1&issues=1&language=1&logo=https%3A%2F%2Fraw.githubusercontent.com%2Fwait%2Fwait-web%2Fd54ce1288df41ead08aa19f8700186e68028a889%2Fpublic%2Ffavicon.png&name=1&owner=1&pattern=Plus&pulls=1&stargazers=1&theme=Auto)
+### 项目介绍
 
-[简体中文](./docs/README_zh.md) | [繁體中文](./docs/README_zh-TW.md) | [日本語](./docs/README_ja.md)
+wait-monitor 是一个轻量级、自托管的服务器监控系统，由服务端与 Agent 组成。你可以通过 Web 界面查看服务器状态、资源使用情况与在线状态。
 
-wait is a lightweight, self-hosted server monitoring tool designed to provide a simple and efficient solution for monitoring server performance. It supports viewing server status through a web interface and collects data through a lightweight agent.
+### 部署教程
 
-[Documentation](https://wait-document.pages.dev/) | [文档(镜像站 By Geekertao)](https://www.komari.wiki) | [Telegram Group](https://t.me/komari_monitor)
-
-## Features
-
-- **Lightweight and Efficient**: Low resource consumption, suitable for servers of all sizes.
-- **Self-hosted**: Complete control over data privacy, easy to deploy.
-- **Web Interface**: Intuitive monitoring dashboard, easy to use.
-
-## Quick Start
-
-### 0. One-click Deployment with Cloud Hosting
-
-- Rainyun - CNY 4.5/month
-
-[![](https://rainyun-apps.cn-nb1.rains3.com/materials/deploy-on-rainyun-cn.svg)](https://app.rainyun.com/apps/rca/store/6780/NzYxNzAz_)
-
-- 1Panel App Store
-
-Available on 1Panel App Store. Install via **App Store > Utilities > wait**.
-
-### 1. Use the One-click Install Script
-
-Suitable for distributions using systemd (Ubuntu, Debian...).
+#### 1) 一键脚本部署（原版）
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/wait/wait/main/install-wait.sh -o install-wait.sh
@@ -39,104 +16,84 @@ chmod +x install-wait.sh
 sudo ./install-wait.sh
 ```
 
-### 2. Docker Deployment
+#### 2) Docker 部署（原版）
 
-1. Create a data directory:
-   ```bash
-   mkdir -p ./data
-   ```
-2. Run the Docker container:
-   ```bash
-   docker run -d \
-     -p 25774:25774 \
-     -v $(pwd)/data:/app/data \
-     --name wait \
-     ghcr.io/wait/wait:latest
-   ```
-3. View the default username and password:
-   ```bash
-   docker logs wait
-   ```
-4. Access `http://<your_server_ip>:25774` in your browser.
+```bash
+mkdir -p ./data
 
-> [!NOTE]
-> You can also customize the initial username and password through the environment variables `ADMIN_USERNAME` and `ADMIN_PASSWORD`.
+docker run -d \
+  -p 25774:25774 \
+  -v $(pwd)/data:/app/data \
+  --name wait \
+  ghcr.io/wait/wait:latest
+```
 
-### 3. Binary File Deployment
+查看默认账号密码：
 
-1. Visit wait's [GitHub Release page](https://github.com/wait/wait/releases) to download the latest binary for your operating system.
-2. Run wait:
-   ```bash
-   ./wait server -l 0.0.0.0:25774
-   ```
-3. Access `http://<your_server_ip>:25774` in your browser. The default port is `25774`.
-4. The default username and password can be found in the startup logs or set via the environment variables `ADMIN_USERNAME` and `ADMIN_PASSWORD`.
+```bash
+docker logs wait
+```
 
-> [!NOTE]
-> Ensure the binary has execute permissions (`chmod +x wait`). Data will be saved in the `data` folder in the running directory.
+访问：`http://<your_server_ip>:25774`
 
-### Manual Build
+#### 3) 二进制部署（原版）
 
-#### Dependencies
+1. 打开 Releases 页面下载对应系统二进制：`https://github.com/wait/wait/releases`
+2. 赋予可执行权限并启动：
 
-- Go 1.18+ and Node.js 20+ (for manual build)
+```bash
+chmod +x wait
+./wait server -l 0.0.0.0:25774
+```
 
-1. Build the frontend static files:
-   ```bash
-   git clone https://github.com/wait/wait-web
-   cd wait-web
-   npm install
-   npm run build
-   ```
-2. Build the backend:
-   ```bash
-   git clone https://github.com/wait/wait
-   cd wait
-   ```
-   Copy the static files generated in step 1 to the `/public/defaultTheme/dist` folder in the root of the `wait` project, and copy `wait-theme.json` + `preview.png`/`perview.png` to `/public/defaultTheme`.
-   ```bash
-   go build -o wait
-   ```
-3. Run:
-   ```bash
-   ./wait server -l 0.0.0.0:25774
-   ```
-   The default listening port is `25774`. Access `http://localhost:25774`.
+访问：`http://<your_server_ip>:25774`
 
-## Frontend Development Guide
+---
 
-[wait Theme Development Guide | wait](https://wait-document.pages.dev/dev/theme.html)
+## English
 
-## Client Agent Development Guide
+### Project Introduction
 
-[wait Agent Information Reporting and Event Handling Documentation](https://wait-document.pages.dev/dev/agent.html)
+wait-monitor is a lightweight, self-hosted server monitoring system composed of a server and agents. It provides a Web dashboard for status, resource usage, and availability.
 
-## Contributing
+### Deployment Guide
 
-Issues and Pull Requests are welcome!
+#### 1) One-click install script (original)
 
-## Acknowledgements
+```bash
+curl -fsSL https://raw.githubusercontent.com/wait/wait/main/install-wait.sh -o install-wait.sh
+chmod +x install-wait.sh
+sudo ./install-wait.sh
+```
 
-### 破碎工坊云
+#### 2) Docker deployment (original)
 
-[破碎工坊云 - 专业云计算服务平台，提供高效、稳定、安全的高防服务器与CDN解决方案](https://www.crash.work/)
+```bash
+mkdir -p ./data
 
-### DreamCloud
+docker run -d \
+  -p 25774:25774 \
+  -v $(pwd)/data:/app/data \
+  --name wait \
+  ghcr.io/wait/wait:latest
+```
 
-[DreamCloud - 极高性价比解锁直连亚太高防](https://as211392.com/)
+Check default credentials:
 
-### 🚀 Sponsored by SharonNetworks
+```bash
+docker logs wait
+```
 
-[![Sharon Networks](https://raw.githubusercontent.com/wait/public/refs/heads/main/images/sharon-networks.webp)](https://sharon.io)
+Open: `http://<your_server_ip>:25774`
 
-SharonNetworks 为您的业务起飞保驾护航！
+#### 3) Binary deployment (original)
 
-亚太数据中心提供顶级的中国优化网络接入 · 低延时&高带宽&提供Tbps级本地清洗高防服务, 为您的业务保驾护航, 为您的客户提供极致体验. 加入社区 [Telegram群组](https://t.me/SharonNetwork) 可参与公益募捐或群内抽奖免费使用
+1. Download your OS binary from Releases: `https://github.com/wait/wait/releases`
+2. Make it executable and run:
 
-### The open source software community
+```bash
+chmod +x wait
+./wait server -l 0.0.0.0:25774
+```
 
-All the developers who submitted PRs and created themes
-
-## Star History
-
-[![Star History Chart](https://api.star-history.com/svg?repos=wait/wait&type=Date)](https://www.star-history.com/#wait/wait&Date)
+Open: `http://<your_server_ip>:25774`

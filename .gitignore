@@ -34,3 +34,7 @@ go.work.sum
 
 # build
 komari
+wait
+
+# macOS
+.DS_Store
