@@ -1,0 +1,27 @@
+FROM alpine:3.21
+
+WORKDIR /app
+
+# Docker buildx 会在构建时自动填充这些变量
+ARG TARGETOS
+ARG TARGETARCH
+
+RUN apk add --no-cache tzdata
+
+COPY wait-${TARGETOS}-${TARGETARCH} /app/wait
+
+RUN chmod +x /app/wait
+
+ENV GIN_MODE=release
+ENV WAIT_DB_TYPE=sqlite
+ENV WAIT_DB_FILE=/app/data/wait.db
+ENV WAIT_DB_HOST=localhost
+ENV WAIT_DB_PORT=3306
+ENV WAIT_DB_USER=root
+ENV WAIT_DB_PASS=
+ENV WAIT_DB_NAME=wait
+ENV WAIT_LISTEN=0.0.0.0:25774
+
+EXPOSE 25774
+
+CMD ["/app/wait", "server"]
