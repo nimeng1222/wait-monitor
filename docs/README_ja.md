@@ -11,7 +11,7 @@ wait-monitor 是一个轻量级、自托管的服务器监控系统，由服务�
 #### 1) 一键脚本部署（原版）
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/wait/wait/main/install-wait.sh -o install-wait.sh
+curl -fsSL https://raw.githubusercontent.com/nimeng1222/wait-monitor/main/install-wait.sh -o install-wait.sh
 chmod +x install-wait.sh
 sudo ./install-wait.sh
 ```
@@ -38,7 +38,7 @@ docker logs wait
 
 #### 3) 二进制部署（原版）
 
-1. 打开 Releases 页面下载对应系统二进制：`https://github.com/wait/wait/releases`
+1. 打开 Releases 页面下载对应系统二进制：`https://github.com/nimeng1222/wait-monitor/releases`
 2. 赋予可执行权限并启动：
 
 ```bash
@@ -61,7 +61,7 @@ wait-monitor is a lightweight, self-hosted server monitoring system composed of 
 #### 1) One-click install script (original)
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/wait/wait/main/install-wait.sh -o install-wait.sh
+curl -fsSL https://raw.githubusercontent.com/nimeng1222/wait-monitor/main/install-wait.sh -o install-wait.sh
 chmod +x install-wait.sh
 sudo ./install-wait.sh
 ```
@@ -88,7 +88,7 @@ Open: `http://<your_server_ip>:25774`
 
 #### 3) Binary deployment (original)
 
-1. Download your OS binary from Releases: `https://github.com/wait/wait/releases`
+1. Download your OS binary from Releases: `https://github.com/nimeng1222/wait-monitor/releases`
 2. Make it executable and run:
 
 ```bash
