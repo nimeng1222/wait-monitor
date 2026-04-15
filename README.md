@@ -1,5 +1,17 @@
 # wait-monitor
 
+## License notice
+
+This repository is distributed under the MIT License.
+
+It may include both:
+- code derived from upstream projects released under permissive open-source licenses, including MIT-licensed components; and
+- original code, branding, packaging, release workflow changes, and other modifications added in this repository.
+
+Copyright in upstream-derived portions remains with their respective upstream authors. Copyright in original additions and modifications made in this repository remains with their respective contributors.
+
+When redistributing this project or derivative builds, keep the applicable copyright notices, license text, and attribution files such as `LICENSE` and `NOTICE`.
+
 ## 中文（默认）
 
 ### 项目介绍

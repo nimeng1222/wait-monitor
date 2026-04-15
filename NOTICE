@@ -1,3 +1,19 @@
+wait-monitor notice
+
+This repository may contain both upstream-derived code and original modifications.
+
+- Some portions may be derived from upstream projects distributed under permissive open-source licenses, including MIT-licensed components.
+- Some portions consist of original additions, branding changes, packaging, release-flow adjustments, and other modifications maintained in this repository.
+
+Copyright in upstream-derived portions remains with their respective upstream authors.
+Copyright in original additions and modifications made in this repository remains with their respective contributors.
+
+When redistributing this project or derivative builds, retain the applicable upstream copyright notices, license texts, and attribution files required by those upstream licenses.
+Upstream attributions and third-party notices must not be removed from redistributed copies where required by their licenses.
+
+Third-party notices
+-------------------
+
 CoreOS Project
 Copyright 2014 CoreOS, Inc
 
@@ -8,7 +24,7 @@ This product includes software developed at CoreOS, Inc.
 otp
 Copyright (c) 2014, Paul Querna
 
-This product includes software developed by 
+This product includes software developed by
 Paul Querna (http://paul.querna.org/).
 
 
