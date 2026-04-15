@@ -1,1 +1,0 @@
-import{r,y as a}from"./entry-index-CxjaBx39.js";import{n as m}from"./chunk-base-button-CmwX2iKI.js";const s=r.forwardRef(({className:t,...e},o)=>r.createElement(m,{...e,ref:o,className:a("rt-Button",t)}));s.displayName="Button";export{s as o};
