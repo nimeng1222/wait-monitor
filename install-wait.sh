@@ -31,13 +31,15 @@ SERVICE_NAME="wait"
 BINARY_PATH="$INSTALL_DIR/wait"
 DEFAULT_PORT="25774"
 LISTEN_PORT=""
+REPO_OWNER="nimeng1222"
+REPO_NAME="wait-monitor"
 
 # Show banner
 show_banner() {
     clear
     echo "=============================================================="
     echo "            waiting System Installer"
-    echo "       https://github.com/wait/wait"
+    echo "       https://github.com/${REPO_OWNER}/${REPO_NAME}"
     echo "=============================================================="
     echo
 }
@@ -113,6 +115,57 @@ install_dependencies() {
     fi
 }
 
+# Install build dependencies for source fallback
+install_build_dependencies() {
+    log_step "安装源码编译依赖..."
+
+    if command -v apt >/dev/null 2>&1; then
+        apt update
+        apt install -y git golang-go build-essential
+    elif command -v yum >/dev/null 2>&1; then
+        yum install -y git golang gcc
+    elif command -v apk >/dev/null 2>&1; then
+        apk add --no-cache git go build-base
+    else
+        log_error "未找到支持的包管理器 (apt/yum/apk)"
+        return 1
+    fi
+}
+
+# Build from source when release binary is unavailable
+build_from_source() {
+    log_step "尝试源码编译安装..."
+
+    install_build_dependencies || return 1
+
+    local src_dir="/opt/wait-src"
+    rm -rf "$src_dir"
+
+    if ! git clone "https://github.com/${REPO_OWNER}/${REPO_NAME}" "$src_dir"; then
+        log_error "克隆仓库失败"
+        return 1
+    fi
+
+    cd "$src_dir" || return 1
+
+    # 确保 go:embed 目录存在（仓库缺失时兜底）
+    mkdir -p public/defaultTheme/dist
+    [ -f public/defaultTheme/dist/index.html ] || cat > public/defaultTheme/dist/index.html <<'EOF'
+<!doctype html><html><head><meta charset="utf-8"><title>wait-monitor</title></head><body>wait-monitor is running.</body></html>
+EOF
+    [ -f public/defaultTheme/dist/favicon.ico ] || touch public/defaultTheme/dist/favicon.ico
+    [ -f public/defaultTheme/manifest.json ] || echo '{}' > public/defaultTheme/manifest.json
+
+    if ! go build -v -o "$BINARY_PATH" .; then
+        log_error "源码编译失败"
+        return 1
+    fi
+
+    chmod +x "$BINARY_PATH"
+    log_success "源码编译安装完成: $BINARY_PATH"
+    return 0
+}
+
 # Binary installation
 install_binary() {
     log_step "开始二进制安装..."
@@ -149,18 +202,20 @@ install_binary() {
     mkdir -p "$DATA_DIR"
 
     local file_name="wait-linux-${arch}"
-    local download_url="https://github.com/wait/wait/releases/latest/download/${file_name}"
+    local download_url="https://github.com/${REPO_OWNER}/${REPO_NAME}/releases/latest/download/${file_name}"
 
     log_step "下载 wait 二进制文件..."
     log_info "URL: $download_url"
 
-    if ! curl -L -o "$BINARY_PATH" "$download_url"; then
-        log_error "下载失败"
-        return 1
+    if ! curl -fL -o "$BINARY_PATH" "$download_url"; then
+        log_error "下载失败，回退到源码编译安装"
+        if ! build_from_source; then
+            return 1
+        fi
+    else
+        chmod +x "$BINARY_PATH"
+        log_success "wait 二进制文件安装完成: $BINARY_PATH"
     fi
-
-    chmod +x "$BINARY_PATH"
-    log_success "wait 二进制文件安装完成: $BINARY_PATH"
 
     if ! check_systemd; then
         log_step "警告：未检测到 systemd，跳过服务创建。"
@@ -262,10 +317,10 @@ upgrade_wait() {
 
     local arch=$(detect_arch)
     local file_name="wait-linux-${arch}"
-    local download_url="https://github.com/wait/wait/releases/latest/download/${file_name}"
+    local download_url="https://github.com/${REPO_OWNER}/${REPO_NAME}/releases/latest/download/${file_name}"
 
     log_step "下载最新版本..."
-    if ! curl -L -o "$BINARY_PATH" "$download_url"; then
+    if ! curl -fL -o "$BINARY_PATH" "$download_url"; then
         log_error "下载失败，正在从备份恢复"
         mv "${BINARY_PATH}.backup."* "$BINARY_PATH"
         systemctl start ${SERVICE_NAME}.service

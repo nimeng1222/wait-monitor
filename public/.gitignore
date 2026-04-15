@@ -1,2 +1,9 @@
 dist/*
 defaultTheme/*
+
+# Keep minimal embedded theme files for server build/runtime fallback
+!defaultTheme/dist/
+defaultTheme/dist/*
+!defaultTheme/dist/index.html
+!defaultTheme/dist/favicon.ico
+!defaultTheme/manifest.json
