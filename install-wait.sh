@@ -33,7 +33,7 @@ DEFAULT_PORT="25774"
 LISTEN_PORT=""
 REPO_OWNER="nimeng1222"
 REPO_NAME="wait-monitor"
-DEFAULT_RELEASE_REPO_URL="https://github.com/${REPO_OWNER}/${REPO_NAME}/releases"
+DEFAULT_RELEASE_REPO_URL="https://github.com/nimeng1222/wait-release/releases"
 RELEASE_REPO_URL="${WAIT_MAIN_RELEASE_REPO_URL:-$DEFAULT_RELEASE_REPO_URL}"
 
 # Show banner
@@ -274,7 +274,7 @@ upgrade_wait() {
     log_step "下载最新版本..."
     if ! curl -fL -o "$BINARY_PATH" "$download_url"; then
         log_error "下载失败，正在从备份恢复"
-        mv "$backup_path" "$BINARY_PATH"
+        mv -f "$backup_path" "$BINARY_PATH"
         systemctl start ${SERVICE_NAME}.service
         return 1
     fi
