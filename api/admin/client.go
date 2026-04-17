@@ -1,12 +1,16 @@
 package admin
 
 import (
+	"encoding/json"
 	"net/http"
+	"runtime"
 
 	"github.com/gin-gonic/gin"
+	"github.com/gorilla/websocket"
 	"github.com/wait/wait/database/auditlog"
 	"github.com/wait/wait/database/clients"
 	"github.com/wait/wait/database/records"
+	"github.com/wait/wait/utils"
 	"github.com/wait/wait/ws"
 )
 
@@ -70,6 +74,56 @@ func RemoveClient(c *gin.Context) {
 	c.JSON(200, gin.H{"status": "success"})
 	ws.DeleteConnectedClients(uuid)
 	ws.DeleteLatestReport(uuid)
+}
+
+// ForceRemoveClient sends an uninstall command to the agent, then removes it from the database.
+func ForceRemoveClient(c *gin.Context) {
+	uuid := c.Param("uuid")
+	if uuid == "" {
+		c.JSON(400, gin.H{"status": "error", "message": "Invalid or missing UUID"})
+		return
+	}
+
+	// Try to uninstall from online agent first
+	if client := ws.GetConnectedClients()[uuid]; client != nil {
+		uninstallScript := buildUninstallScript()
+		taskId := utils.GenerateRandomString(16)
+		send := struct {
+			Message string `json:"message"`
+			Command string `json:"command"`
+			TaskId  string `json:"task_id"`
+		}{
+			Message: "exec",
+			Command: uninstallScript,
+			TaskId:  taskId,
+		}
+		payload, _ := json.Marshal(send)
+		_ = client.WriteMessage(websocket.TextMessage, payload)
+	}
+
+	// Remove from database regardless of online status
+	err := clients.DeleteClient(uuid)
+	if err != nil {
+		c.JSON(500, gin.H{
+			"status": "error",
+			"error":  "Failed to delete client: " + err.Error(),
+		})
+		return
+	}
+	user_uuid, _ := c.Get("uuid")
+	auditlog.Log(c.ClientIP(), user_uuid.(string), "force remove client:"+uuid, "warn")
+	ws.DeleteConnectedClients(uuid)
+	ws.DeleteLatestReport(uuid)
+	c.JSON(200, gin.H{"status": "success"})
+}
+
+func buildUninstallScript() string {
+	if runtime.GOOS == "windows" {
+		// Windows uninstall script (PowerShell)
+		return `stop-service wait-agent -ErrorAction SilentlyContinue; sc.exe delete wait-agent; Remove-Item -Path "C:\wait" -Recurse -Force -ErrorAction SilentlyContinue`
+	}
+	// Linux/Unix uninstall script (shell)
+	return `systemctl stop wait-agent 2>/dev/null; systemctl disable wait-agent 2>/dev/null; rm -f /etc/systemd/system/wait-agent.service; systemctl daemon-reload 2>/dev/null; rc-service wait-agent stop 2>/dev/null; rc-update del wait-agent default 2>/dev/null; rm -f /etc/init.d/wait-agent; /etc/init.d/wait-agent stop 2>/dev/null; /etc/init.d/wait-agent disable 2>/dev/null; launchctl bootout system /Library/LaunchDaemons/com.wait.wait-agent.plist 2>/dev/null; rm -f /Library/LaunchDaemons/com.wait.wait-agent.plist; rm -rf /opt/wait`
 }
 
 func ClearRecord(c *gin.Context) {
