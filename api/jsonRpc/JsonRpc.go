@@ -11,6 +11,7 @@ import (
 	"sync"
 
 	"github.com/gin-gonic/gin"
+	"github.com/wait/wait/api"
 	"github.com/wait/wait/config"
 	"github.com/wait/wait/database/accounts"
 	"github.com/wait/wait/database/clients"
@@ -162,25 +163,14 @@ func OnRpcRequest(c *gin.Context) {
 
 // detectPermissionGroup 提取权限分组，与原逻辑保持一致
 func detectPermissionGroup(c *gin.Context) string {
-	permissionGroup := "guest"
-	token := c.Query("Authorization")
-	if _, err := clients.GetClientUUIDByToken(token); err == nil {
-		permissionGroup = "client"
+	switch api.GetRole(c) {
+	case api.RoleAdmin:
+		return "admin"
+	case api.RoleClient:
+		return "client"
+	default:
+		return "guest"
 	}
-	if session_token, _ := c.Cookie("session_token"); session_token != "" {
-		if _, err := accounts.GetUserBySession(session_token); err == nil {
-			permissionGroup = "admin"
-		}
-	}
-	apiKey := c.GetHeader("Authorization")
-	if len(apiKey) <= len("Bearer ") {
-		return permissionGroup
-	}
-	cfg, _ := config.GetAs[string](config.ApiKeyKey, "")
-	if len(cfg) > 8 && apiKey == "Bearer "+cfg {
-		permissionGroup = "admin"
-	}
-	return permissionGroup
 }
 
 // buildContextMeta 从 gin.Context 构建 *rpc.ContextMeta
@@ -206,6 +196,10 @@ func buildContextMeta(c *gin.Context, permissionGroup string) *rpc.ContextMeta {
 		if user, err := accounts.GetUserBySession(session_token); err == nil {
 			meta.User = &user
 			meta.UserUUID = user.UUID
+		}
+	} else if permissionGroup == "admin" {
+		if _, ok := c.Get("api_key"); ok {
+			meta.UserUUID = apiKeyAdminUUID
 		}
 	}
 	meta.RemoteIP = c.ClientIP()

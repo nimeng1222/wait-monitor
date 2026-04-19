@@ -1,6 +1,9 @@
 package admin
 
 import (
+	"fmt"
+	"strings"
+
 	"github.com/wait/wait/api"
 	"github.com/wait/wait/config"
 	"github.com/wait/wait/database/auditlog"
@@ -17,6 +20,8 @@ func GetSettings(c *gin.Context) {
 		api.RespondError(c, 500, "Failed to get settings: "+err.Error())
 		return
 	}
+	delete(cst, config.ApiKeyHashKey)
+	cst[config.ApiKeyKey] = ""
 	api.RespondSuccess(c, cst)
 }
 
@@ -26,6 +31,19 @@ func EditSettings(c *gin.Context) {
 	if err := c.ShouldBindJSON(&cfg); err != nil {
 		api.RespondError(c, 400, "Invalid or missing request body: "+err.Error())
 		return
+	}
+
+	if rawAPIKey, exists := cfg[config.ApiKeyKey]; exists {
+		apiKey, ok := rawAPIKey.(string)
+		if !ok {
+			api.RespondError(c, 400, fmt.Sprintf("Invalid request body: %s must be a string", config.ApiKeyKey))
+			return
+		}
+		if err := config.StoreAPIKey(strings.TrimSpace(apiKey)); err != nil {
+			api.RespondError(c, 500, "Failed to update settings: "+err.Error())
+			return
+		}
+		delete(cfg, config.ApiKeyKey)
 	}
 
 	if err := config.SetMany(cfg); err != nil {

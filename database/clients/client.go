@@ -1,7 +1,11 @@
 package clients
 
 import (
+	"errors"
+	"fmt"
 	"math"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/wait/wait/common"
@@ -11,10 +15,38 @@ import (
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 
-	"fmt"
-
 	"github.com/google/uuid"
 )
+
+const (
+	legacyTrafficLimitThreshold int64 = 1024 * 1024
+	legacyTrafficLimitUnitScale int64 = 1024 * 1024 * 1024
+)
+
+// normalizeTrafficLimit keeps backward compatibility with the old admin UI,
+// which sent plain GB numbers instead of bytes.
+func normalizeTrafficLimit(limit int64) int64 {
+	if limit <= 0 || limit >= legacyTrafficLimitThreshold {
+		return limit
+	}
+	if limit > math.MaxInt64/legacyTrafficLimitUnitScale {
+		return limit
+	}
+	return limit * legacyTrafficLimitUnitScale
+}
+
+func normalizeClientTrafficLimit(client *models.Client) {
+	if client == nil {
+		return
+	}
+	client.TrafficLimit = normalizeTrafficLimit(client.TrafficLimit)
+}
+
+func normalizeClientTrafficLimits(clients []models.Client) {
+	for index := range clients {
+		normalizeClientTrafficLimit(&clients[index])
+	}
+}
 
 // Deprecated: DeleteClientConfig is deprecated and will be removed in a future release. Use DeleteClient instead.
 func DeleteClientConfig(clientUuid string) error {
@@ -262,7 +294,38 @@ func GetClientByUUID(uuid string) (client models.Client, err error) {
 	if err != nil {
 		return models.Client{}, err
 	}
+	normalizeClientTrafficLimit(&client)
 	return client, nil
+}
+
+func GetClientsByUUIDs(uuids []string) (clients []models.Client, err error) {
+	if len(uuids) == 0 {
+		return []models.Client{}, nil
+	}
+
+	seen := make(map[string]struct{}, len(uuids))
+	filtered := make([]string, 0, len(uuids))
+	for _, uuid := range uuids {
+		uuid = strings.TrimSpace(uuid)
+		if uuid == "" {
+			continue
+		}
+		if _, exists := seen[uuid]; exists {
+			continue
+		}
+		seen[uuid] = struct{}{}
+		filtered = append(filtered, uuid)
+	}
+	if len(filtered) == 0 {
+		return []models.Client{}, nil
+	}
+
+	db := dbcore.GetDBInstance()
+	if err := db.Where("uuid IN ?", filtered).Find(&clients).Error; err != nil {
+		return nil, err
+	}
+	normalizeClientTrafficLimits(clients)
+	return clients, nil
 }
 
 // GetClientBasicInfo 获取指定 UUID 的客户端基本信息
@@ -275,6 +338,7 @@ func GetClientBasicInfo(uuid string) (client models.Client, err error) {
 		}
 		return models.Client{}, err
 	}
+	normalizeClientTrafficLimit(&client)
 	return client, nil
 }
 
@@ -294,7 +358,150 @@ func GetAllClientBasicInfo() (clients []models.Client, err error) {
 	if err != nil {
 		return nil, err
 	}
+	normalizeClientTrafficLimits(clients)
 	return clients, nil
+}
+
+func GetHiddenClientUUIDMap() (map[string]bool, error) {
+	db := dbcore.GetDBInstance()
+	var hiddenClients []models.Client
+	if err := db.Select("uuid").Where("hidden = ?", true).Find(&hiddenClients).Error; err != nil {
+		return nil, err
+	}
+
+	hiddenMap := make(map[string]bool, len(hiddenClients))
+	for _, cli := range hiddenClients {
+		hiddenMap[cli.UUID] = true
+	}
+
+	return hiddenMap, nil
+}
+
+func parseLocalTimeUpdate(value interface{}) (models.LocalTime, error) {
+	switch typed := value.(type) {
+	case nil:
+		return models.LocalTime{}, nil
+	case models.LocalTime:
+		return typed, nil
+	case time.Time:
+		return models.FromTime(typed), nil
+	case string:
+		var parsed models.LocalTime
+		if err := parsed.Scan(strings.TrimSpace(typed)); err != nil {
+			return models.LocalTime{}, err
+		}
+		return parsed, nil
+	case []byte:
+		var parsed models.LocalTime
+		if err := parsed.Scan(typed); err != nil {
+			return models.LocalTime{}, err
+		}
+		return parsed, nil
+	default:
+		return models.LocalTime{}, fmt.Errorf("unsupported time value type %T", value)
+	}
+}
+
+func normalizeLocalTimeUpdate(updates map[string]interface{}, key string) (models.LocalTime, bool, error) {
+	value, exists := updates[key]
+	if !exists {
+		return models.LocalTime{}, false, nil
+	}
+
+	parsed, err := parseLocalTimeUpdate(value)
+	if err != nil {
+		return models.LocalTime{}, true, fmt.Errorf("%s must be a valid date/time: %w", key, err)
+	}
+
+	updates[key] = parsed
+	return parsed, true, nil
+}
+
+func normalizeBillingCycleUpdate(updates map[string]interface{}) (int, bool, error) {
+	value, exists := updates["billing_cycle"]
+	if !exists {
+		return 0, false, nil
+	}
+
+	var normalized int
+	switch typed := value.(type) {
+	case int:
+		normalized = typed
+	case int8:
+		normalized = int(typed)
+	case int16:
+		normalized = int(typed)
+	case int32:
+		normalized = int(typed)
+	case int64:
+		normalized = int(typed)
+	case float32:
+		normalized = int(math.Round(float64(typed)))
+	case float64:
+		normalized = int(math.Round(typed))
+	case string:
+		trimmed := strings.TrimSpace(typed)
+		if trimmed == "" {
+			return 0, true, errors.New("billing_cycle cannot be empty")
+		}
+		parsed, err := strconv.Atoi(trimmed)
+		if err != nil {
+			return 0, true, fmt.Errorf("billing_cycle must be a valid integer: %w", err)
+		}
+		normalized = parsed
+	default:
+		return 0, true, fmt.Errorf("billing_cycle must be a valid integer, got %T", value)
+	}
+
+	updates["billing_cycle"] = normalized
+	return normalized, true, nil
+}
+
+func normalizeBillingUpdates(db *gorm.DB, clientUUID string, updates map[string]interface{}) error {
+	var current models.Client
+	if err := db.Select("uuid", "billing_cycle", "purchase_date").Where("uuid = ?", clientUUID).First(&current).Error; err != nil {
+		return err
+	}
+
+	purchaseDate, purchaseDateProvided, err := normalizeLocalTimeUpdate(updates, "purchase_date")
+	if err != nil {
+		return err
+	}
+	if _, _, err := normalizeLocalTimeUpdate(updates, "expired_at"); err != nil {
+		return err
+	}
+
+	billingCycle := current.BillingCycle
+	billingCycleChanged := false
+	if normalizedCycle, provided, err := normalizeBillingCycleUpdate(updates); err != nil {
+		return err
+	} else if provided {
+		billingCycle = normalizedCycle
+		billingCycleChanged = true
+	}
+
+	if _, hasExplicitExpiry := updates["expired_at"]; hasExplicitExpiry {
+		return nil
+	}
+
+	basePurchaseDate := current.PurchaseDate
+	if purchaseDateProvided {
+		basePurchaseDate = purchaseDate
+	}
+
+	if !purchaseDateProvided && !billingCycleChanged {
+		return nil
+	}
+	if basePurchaseDate.ToTime().IsZero() || billingCycle <= 0 {
+		return nil
+	}
+
+	derivedExpiry, ok := CalculateExpiryTime(basePurchaseDate.ToTime(), billingCycle)
+	if !ok {
+		return nil
+	}
+	updates["expired_at"] = models.FromTime(derivedExpiry)
+	return nil
 }
 
 func SaveClient(updates map[string]interface{}) error {
@@ -309,11 +516,16 @@ func SaveClient(updates map[string]interface{}) error {
 		return fmt.Errorf("no fields to update")
 	}
 
+	if err := normalizeBillingUpdates(db, clientUUID, updates); err != nil {
+		return err
+	}
+
 	if v, exists := updates["traffic_limit"]; exists {
 		if val, ok := v.(float64); ok {
 			if val < 0 || val > math.MaxInt64-1 {
 				return fmt.Errorf("traffic_limit must be a valid non-negative int64 value, got %v", val)
 			}
+			updates["traffic_limit"] = float64(normalizeTrafficLimit(int64(math.Round(val))))
 		}
 	}
 

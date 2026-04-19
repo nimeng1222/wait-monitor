@@ -4,15 +4,20 @@ import (
 	"bytes"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/wait/wait/config"
 	"github.com/wait/wait/database/accounts"
+	"github.com/wait/wait/database/auditlog"
 	"github.com/wait/wait/database/clients"
+	logutil "github.com/wait/wait/utils/log"
 	"gorm.io/gorm"
 )
 
@@ -22,16 +27,30 @@ const (
 	RoleGuest  = "guest"
 )
 
+type clientTokenSource string
+
+const (
+	clientTokenSourceNone   clientTokenSource = ""
+	clientTokenSourceHeader clientTokenSource = "header"
+	clientTokenSourceQuery  clientTokenSource = "query"
+	clientTokenSourceBody   clientTokenSource = "body"
+)
+
+var allowLegacyClientTokenTransport = func() bool {
+	return strings.EqualFold(os.Getenv("WAIT_ALLOW_LEGACY_CLIENT_TOKEN_TRANSPORT"), "true")
+}
+
 // IdentityMiddleware 统一身份识别中间件，在路由栈最外层运行。
 // 负责识别当前请求者身份（Admin / Client / Guest），并写入 Context。
 func IdentityMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		// 1. API Key 认证
-		apiKey := c.GetHeader("Authorization")
-		if isApiKeyValid(apiKey) {
+		apiKeyHeader := c.GetHeader("Authorization")
+		if apiKeyValue, ok := validateAPIKeyHeader(apiKeyHeader); ok {
 			c.Set("role", RoleAdmin)
-			c.Set("api_key", apiKey[7:])
+			c.Set("api_key", apiKeyValue)
 			c.Set("uuid", "00000000-0000-0000-0000-000000000000") // API Key
+			auditlog.Log(c.ClientIP(), "00000000-0000-0000-0000-000000000000", fmt.Sprintf("authenticated via api key: %s %s", c.Request.Method, c.Request.URL.Path), "auth")
 			c.Next()
 			return
 		}
@@ -51,10 +70,17 @@ func IdentityMiddleware() gin.HandlerFunc {
 		}
 
 		// 3. Client Token 认证
-		token := extractClientToken(c)
+		token, tokenSource := extractClientToken(c)
 		if token != "" {
 			uuid, err := checkTokenAndGetUUID(token)
 			if err == nil && uuid != "" {
+				if tokenSource != clientTokenSourceHeader {
+					logutil.Warn("AUTH", "legacy client token transport used",
+						slog.String("source", string(tokenSource)),
+						slog.String("client_uuid", uuid),
+						slog.String("path", c.Request.URL.Path),
+					)
+				}
 				c.Set("role", RoleClient)
 				c.Set("client_uuid", uuid)
 				c.Next()
@@ -178,23 +204,27 @@ func hasTempAccess(c *gin.Context) bool {
 	return expireAt >= time.Now().Unix()
 }
 
-func extractClientToken(c *gin.Context) string {
+func extractClientToken(c *gin.Context) (string, clientTokenSource) {
 	// 优先从 Authorization 头提取 client token（Token 前缀，区别于 API Key 的 Bearer 前缀）
 	authHeader := c.GetHeader("Authorization")
 	if strings.HasPrefix(authHeader, "Token ") {
-		return authHeader[6:]
+		return authHeader[6:], clientTokenSourceHeader
+	}
+
+	if !allowLegacyClientTokenTransport() {
+		return "", clientTokenSourceNone
 	}
 
 	// 向后兼容：从 query 参数提取 token（旧版 agent 仍使用此方式）
 	token := c.Query("token")
 	if token != "" {
-		return token
+		return token, clientTokenSourceQuery
 	}
 
 	if c.Request.Method != http.MethodGet {
 		bodyBytes, err := io.ReadAll(c.Request.Body)
 		if err != nil {
-			return ""
+			return "", clientTokenSourceNone
 		}
 		c.Request.Body = io.NopCloser(bytes.NewReader(bodyBytes))
 
@@ -203,14 +233,14 @@ func extractClientToken(c *gin.Context) string {
 			if err := json.Unmarshal(bodyBytes, &bodyMap); err == nil {
 				if tokenVal, exists := bodyMap["token"]; exists {
 					if str, ok := tokenVal.(string); ok && str != "" {
-						return str
+						return str, clientTokenSourceBody
 					}
 				}
 			}
 		}
 	}
 
-	return ""
+	return "", clientTokenSourceNone
 }
 
 func checkTokenAndGetUUID(token string) (string, error) {
@@ -228,14 +258,38 @@ func checkTokenAndGetUUID(token string) (string, error) {
 	return uuid, nil
 }
 
-func isApiKeyValid(apiKey string) bool {
-	apiKeyConfig, err := config.GetAs[string](config.ApiKeyKey, "")
-	if err != nil {
-		return false
+func extractBearerAPIKey(header string) (string, bool) {
+	if !strings.HasPrefix(header, "Bearer ") {
+		return "", false
 	}
+	value := strings.TrimSpace(strings.TrimPrefix(header, "Bearer "))
+	if value == "" {
+		return "", false
+	}
+	return value, true
+}
 
-	if apiKeyConfig == "" || len(apiKeyConfig) < 12 {
-		return false
+func validateAPIKeyHeader(header string) (string, bool) {
+	candidate, ok := extractBearerAPIKey(header)
+	if !ok {
+		return "", false
 	}
-	return apiKey == "Bearer "+apiKeyConfig
+	valid, migrated, err := config.ValidateAPIKey(candidate)
+	if err != nil {
+		logutil.Warn("AUTH", "api key validation encountered a storage error",
+			slog.String("error", err.Error()),
+		)
+	}
+	if migrated {
+		logutil.Info("AUTH", "migrated legacy plaintext api key to hashed storage")
+	}
+	if !valid {
+		return "", false
+	}
+	return candidate, true
+}
+
+func isApiKeyValid(apiKey string) bool {
+	_, ok := validateAPIKeyHeader(apiKey)
+	return ok
 }

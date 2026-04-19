@@ -7,8 +7,6 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/wait/wait/api"
-	"github.com/wait/wait/database/accounts"
-	"github.com/wait/wait/database/dbcore"
 	"github.com/wait/wait/database/models"
 	records "github.com/wait/wait/database/records"
 	"github.com/wait/wait/database/tasks"
@@ -18,35 +16,22 @@ func GetRecordsByUUID(c *gin.Context) {
 	uuid := c.Query("uuid")
 	loadType := c.Query("load_type")
 
-	// 登录状态检查
-	isLogin := false
-	session, _ := c.Cookie("session_token")
-	_, err := accounts.GetUserBySession(session)
-	if err == nil {
-		isLogin = true
-	}
-
-	// 仅在未登录时需要 Hidden 信息做过滤
-	hiddenMap := map[string]bool{}
-	if !isLogin {
-		var hiddenClients []models.Client
-		db := dbcore.GetDBInstance()
-		_ = db.Select("uuid").Where("hidden = ?", true).Find(&hiddenClients).Error
-		for _, cli := range hiddenClients {
-			hiddenMap[cli.UUID] = true
-		}
-
-		if hiddenMap[uuid] {
-			api.RespondError(c, 400, "UUID is required") //防止未登录用户获取隐藏客户端数据
-			return
-		}
-	}
-
-	hours := c.Query("hours")
 	if uuid == "" {
 		api.RespondError(c, 400, "UUID is required")
 		return
 	}
+
+	hiddenMap, err := loadHiddenClientMapForRequest(c)
+	if err != nil {
+		api.RespondError(c, 500, "Failed to retrieve hidden client information: "+err.Error())
+		return
+	}
+	if hiddenMap[uuid] {
+		api.RespondError(c, 400, "UUID is required") // 防止未登录用户获取隐藏客户端数据
+		return
+	}
+
+	hours := c.Query("hours")
 	if hours == "" {
 		hours = "4"
 	}
@@ -184,6 +169,67 @@ func filterRecordsByLoadType(records []models.Record, loadType string) []gin.H {
 	return filteredRecords
 }
 
+type pingTaskAggregate struct {
+	LossRate   float64
+	MinLatency int
+	MaxLatency int
+	AvgLatency int
+	TotalCount int
+}
+
+func summarizePingTaskRecords(records []models.PingRecord, taskID uint, uuid string, hiddenMap map[string]bool) pingTaskAggregate {
+	totalCount := 0
+	lossCount := 0
+	minLatency := 0
+	maxLatency := 0
+	avgLatency := 0
+	sumLatency := 0
+	validCount := 0
+
+	for _, r := range records {
+		if r.TaskId != taskID {
+			continue
+		}
+		if uuid != "" && r.Client != uuid {
+			continue
+		}
+		if hiddenMap[r.Client] {
+			continue
+		}
+
+		totalCount++
+		if r.Value < 0 {
+			lossCount++
+			continue
+		}
+
+		validCount++
+		sumLatency += r.Value
+		if minLatency == 0 || r.Value < minLatency {
+			minLatency = r.Value
+		}
+		if r.Value > maxLatency {
+			maxLatency = r.Value
+		}
+	}
+
+	lossRate := float64(0)
+	if totalCount > 0 {
+		lossRate = float64(lossCount) / float64(totalCount) * 100
+	}
+	if validCount > 0 {
+		avgLatency = sumLatency / validCount
+	}
+
+	return pingTaskAggregate{
+		LossRate:   lossRate,
+		MinLatency: minLatency,
+		MaxLatency: maxLatency,
+		AvgLatency: avgLatency,
+		TotalCount: totalCount,
+	}
+}
+
 // GET query: uuid string, task_id int, hours int
 // 支持三种查询模式：
 // 1. 仅 uuid - 获取该客户端的所有 ping 任务记录
@@ -197,14 +243,6 @@ func GetPingRecords(c *gin.Context) {
 	if uuid == "" && taskIdStr == "" {
 		api.RespondError(c, 400, "UUID or task_id is required")
 		return
-	}
-
-	// 登录状态检查
-	isLogin := false
-	session, _ := c.Cookie("session_token")
-	_, err := accounts.GetUserBySession(session)
-	if err == nil {
-		isLogin = true
 	}
 
 	type RecordsResp struct {
@@ -226,26 +264,19 @@ func GetPingRecords(c *gin.Context) {
 		Tasks     []gin.H           `json:"tasks,omitempty"`
 	}
 	var records []models.PingRecord
-	hiddenMap := map[string]bool{}
 	response := &Resp{
 		Count:   0,
 		Records: []RecordsResp{},
 	}
 
-	// 仅在未登录时需要 Hidden 信息做过滤
-	if !isLogin {
-		var hiddenClients []models.Client
-		db := dbcore.GetDBInstance()
-		_ = db.Select("uuid").Where("hidden = ?", true).Find(&hiddenClients).Error
-		for _, cli := range hiddenClients {
-			hiddenMap[cli.UUID] = true
-		}
-		if uuid != "" {
-			if hiddenMap[uuid] {
-				api.RespondSuccess(c, response) // 对于尝试获取隐藏uuid一键哈气
-				return
-			}
-		}
+	hiddenMap, err := loadHiddenClientMapForRequest(c)
+	if err != nil {
+		api.RespondError(c, 500, "Failed to retrieve hidden client information: "+err.Error())
+		return
+	}
+	if uuid != "" && hiddenMap[uuid] {
+		api.RespondSuccess(c, response) // 对于尝试获取隐藏 uuid 一键哈气
+		return
 	}
 
 	hours := c.Query("hours")
@@ -288,10 +319,8 @@ func GetPingRecords(c *gin.Context) {
 	})
 
 	for _, r := range records {
-		if r.Client != "" && !isLogin {
-			if hiddenMap[r.Client] {
-				continue // 跳过隐藏的节点
-			}
+		if hiddenMap[r.Client] {
+			continue // 跳过隐藏的节点
 		}
 		toTime := r.Time.ToTime()
 		rec := RecordsResp{
@@ -325,10 +354,8 @@ func GetPingRecords(c *gin.Context) {
 	if len(clientStats) > 0 {
 		response.BasicInfo = make([]ClientBasicInfo, 0, len(clientStats))
 		for client, stats := range clientStats {
-			if client != "" && !isLogin {
-				if hiddenMap[client] {
-					continue // 跳过隐藏的节点
-				}
+			if hiddenMap[client] {
+				continue // 跳过隐藏的节点
 			}
 			loss := float64(0)
 			if stats.total > 0 {
@@ -378,63 +405,23 @@ func GetPingRecords(c *gin.Context) {
 				}
 			}
 
-			// 计算该任务的丢包率和延迟统计
-			totalCount := 0
-			lossCount := 0
-			minLatency := 0
-			maxLatency := 0
-			avgLatency := 0
-			sumLatency := 0
-			validCount := 0
-
-			for _, r := range records {
-				// 根据查询模式过滤记录
-				if r.TaskId != t.Id {
-					continue
-				}
-				// 如果同时指定了 uuid 和 task_id，只统计该客户端的记录
-				if uuid != "" && r.Client != uuid {
-					continue
-				}
-
-				totalCount++
-				if r.Value < 0 {
-					lossCount++
-				} else {
-					validCount++
-					sumLatency += r.Value
-					if minLatency == 0 || r.Value < minLatency {
-						minLatency = r.Value
-					}
-					if r.Value > maxLatency {
-						maxLatency = r.Value
-					}
-				}
-			}
-
-			var lossRate float64 = 0
-			if totalCount > 0 {
-				lossRate = float64(lossCount) / float64(totalCount) * 100
-			}
-			if validCount > 0 {
-				avgLatency = sumLatency / validCount
-			}
+			aggregate := summarizePingTaskRecords(records, t.Id, uuid, hiddenMap)
 
 			taskInfo := gin.H{
 				"id":       t.Id,
 				"name":     t.Name,
 				"type":     t.Type,
 				"interval": t.Interval,
-				"loss":     lossRate,
-				"min":      minLatency,
-				"max":      maxLatency,
-				"avg":      avgLatency,
-				"total":    totalCount,
+				"loss":     aggregate.LossRate,
+				"min":      aggregate.MinLatency,
+				"max":      aggregate.MaxLatency,
+				"avg":      aggregate.AvgLatency,
+				"total":    aggregate.TotalCount,
 			}
 
 			// 如果是仅 task_id 查询，添加客户端列表信息
 			if uuid == "" && taskId != -1 {
-				taskInfo["clients"] = t.Clients
+				taskInfo["clients"] = filterVisibleClientIDs(t.Clients, hiddenMap)
 			}
 
 			tasksList = append(tasksList, taskInfo)

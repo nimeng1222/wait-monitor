@@ -1,0 +1,172 @@
+package api
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/gin-gonic/gin"
+	"github.com/wait/wait/config"
+	"github.com/wait/wait/database/dbcore"
+)
+
+func TestExtractClientTokenPrefersAuthorizationHeader(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	originalAllowLegacy := allowLegacyClientTokenTransport
+	defer func() {
+		allowLegacyClientTokenTransport = originalAllowLegacy
+	}()
+
+	allowLegacyClientTokenTransport = func() bool { return false }
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	req, _ := http.NewRequest(http.MethodPost, "/api/clients/report?token=query-token", bytes.NewBufferString(`{"token":"body-token"}`))
+	req.Header.Set("Authorization", "Token header-token")
+	req.Header.Set("Content-Type", "application/json")
+	c.Request = req
+
+	token, source := extractClientToken(c)
+	if token != "header-token" {
+		t.Fatalf("expected header token to win, got %q", token)
+	}
+	if source != clientTokenSourceHeader {
+		t.Fatalf("expected header token source, got %q", source)
+	}
+}
+
+func TestExtractClientTokenBlocksLegacyTransportsByDefault(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	originalAllowLegacy := allowLegacyClientTokenTransport
+	defer func() {
+		allowLegacyClientTokenTransport = originalAllowLegacy
+	}()
+
+	allowLegacyClientTokenTransport = func() bool { return false }
+
+	queryWriter := httptest.NewRecorder()
+	queryContext, _ := gin.CreateTestContext(queryWriter)
+	queryRequest, _ := http.NewRequest(http.MethodGet, "/api/clients/report?token=query-token", nil)
+	queryContext.Request = queryRequest
+
+	token, source := extractClientToken(queryContext)
+	if token != "" || source != clientTokenSourceNone {
+		t.Fatalf("expected query token to be ignored by default, got token=%q source=%q", token, source)
+	}
+
+	bodyWriter := httptest.NewRecorder()
+	bodyContext, _ := gin.CreateTestContext(bodyWriter)
+	bodyRequest, _ := http.NewRequest(http.MethodPost, "/api/clients/report", bytes.NewBufferString(`{"token":"body-token"}`))
+	bodyRequest.Header.Set("Content-Type", "application/json")
+	bodyContext.Request = bodyRequest
+
+	token, source = extractClientToken(bodyContext)
+	if token != "" || source != clientTokenSourceNone {
+		t.Fatalf("expected body token to be ignored by default, got token=%q source=%q", token, source)
+	}
+}
+
+func TestExtractClientTokenAllowsLegacyTransportsWhenEnabled(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	originalAllowLegacy := allowLegacyClientTokenTransport
+	defer func() {
+		allowLegacyClientTokenTransport = originalAllowLegacy
+	}()
+
+	allowLegacyClientTokenTransport = func() bool { return true }
+
+	queryWriter := httptest.NewRecorder()
+	queryContext, _ := gin.CreateTestContext(queryWriter)
+	queryRequest, _ := http.NewRequest(http.MethodGet, "/api/clients/report?token=query-token", nil)
+	queryContext.Request = queryRequest
+
+	token, source := extractClientToken(queryContext)
+	if token != "query-token" || source != clientTokenSourceQuery {
+		t.Fatalf("expected query token to be accepted when enabled, got token=%q source=%q", token, source)
+	}
+
+	bodyWriter := httptest.NewRecorder()
+	bodyContext, _ := gin.CreateTestContext(bodyWriter)
+	bodyRequest, _ := http.NewRequest(http.MethodPost, "/api/clients/report", bytes.NewBufferString(`{"token":"body-token"}`))
+	bodyRequest.Header.Set("Content-Type", "application/json")
+	bodyContext.Request = bodyRequest
+
+	token, source = extractClientToken(bodyContext)
+	if token != "body-token" || source != clientTokenSourceBody {
+		t.Fatalf("expected body token to be accepted when enabled, got token=%q source=%q", token, source)
+	}
+}
+
+func TestIdentityMiddlewareMigratesLegacyAPIKeyAndAcceptsHashedValue(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	_ = dbcore.GetDBInstance()
+
+	originalAPIKey, _ := config.GetAs[string](config.ApiKeyKey, "")
+	originalAPIKeyHash, _ := config.GetAs[string](config.ApiKeyHashKey, "")
+	defer func() {
+		_ = config.SetMany(map[string]any{
+			config.ApiKeyKey:     originalAPIKey,
+			config.ApiKeyHashKey: originalAPIKeyHash,
+		})
+	}()
+
+	legacyAPIKey := "legacy-api-key-123456"
+	if err := config.SetMany(map[string]any{
+		config.ApiKeyKey:     legacyAPIKey,
+		config.ApiKeyHashKey: "",
+	}); err != nil {
+		t.Fatalf("failed to seed legacy api key config: %v", err)
+	}
+
+	router := gin.New()
+	router.Use(IdentityMiddleware())
+	router.GET("/protected", func(c *gin.Context) {
+		c.JSON(http.StatusOK, gin.H{
+			"role":    GetRole(c),
+			"uuid":    c.GetString("uuid"),
+			"api_key": c.GetString("api_key"),
+		})
+	})
+
+	requestOnce := func() map[string]any {
+		req, _ := http.NewRequest(http.MethodGet, "/protected", nil)
+		req.Header.Set("Authorization", "Bearer "+legacyAPIKey)
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("expected 200 response, got %d: %s", w.Code, w.Body.String())
+		}
+		var response map[string]any
+		if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
+			t.Fatalf("failed to decode response: %v", err)
+		}
+		return response
+	}
+
+	first := requestOnce()
+	if first["role"] != RoleAdmin {
+		t.Fatalf("expected api key request to be treated as admin, got %#v", first)
+	}
+	if first["api_key"] != legacyAPIKey {
+		t.Fatalf("expected api key to be attached to context, got %#v", first)
+	}
+
+	storedLegacy, _ := config.GetAs[string](config.ApiKeyKey, "")
+	storedHash, _ := config.GetAs[string](config.ApiKeyHashKey, "")
+	if storedLegacy != "" {
+		t.Fatalf("expected legacy api key to be cleared after migration, got %q", storedLegacy)
+	}
+	if !config.IsAPIKeyHash(storedHash) {
+		t.Fatalf("expected api key hash to be persisted, got %q", storedHash)
+	}
+
+	second := requestOnce()
+	if second["role"] != RoleAdmin {
+		t.Fatalf("expected hashed api key auth to keep working, got %#v", second)
+	}
+}

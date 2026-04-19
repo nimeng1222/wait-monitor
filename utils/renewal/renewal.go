@@ -50,7 +50,6 @@ func CheckAndAutoRenewal(client models.Client) {
 		// 如果有账单周期且不为0，进行自动续费
 		if client.BillingCycle > 0 {
 			// 根据账单周期计算新的过期时间
-			var newExpireTime time.Time
 			billingCycle := client.BillingCycle
 
 			// 如果服务器的过期时间太早了，那么直接设置为从当前时间算的下一个到期时间
@@ -59,36 +58,16 @@ func CheckAndAutoRenewal(client models.Client) {
 				baseTime = now
 			}
 
-			if billingCycle >= 27 && billingCycle <= 32 {
-				// 月度计费 - 加1个月
-				newExpireTime = baseTime.AddDate(0, 1, 0)
-			} else if billingCycle >= 87 && billingCycle <= 95 {
-				// 季度计费 - 加3个月
-				newExpireTime = baseTime.AddDate(0, 3, 0)
-			} else if billingCycle >= 175 && billingCycle <= 185 {
-				// 半年计费 - 加6个月
-				newExpireTime = baseTime.AddDate(0, 6, 0)
-			} else if billingCycle >= 360 && billingCycle <= 370 {
-				// 年度计费 - 加1年
-				newExpireTime = baseTime.AddDate(1, 0, 0)
-			} else if billingCycle >= 720 && billingCycle <= 750 {
-				// 两年计费 - 加2年
-				newExpireTime = baseTime.AddDate(2, 0, 0)
-			} else if billingCycle >= 1080 && billingCycle <= 1150 {
-				// 三年计费 - 加3年
-				newExpireTime = baseTime.AddDate(3, 0, 0)
-			} else if billingCycle >= 1800 && billingCycle <= 1850 {
-				// 五年计费 - 加5年
-				newExpireTime = baseTime.AddDate(5, 0, 0)
-			} else {
-				// 其他情况，直接加上账单周期天数
-				newExpireTime = baseTime.AddDate(0, 0, billingCycle)
+			newExpireTime, ok := clients.CalculateExpiryTime(baseTime, billingCycle)
+			if !ok {
+				return
 			}
 
 			// 更新客户端过期时间
 			updates := map[string]interface{}{
-				"uuid":       client.UUID,
-				"expired_at": models.FromTime(newExpireTime),
+				"uuid":          client.UUID,
+				"purchase_date": models.FromTime(baseTime),
+				"expired_at":    models.FromTime(newExpireTime),
 			}
 
 			err := clients.SaveClient(updates)

@@ -18,33 +18,59 @@ var (
 	once            = sync.Once{}
 )
 
+const defaultProviderName = "github"
+
 func CurrentProvider() factory.IOidcProvider {
 	mu.Lock()
 	defer mu.Unlock()
+	if currentProvider == nil {
+		if provider, err := buildProvider(defaultProviderName, "{}"); err == nil {
+			currentProvider = provider
+		} else {
+			log.Printf("Failed to initialize default OIDC provider %s: %v", defaultProviderName, err)
+		}
+	}
 	return currentProvider
 }
 
 func LoadProvider(name string, configJson string) error {
 	mu.Lock()
 	defer mu.Unlock()
+
+	nextProvider, err := buildProvider(name, configJson)
+	if err != nil {
+		return err
+	}
+
 	if currentProvider != nil {
 		if err := currentProvider.Destroy(); err != nil {
 			log.Printf("Failed to destroy provider %s: %v", currentProvider.GetName(), err)
 		}
 	}
+	currentProvider = nextProvider
+	return nil
+}
+
+func buildProvider(name string, configJson string) (factory.IOidcProvider, error) {
 	constructor, exists := factory.GetConstructor(name)
 	if !exists {
-		return fmt.Errorf("provider %s not found", name)
+		return nil, fmt.Errorf("provider %s not found", name)
 	}
-	currentProvider = constructor()
-	if err := json.Unmarshal([]byte(configJson), currentProvider.GetConfiguration()); err != nil {
-		return fmt.Errorf("failed to unmarshal config for provider %s: %w", name, err)
+
+	provider := constructor()
+	if provider == nil {
+		return nil, fmt.Errorf("provider %s constructor returned nil", name)
 	}
-	err := currentProvider.Init()
-	if err != nil {
-		return fmt.Errorf("failed to initialize provider %s: %w", name, err)
+
+	if err := json.Unmarshal([]byte(configJson), provider.GetConfiguration()); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal config for provider %s: %w", name, err)
 	}
-	return nil
+
+	if err := provider.Init(); err != nil {
+		return nil, fmt.Errorf("failed to initialize provider %s: %w", name, err)
+	}
+
+	return provider, nil
 }
 
 func Initialize() error {
@@ -72,13 +98,13 @@ func Initialize() error {
 	})
 	cfg, _ := config.GetAs[string](config.OAuthProviderKey, "github")
 	if cfg == "" || cfg == "none" {
-		LoadProvider("github", "{}")
+		LoadProvider(defaultProviderName, "{}")
 		return nil
 	}
 	provider, err := database.GetOidcConfigByName(cfg)
 	if err != nil {
 		// 如果没有找到配置，使用github provider
-		LoadProvider("github", "{}")
+		LoadProvider(defaultProviderName, "{}")
 		return nil
 	}
 	err = LoadProvider(provider.Name, provider.Addition)

@@ -3,7 +3,6 @@ package records
 import (
 	"log"
 	"sort"
-	"strings"
 	"time"
 
 	"gorm.io/gorm"
@@ -173,334 +172,355 @@ func CompactRecord() error {
 	}
 
 	if flags.DatabaseType == "sqlite" {
-		if err := db.Exec("VACUUM").Error; err != nil {
-			log.Printf("Error vacuuming database: %v", err)
-		}
 		db.Exec("PRAGMA wal_checkpoint(TRUNCATE);")
 	}
 	//log.Printf("Record compaction completed")
 	return nil
 }
 
-func migrateOldRecords(db *gorm.DB) error {
-	// 计算 4 小时前的时间
-	fourHoursAgo := time.Now().Add(-4 * time.Hour)
+const recordCompactionWriteBatchSize = 256
 
-	// 查询 records 表中超过 4 小时的记录
-	var records []models.Record
-	if err := db.Table("records").Where("time < ?", fourHoursAgo).Find(&records).Error; err != nil {
-		return err
+type recordGroupData struct {
+	Cpu            []float32
+	Gpu            []float32
+	Load           []float32
+	Temp           []float32
+	Ram            []int64
+	RamTotal       []int64
+	Swap           []int64
+	SwapTotal      []int64
+	Disk           []int64
+	DiskTotal      []int64
+	NetIn          []int64
+	NetOut         []int64
+	NetTotalUp     []int64
+	NetTotalDown   []int64
+	Process        []int
+	Connections    []int
+	ConnectionsUdp []int
+}
+
+func (g *recordGroupData) Add(record models.Record) {
+	g.Cpu = append(g.Cpu, record.Cpu)
+	g.Gpu = append(g.Gpu, record.Gpu)
+	g.Load = append(g.Load, record.Load)
+	g.Temp = append(g.Temp, record.Temp)
+	g.Ram = append(g.Ram, record.Ram)
+	g.RamTotal = append(g.RamTotal, record.RamTotal)
+	g.Swap = append(g.Swap, record.Swap)
+	g.SwapTotal = append(g.SwapTotal, record.SwapTotal)
+	g.Disk = append(g.Disk, record.Disk)
+	g.DiskTotal = append(g.DiskTotal, record.DiskTotal)
+	g.NetIn = append(g.NetIn, record.NetIn)
+	g.NetOut = append(g.NetOut, record.NetOut)
+	g.NetTotalUp = append(g.NetTotalUp, record.NetTotalUp)
+	g.NetTotalDown = append(g.NetTotalDown, record.NetTotalDown)
+	g.Process = append(g.Process, record.Process)
+	g.Connections = append(g.Connections, record.Connections)
+	g.ConnectionsUdp = append(g.ConnectionsUdp, record.ConnectionsUdp)
+}
+
+func (g *recordGroupData) Build(clientUUID string, timeSlot time.Time) models.Record {
+	const highPercentile = 0.7
+
+	return models.Record{
+		Client:         clientUUID,
+		Time:           models.FromTime(timeSlot),
+		Cpu:            getFloat32Percentile(g.Cpu, highPercentile),
+		Gpu:            getFloat32Percentile(g.Gpu, highPercentile),
+		Load:           getFloat32Percentile(g.Load, highPercentile),
+		Temp:           getFloat32Percentile(g.Temp, highPercentile),
+		Ram:            getInt64Percentile(g.Ram, highPercentile),
+		RamTotal:       getInt64Percentile(g.RamTotal, highPercentile),
+		Swap:           getInt64Percentile(g.Swap, highPercentile),
+		SwapTotal:      getInt64Percentile(g.SwapTotal, highPercentile),
+		Disk:           getInt64Percentile(g.Disk, highPercentile),
+		DiskTotal:      getInt64Percentile(g.DiskTotal, highPercentile),
+		NetIn:          getInt64Percentile(g.NetIn, 0.2),
+		NetOut:         getInt64Percentile(g.NetOut, 0.2),
+		NetTotalUp:     getInt64Percentile(g.NetTotalUp, highPercentile),
+		NetTotalDown:   getInt64Percentile(g.NetTotalDown, highPercentile),
+		Process:        getIntPercentile(g.Process, highPercentile),
+		Connections:    getIntPercentile(g.Connections, highPercentile),
+		ConnectionsUdp: getIntPercentile(g.ConnectionsUdp, highPercentile),
 	}
+}
 
-	if len(records) == 0 {
+type gpuGroupData struct {
+	MemTotal    []int64
+	MemUsed     []int64
+	Utilization []float32
+	Temperature []int
+}
+
+func (g *gpuGroupData) Add(record models.GPURecord) {
+	g.MemTotal = append(g.MemTotal, record.MemTotal)
+	g.MemUsed = append(g.MemUsed, record.MemUsed)
+	g.Utilization = append(g.Utilization, record.Utilization)
+	g.Temperature = append(g.Temperature, record.Temperature)
+}
+
+func (g *gpuGroupData) Build(client string, deviceIndex int, deviceName string, timeSlot time.Time) models.GPURecord {
+	const highPercentile = 0.7
+
+	return models.GPURecord{
+		Client:      client,
+		DeviceIndex: deviceIndex,
+		Time:        models.FromTime(timeSlot),
+		DeviceName:  deviceName,
+		MemTotal:    getInt64Percentile(g.MemTotal, highPercentile),
+		MemUsed:     getInt64Percentile(g.MemUsed, highPercentile),
+		Utilization: getFloat32Percentile(g.Utilization, highPercentile),
+		Temperature: getIntPercentile(g.Temperature, highPercentile),
+	}
+}
+
+func getPercentile(values []float64, percentile float64) float64 {
+	if len(values) == 0 {
+		return 0
+	}
+	sortedValues := make([]float64, len(values))
+	copy(sortedValues, values)
+	sort.Float64s(sortedValues)
+	index := float64(len(sortedValues)-1) * percentile
+	lowerIndex := int(index)
+	if lowerIndex >= len(sortedValues)-1 {
+		return sortedValues[len(sortedValues)-1]
+	}
+	frac := index - float64(lowerIndex)
+	return sortedValues[lowerIndex] + frac*(sortedValues[lowerIndex+1]-sortedValues[lowerIndex])
+}
+
+func getInt64Percentile(values []int64, percentile float64) int64 {
+	if len(values) == 0 {
+		return 0
+	}
+	floats := make([]float64, len(values))
+	for i, v := range values {
+		floats[i] = float64(v)
+	}
+	return int64(getPercentile(floats, percentile))
+}
+
+func getIntPercentile(values []int, percentile float64) int {
+	if len(values) == 0 {
+		return 0
+	}
+	floats := make([]float64, len(values))
+	for i, v := range values {
+		floats[i] = float64(v)
+	}
+	return int(getPercentile(floats, percentile))
+}
+
+func getFloat32Percentile(values []float32, percentile float64) float32 {
+	if len(values) == 0 {
+		return 0
+	}
+	floats := make([]float64, len(values))
+	for i, v := range values {
+		floats[i] = float64(v)
+	}
+	return float32(getPercentile(floats, percentile))
+}
+
+func flushRecordCompactionBatch(db *gorm.DB, batch []models.Record) error {
+	if len(batch) == 0 {
 		return nil
 	}
 
-	// 按 Client 和 15 分钟时间段分组，并存储所有记录以计算分位数
-	type groupData struct {
-		Cpu            []float32
-		Gpu            []float32
-		Load           []float32
-		Temp           []float32
-		Ram            []int64
-		RamTotal       []int64
-		Swap           []int64
-		SwapTotal      []int64
-		Disk           []int64
-		DiskTotal      []int64
-		NetIn          []int64
-		NetOut         []int64
-		NetTotalUp     []int64
-		NetTotalDown   []int64
-		Process        []int
-		Connections    []int
-		ConnectionsUdp []int
-		Uptime         []int64
-	}
-
-	groupedRecords := make(map[string]*groupData)
-	for _, record := range records {
-		key := record.Client + "_" + record.Time.ToTime().Truncate(15*time.Minute).Format(time.RFC3339)
-		if _, ok := groupedRecords[key]; !ok {
-			groupedRecords[key] = &groupData{}
-		}
-		data := groupedRecords[key]
-		data.Cpu = append(data.Cpu, record.Cpu)
-		data.Gpu = append(data.Gpu, record.Gpu)
-		data.Load = append(data.Load, record.Load)
-		data.Temp = append(data.Temp, record.Temp)
-		data.Ram = append(data.Ram, record.Ram)
-		data.RamTotal = append(data.RamTotal, record.RamTotal)
-		data.Swap = append(data.Swap, record.Swap)
-		data.SwapTotal = append(data.SwapTotal, record.SwapTotal)
-		data.Disk = append(data.Disk, record.Disk)
-		data.DiskTotal = append(data.DiskTotal, record.DiskTotal)
-		data.NetIn = append(data.NetIn, record.NetIn)
-		data.NetOut = append(data.NetOut, record.NetOut)
-		data.NetTotalUp = append(data.NetTotalUp, record.NetTotalUp)
-		data.NetTotalDown = append(data.NetTotalDown, record.NetTotalDown)
-		data.Process = append(data.Process, record.Process)
-		data.Connections = append(data.Connections, record.Connections)
-		data.ConnectionsUdp = append(data.ConnectionsUdp, record.ConnectionsUdp)
-		//data.Uptime = append(data.Uptime, record.Uptime)
-	}
-
-	getPercentile := func(values []float64, percentile float64) float64 {
-		if len(values) == 0 {
-			return 0
-		}
-		sortedValues := make([]float64, len(values))
-		copy(sortedValues, values)
-		sort.Float64s(sortedValues)
-		index := float64(len(sortedValues)-1) * percentile
-		lowerIndex := int(index)
-		if lowerIndex >= len(sortedValues)-1 {
-			return sortedValues[len(sortedValues)-1]
-		}
-		frac := index - float64(lowerIndex)
-		return sortedValues[lowerIndex] + frac*(sortedValues[lowerIndex+1]-sortedValues[lowerIndex])
-	}
-
-	getIntPercentile := func(values []int64, percentile float64) int64 {
-		if len(values) == 0 {
-			return 0
-		}
-		floats := make([]float64, len(values))
-		for i, v := range values {
-			floats[i] = float64(v)
-		}
-		return int64(getPercentile(floats, percentile))
-	}
-
-	getInt32Percentile := func(values []int, percentile float64) int {
-		if len(values) == 0 {
-			return 0
-		}
-		floats := make([]float64, len(values))
-		for i, v := range values {
-			floats[i] = float64(v)
-		}
-		return int(getPercentile(floats, percentile))
-	}
-
 	return db.Transaction(func(tx *gorm.DB) error {
-		for key, data := range groupedRecords {
-			// 解析 Client 和时间
-			parts := strings.Split(key, "_")
-			clientUUID := parts[0]
-			timeSlot, err := time.Parse(time.RFC3339, strings.Join(parts[1:], "_"))
-			if err != nil {
-				return err
-			}
-
-			cpuFloats := make([]float64, len(data.Cpu))
-			for i, v := range data.Cpu {
-				cpuFloats[i] = float64(v)
-			}
-			gpuFloats := make([]float64, len(data.Gpu))
-			for i, v := range data.Gpu {
-				gpuFloats[i] = float64(v)
-			}
-			loadFloats := make([]float64, len(data.Load))
-			for i, v := range data.Load {
-				loadFloats[i] = float64(v)
-			}
-			tempFloats := make([]float64, len(data.Temp))
-			for i, v := range data.Temp {
-				tempFloats[i] = float64(v)
-			}
-			// 取高位
-			high_percentile := 0.7
-			// 检查 records_long_term 表中是否已存在相同的记录
+		for _, record := range batch {
 			var existingCount int64
-			if err := tx.Table("records_long_term").Where("client = ? AND time = ?", clientUUID, timeSlot).Count(&existingCount).Error; err != nil {
+			if err := tx.Table("records_long_term").Where("client = ? AND time = ?", record.Client, record.Time).Count(&existingCount).Error; err != nil {
 				return err
 			}
-
-			newRec := models.Record{
-				Client:         clientUUID,
-				Time:           models.FromTime(timeSlot),
-				Cpu:            float32(getPercentile(cpuFloats, high_percentile)),
-				Gpu:            float32(getPercentile(gpuFloats, high_percentile)),
-				Load:           float32(getPercentile(loadFloats, high_percentile)),
-				Temp:           float32(getPercentile(tempFloats, high_percentile)),
-				Ram:            getIntPercentile(data.Ram, high_percentile),
-				RamTotal:       getIntPercentile(data.RamTotal, high_percentile),
-				Swap:           getIntPercentile(data.Swap, high_percentile),
-				SwapTotal:      getIntPercentile(data.SwapTotal, high_percentile),
-				Disk:           getIntPercentile(data.Disk, high_percentile),
-				DiskTotal:      getIntPercentile(data.DiskTotal, high_percentile),
-				NetIn:          getIntPercentile(data.NetIn, 0.2),
-				NetOut:         getIntPercentile(data.NetOut, 0.2),
-				NetTotalUp:     getIntPercentile(data.NetTotalUp, high_percentile),
-				NetTotalDown:   getIntPercentile(data.NetTotalDown, high_percentile),
-				Process:        getInt32Percentile(data.Process, high_percentile),
-				Connections:    getInt32Percentile(data.Connections, high_percentile),
-				ConnectionsUdp: getInt32Percentile(data.ConnectionsUdp, high_percentile),
-				//Uptime:         getIntPercentile(data.Uptime, high_percentile),
-			}
-
-			// 如果记录已存在则更新，否则创建新记录
 			if existingCount > 0 {
-				if err := tx.Table("records_long_term").Where("client = ? AND time = ?", clientUUID, timeSlot).Updates(&newRec).Error; err != nil {
+				if err := tx.Table("records_long_term").Where("client = ? AND time = ?", record.Client, record.Time).Updates(&record).Error; err != nil {
 					return err
 				}
-			} else {
-				if err := tx.Table("records_long_term").Create(&newRec).Error; err != nil {
-					return err
-				}
+				continue
+			}
+			if err := tx.Table("records_long_term").Create(&record).Error; err != nil {
+				return err
 			}
 		}
-
-		// 删除 records 表中的旧数据
-		if err := tx.Table("records").Where("time < ?", fourHoursAgo.Add(-1*time.Hour)).Delete(&models.Record{}).Error; err != nil {
-			return err
-		}
-
 		return nil
 	})
 }
 
-// migrateGPURecords 压缩GPU记录数据
-func migrateGPURecords(db *gorm.DB) error {
-	fourHoursAgo := time.Now().Add(-4 * time.Hour)
-
-	// 查询超过4小时的GPU记录
-	var gpuRecords []models.GPURecord
-	if err := db.Where("time < ?", fourHoursAgo).Find(&gpuRecords).Error; err != nil {
-		return err
-	}
-
-	if len(gpuRecords) == 0 {
+func flushGPUCompactionBatch(db *gorm.DB, batch []models.GPURecord) error {
+	if len(batch) == 0 {
 		return nil
 	}
-
-	// 按Client + DeviceIndex + 15分钟时间窗口分组
-	type gpuGroupKey struct {
-		Client      string
-		DeviceIndex int
-		TimeSlot    time.Time
-		DeviceName  string
-	}
-
-	type gpuGroupData struct {
-		MemTotal    []int64
-		MemUsed     []int64
-		Utilization []float32
-		Temperature []int
-	}
-
-	groupedGPUs := make(map[gpuGroupKey]*gpuGroupData)
-
-	for _, record := range gpuRecords {
-		key := gpuGroupKey{
-			Client:      record.Client,
-			DeviceIndex: record.DeviceIndex,
-			TimeSlot:    record.Time.ToTime().Truncate(15 * time.Minute),
-			DeviceName:  record.DeviceName,
-		}
-
-		if _, ok := groupedGPUs[key]; !ok {
-			groupedGPUs[key] = &gpuGroupData{}
-		}
-
-		data := groupedGPUs[key]
-		data.MemTotal = append(data.MemTotal, record.MemTotal)
-		data.MemUsed = append(data.MemUsed, record.MemUsed)
-		data.Utilization = append(data.Utilization, record.Utilization)
-		data.Temperature = append(data.Temperature, record.Temperature)
-	}
-
-	// 百分位数计算函数 (复用传统Record压缩逻辑)
-	getPercentile := func(values []float64, percentile float64) float64 {
-		if len(values) == 0 {
-			return 0
-		}
-		sortedValues := make([]float64, len(values))
-		copy(sortedValues, values)
-		sort.Float64s(sortedValues)
-		index := float64(len(sortedValues)-1) * percentile
-		lowerIndex := int(index)
-		if lowerIndex >= len(sortedValues)-1 {
-			return sortedValues[len(sortedValues)-1]
-		}
-		frac := index - float64(lowerIndex)
-		return sortedValues[lowerIndex] + frac*(sortedValues[lowerIndex+1]-sortedValues[lowerIndex])
-	}
-
-	getIntPercentile := func(values []int64, percentile float64) int64 {
-		if len(values) == 0 {
-			return 0
-		}
-		floats := make([]float64, len(values))
-		for i, v := range values {
-			floats[i] = float64(v)
-		}
-		return int64(getPercentile(floats, percentile))
-	}
-
-	// 温度数据转换辅助函数
-	convertIntToInt64 := func(values []int) []int64 {
-		result := make([]int64, len(values))
-		for i, v := range values {
-			result[i] = int64(v)
-		}
-		return result
-	}
-
-	getFloat32Percentile := func(values []float32, percentile float64) float32 {
-		if len(values) == 0 {
-			return 0
-		}
-		floats := make([]float64, len(values))
-		for i, v := range values {
-			floats[i] = float64(v)
-		}
-		return float32(getPercentile(floats, percentile))
-	}
-
-	// 保持与传统Record压缩的一致性
-	high_percentile := 0.7
 
 	return db.Transaction(func(tx *gorm.DB) error {
-		for key, data := range groupedGPUs {
-			// 检查是否已存在记录
+		for _, record := range batch {
 			var existingCount int64
-			if err := tx.Table("gpu_records_long_term").Where("client = ? AND device_index = ? AND time = ?",
-				key.Client, key.DeviceIndex, key.TimeSlot).Count(&existingCount).Error; err != nil {
+			if err := tx.Table("gpu_records_long_term").Where("client = ? AND device_index = ? AND time = ? AND device_name = ?",
+				record.Client, record.DeviceIndex, record.Time, record.DeviceName).Count(&existingCount).Error; err != nil {
 				return err
 			}
-
-			compressedGPU := models.GPURecord{
-				Client:      key.Client,
-				DeviceIndex: key.DeviceIndex,
-				Time:        models.FromTime(key.TimeSlot),
-				DeviceName:  key.DeviceName,
-				MemTotal:    getIntPercentile(data.MemTotal, high_percentile),
-				MemUsed:     getIntPercentile(data.MemUsed, high_percentile),
-				Utilization: getFloat32Percentile(data.Utilization, high_percentile),
-				Temperature: int(getIntPercentile(convertIntToInt64(data.Temperature), high_percentile)),
-			}
-
 			if existingCount > 0 {
-				// 更新已存在记录
-				if err := tx.Table("gpu_records_long_term").Where("client = ? AND device_index = ? AND time = ?",
-					key.Client, key.DeviceIndex, key.TimeSlot).Updates(&compressedGPU).Error; err != nil {
+				if err := tx.Table("gpu_records_long_term").Where("client = ? AND device_index = ? AND time = ? AND device_name = ?",
+					record.Client, record.DeviceIndex, record.Time, record.DeviceName).Updates(&record).Error; err != nil {
 					return err
 				}
-			} else {
-				// 创建新记录
-				if err := tx.Table("gpu_records_long_term").Create(&compressedGPU).Error; err != nil {
-					return err
-				}
+				continue
+			}
+			if err := tx.Table("gpu_records_long_term").Create(&record).Error; err != nil {
+				return err
 			}
 		}
-
-		// 删除已压缩的原始GPU数据
-		if err := tx.Where("time < ?", fourHoursAgo.Add(-1*time.Hour)).Delete(&models.GPURecord{}).Error; err != nil {
-			return err
-		}
-
 		return nil
 	})
+}
+
+func migrateOldRecords(db *gorm.DB) error {
+	compressBefore := time.Now().Add(-4 * time.Hour)
+	deleteBefore := compressBefore.Add(-1 * time.Hour)
+
+	rows, err := db.Table("records").
+		Where("time < ?", compressBefore).
+		Order("client ASC").
+		Order("time ASC").
+		Rows()
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+
+	var (
+		currentClient string
+		currentSlot   time.Time
+		currentGroup  recordGroupData
+		hasCurrent    bool
+		batch         []models.Record
+	)
+
+	flushCurrent := func() error {
+		if !hasCurrent {
+			return nil
+		}
+		batch = append(batch, currentGroup.Build(currentClient, currentSlot))
+		currentGroup = recordGroupData{}
+		hasCurrent = false
+		if len(batch) >= recordCompactionWriteBatchSize {
+			if err := flushRecordCompactionBatch(db, batch); err != nil {
+				return err
+			}
+			batch = batch[:0]
+		}
+		return nil
+	}
+
+	for rows.Next() {
+		var record models.Record
+		if err := db.ScanRows(rows, &record); err != nil {
+			return err
+		}
+		slot := record.Time.ToTime().Truncate(15 * time.Minute)
+		if !hasCurrent {
+			currentClient = record.Client
+			currentSlot = slot
+			hasCurrent = true
+		} else if currentClient != record.Client || !currentSlot.Equal(slot) {
+			if err := flushCurrent(); err != nil {
+				return err
+			}
+			currentClient = record.Client
+			currentSlot = slot
+			hasCurrent = true
+		}
+		currentGroup.Add(record)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if err := flushCurrent(); err != nil {
+		return err
+	}
+	if err := flushRecordCompactionBatch(db, batch); err != nil {
+		return err
+	}
+	return db.Table("records").Where("time < ?", deleteBefore).Delete(&models.Record{}).Error
+}
+
+// migrateGPURecords 压缩GPU记录数据
+func migrateGPURecords(db *gorm.DB) error {
+	compressBefore := time.Now().Add(-4 * time.Hour)
+	deleteBefore := compressBefore.Add(-1 * time.Hour)
+
+	rows, err := db.Table("gpu_records").
+		Where("time < ?", compressBefore).
+		Order("client ASC").
+		Order("device_index ASC").
+		Order("device_name ASC").
+		Order("time ASC").
+		Rows()
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+
+	var (
+		currentClient      string
+		currentDeviceIndex int
+		currentDeviceName  string
+		currentSlot        time.Time
+		currentGroup       gpuGroupData
+		hasCurrent         bool
+		batch              []models.GPURecord
+	)
+
+	flushCurrent := func() error {
+		if !hasCurrent {
+			return nil
+		}
+		batch = append(batch, currentGroup.Build(currentClient, currentDeviceIndex, currentDeviceName, currentSlot))
+		currentGroup = gpuGroupData{}
+		hasCurrent = false
+		if len(batch) >= recordCompactionWriteBatchSize {
+			if err := flushGPUCompactionBatch(db, batch); err != nil {
+				return err
+			}
+			batch = batch[:0]
+		}
+		return nil
+	}
+
+	for rows.Next() {
+		var record models.GPURecord
+		if err := db.ScanRows(rows, &record); err != nil {
+			return err
+		}
+		slot := record.Time.ToTime().Truncate(15 * time.Minute)
+		if !hasCurrent {
+			currentClient = record.Client
+			currentDeviceIndex = record.DeviceIndex
+			currentDeviceName = record.DeviceName
+			currentSlot = slot
+			hasCurrent = true
+		} else if currentClient != record.Client || currentDeviceIndex != record.DeviceIndex || currentDeviceName != record.DeviceName || !currentSlot.Equal(slot) {
+			if err := flushCurrent(); err != nil {
+				return err
+			}
+			currentClient = record.Client
+			currentDeviceIndex = record.DeviceIndex
+			currentDeviceName = record.DeviceName
+			currentSlot = slot
+			hasCurrent = true
+		}
+		currentGroup.Add(record)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if err := flushCurrent(); err != nil {
+		return err
+	}
+	if err := flushGPUCompactionBatch(db, batch); err != nil {
+		return err
+	}
+	return db.Where("time < ?", deleteBefore).Delete(&models.GPURecord{}).Error
 }

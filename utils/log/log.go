@@ -43,6 +43,7 @@ type LogHandler struct {
 	w     io.Writer
 	level slog.Level
 	group string
+	attrs []slog.Attr
 }
 
 func NewHandler(w io.Writer, level slog.Level) *LogHandler {
@@ -65,13 +66,20 @@ func (h *LogHandler) Handle(_ context.Context, r slog.Record) error {
 
 	timeStr := r.Time.Format("2006/01/02 15:04:05")
 
-	// 检查是否有分组信息（从 attributes 中获取）
 	group := h.group
+	allAttrs := append([]slog.Attr{}, h.attrs...)
+
+	for _, attr := range h.attrs {
+		if attr.Key == "_group" {
+			group = attr.Value.String()
+		}
+	}
+
 	r.Attrs(func(a slog.Attr) bool {
 		if a.Key == "_group" {
 			group = a.Value.String()
-			return false // 停止迭代
 		}
+		allAttrs = append(allAttrs, a)
 		return true
 	})
 
@@ -117,12 +125,11 @@ func (h *LogHandler) Handle(_ context.Context, r slog.Record) error {
 			r.Message)
 	}
 
-	r.Attrs(func(a slog.Attr) bool {
+	for _, a := range allAttrs {
 		if a.Key != "_group" { // 跳过内部使用的 _group 属性
 			msg += fmt.Sprintf(" %s=%s", Cyan(a.Key), Yellow(fmt.Sprintf("%v", a.Value)))
 		}
-		return true
-	})
+	}
 
 	msg += "\n"
 	_, err := h.w.Write([]byte(msg))
@@ -130,11 +137,52 @@ func (h *LogHandler) Handle(_ context.Context, r slog.Record) error {
 }
 
 func (h *LogHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
-	return h
+	clone := *h
+	clone.attrs = append(append([]slog.Attr{}, h.attrs...), attrs...)
+	return &clone
 }
 
 func (h *LogHandler) WithGroup(name string) slog.Handler {
-	return h
+	clone := *h
+	clone.group = name
+	return &clone
+}
+
+func RecordContext(ctx context.Context, level slog.Level, group, message string, attrs ...slog.Attr) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	record := slog.NewRecord(time.Now(), level, message, 0)
+	if group != "" {
+		record.AddAttrs(slog.String("_group", group))
+	}
+	record.AddAttrs(attrs...)
+	_ = slog.Default().Handler().Handle(ctx, record)
+}
+
+func Info(group, message string, attrs ...slog.Attr) {
+	RecordContext(context.Background(), slog.LevelInfo, group, message, attrs...)
+}
+
+func Warn(group, message string, attrs ...slog.Attr) {
+	RecordContext(context.Background(), slog.LevelWarn, group, message, attrs...)
+}
+
+func Error(group, message string, attrs ...slog.Attr) {
+	RecordContext(context.Background(), slog.LevelError, group, message, attrs...)
+}
+
+func Infof(group, format string, v ...interface{}) {
+	Info(group, fmt.Sprintf(format, v...))
+}
+
+func Warnf(group, format string, v ...interface{}) {
+	Warn(group, fmt.Sprintf(format, v...))
+}
+
+func Errorf(group, format string, v ...interface{}) {
+	Error(group, fmt.Sprintf(format, v...))
 }
 
 // SetupGlobalLogger 设置全局标准库 log 使用 slog handler

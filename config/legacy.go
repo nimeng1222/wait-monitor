@@ -4,7 +4,7 @@ import "time"
 
 type Legacy struct {
 	ID                uint   `json:"id,omitempty"`                                        // 1
-	Sitename          string `json:"sitename" default:"wait"`                           // 站点名称，默认 "wait"
+	Sitename          string `json:"sitename" default:"wait"`                             // 站点名称，默认 "wait"
 	Description       string `json:"description" default:"A simple server monitor tool."` // 站点描述
 	AllowCors         bool   `json:"allow_cors" default:"false"`                          // 是否允许跨域，默认 false
 	Theme             string `json:"theme" default:"default"`                             // 主题名称，默认 'default'
@@ -25,6 +25,8 @@ type Legacy struct {
 	OAuthEnabled         bool   `json:"o_auth_enabled" default:"false"`
 	OAuthProvider        string `json:"o_auth_provider" default:"github"`
 	DisablePasswordLogin bool   `json:"disable_password_login" default:"false"`
+	AllowRemoteExec      bool   `json:"allow_remote_exec" default:"true"`
+	AllowTerminalAccess  bool   `json:"allow_terminal_access" default:"true"`
 	// 自定义美化
 	CustomHead string `json:"custom_head" default:""`
 	CustomBody string `json:"custom_body" default:""`
@@ -50,6 +52,7 @@ const (
 	ThemeKey                      = "theme"
 	PrivateSiteKey                = "private_site"
 	ApiKeyKey                     = "api_key"
+	ApiKeyHashKey                 = "api_key_hash"
 	AutoDiscoveryKeyKey           = "auto_discovery_key"
 	ScriptDomainKey               = "script_domain"
 	SendIpAddrToGuestKey          = "send_ip_addr_to_guest"
@@ -62,6 +65,8 @@ const (
 	OAuthEnabledKey               = "o_auth_enabled"
 	OAuthProviderKey              = "o_auth_provider"
 	DisablePasswordLoginKey       = "disable_password_login"
+	AllowRemoteExecKey            = "allow_remote_exec"
+	AllowTerminalAccessKey        = "allow_terminal_access"
 	CustomHeadKey                 = "custom_head"
 	CustomBodyKey                 = "custom_body"
 	NotificationEnabledKey        = "notification_enabled"

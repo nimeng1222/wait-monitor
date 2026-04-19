@@ -28,6 +28,8 @@ var LoadNotificationManager = &LoadNotificationService{
 	stopChan: make(chan struct{}),
 }
 
+var loadGetClientsByUUIDs = clients.GetClientsByUUIDs
+
 // Reload 重载时间表
 func (m *LoadNotificationService) Reload(loadNotifications []models.LoadNotification) error {
 	m.mu.Lock()
@@ -78,6 +80,7 @@ func executeLoadNotificationTask(task models.LoadNotification) {
 
 	now := time.Now()
 	windowStart := now.Add(-time.Duration(task.Interval) * time.Minute)
+	clientInfo := loadClientInfoMap(task.Clients)
 	overloadClients := make([]string, 0)
 	for _, clientUUID := range task.Clients {
 		// 获取客户端在时间窗口内的记录
@@ -87,12 +90,12 @@ func executeLoadNotificationTask(task models.LoadNotification) {
 		}
 
 		// 检查指标是否达到阈值
-		if checkMetricThreshold(records, task) {
+		if checkMetricThreshold(records, task, clientInfo[clientUUID]) {
 			overloadClients = append(overloadClients, clientUUID)
 		}
 
 	}
-	sendLoadNotification(overloadClients, task)
+	sendLoadNotification(overloadClients, task, clientInfo)
 	updateLastNotified(task.Id, now)
 }
 
@@ -115,7 +118,7 @@ func getRecordsForClient(clientUUID string, start, end time.Time) ([]models.Reco
 }
 
 // checkMetricThreshold 检查指标是否达到阈值
-func checkMetricThreshold(records []models.Record, task models.LoadNotification) bool {
+func checkMetricThreshold(records []models.Record, task models.LoadNotification, client models.Client) bool {
 	if len(records) == 0 {
 		return false
 	}
@@ -129,7 +132,7 @@ func checkMetricThreshold(records []models.Record, task models.LoadNotification)
 	exceededCount := 0
 
 	for _, record := range records {
-		metricValue := getMetricValue(record, task.Metric)
+		metricValue := getMetricValue(record, task.Metric, client)
 		if metricValue >= task.Threshold {
 			exceededCount++
 		}
@@ -139,7 +142,7 @@ func checkMetricThreshold(records []models.Record, task models.LoadNotification)
 }
 
 // getMetricValue 根据指标名称获取记录中的对应值
-func getMetricValue(record models.Record, metric string) float32 {
+func getMetricValue(record models.Record, metric string, client models.Client) float32 {
 	switch metric {
 	case "cpu":
 		return record.Cpu
@@ -150,22 +153,12 @@ func getMetricValue(record models.Record, metric string) float32 {
 	case "net_out", "netout":
 		return bytesPerSecondToMbps(record.NetOut)
 	case "ram":
-		client, err := clients.GetClientByUUID(record.Client) // 确保客户端信息已加载
-		if err != nil {
-			log.Printf("Failed to get client info for %s: %v", record.Client, err)
-			return 0
-		}
-		if record.RamTotal > 0 {
+		if client.MemTotal > 0 {
 			return float32(record.Ram) / float32(client.MemTotal) * 100
 		}
 		return 0
 	case "swap":
-		client, err := clients.GetClientByUUID(record.Client) // 确保客户端信息已加载
-		if err != nil {
-			log.Printf("Failed to get client info for %s: %v", record.Client, err)
-			return 0
-		}
-		if record.SwapTotal > 0 {
+		if client.SwapTotal > 0 {
 			return float32(record.Swap) / float32(client.SwapTotal) * 100
 		}
 		return 0
@@ -174,12 +167,7 @@ func getMetricValue(record models.Record, metric string) float32 {
 	case "temp":
 		return record.Temp
 	case "disk":
-		client, err := clients.GetClientByUUID(record.Client) // 确保客户端信息已加载
-		if err != nil {
-			log.Printf("Failed to get client info for %s: %v", record.Client, err)
-			return 0
-		}
-		if record.DiskTotal > 0 {
+		if client.DiskTotal > 0 {
 			return float32(record.Disk) / float32(client.DiskTotal) * 100
 		}
 		return 0
@@ -210,12 +198,24 @@ func bytesPerSecondToMbps(bytesPerSecond int64) float32 {
 	return float32(float64(bytesPerSecond) * 8 / 1_000_000)
 }
 
+func loadClientInfoMap(clientUUIDs []string) map[string]models.Client {
+	clientList, err := loadGetClientsByUUIDs(clientUUIDs)
+	if err != nil {
+		log.Printf("Failed to preload client info for load notifications: %v", err)
+		return map[string]models.Client{}
+	}
+	clientMap := make(map[string]models.Client, len(clientList))
+	for _, client := range clientList {
+		clientMap[client.UUID] = client
+	}
+	return clientMap
+}
+
 // sendLoadNotification 发送负载通知
-func sendLoadNotification(clientUUIDs []string, task models.LoadNotification) {
+func sendLoadNotification(clientUUIDs []string, task models.LoadNotification, clientInfo map[string]models.Client) {
 	ex_clients := []models.Client{}
 	for _, clientUUID := range clientUUIDs {
-		cl, err := clients.GetClientByUUID(clientUUID)
-		if err == nil {
+		if cl, ok := clientInfo[clientUUID]; ok {
 			ex_clients = append(ex_clients, cl)
 		}
 	}

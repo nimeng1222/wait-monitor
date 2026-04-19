@@ -5,21 +5,22 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"sync"
 	"time"
 
-	"log"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
+	"github.com/patrickmn/go-cache"
 	"github.com/wait/wait/api"
 	"github.com/wait/wait/common"
 	"github.com/wait/wait/database/models"
 	"github.com/wait/wait/database/tasks"
+	logutil "github.com/wait/wait/utils/log"
 	"github.com/wait/wait/utils/notifier"
 	"github.com/wait/wait/ws"
-	"github.com/patrickmn/go-cache"
 )
 
 const (
@@ -99,18 +100,14 @@ func UploadReport(c *gin.Context) {
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 1<<20) // 1MB
 	bodyBytes, err := io.ReadAll(c.Request.Body)
 	if err != nil {
-		log.Println("Failed to read request body:", err)
+		logutil.Warn("REPORT", "failed to read report request body",
+			slog.String("error", err.Error()),
+			slog.String("remote_ip", c.ClientIP()),
+		)
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request body"})
 		return
 	}
 
-	var data map[string]interface{}
-	err = json.Unmarshal(bodyBytes, &data)
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request body"})
-		return
-	}
-	// Save report to database
 	var report common.Report
 	err = json.Unmarshal(bodyBytes, &report)
 	if err != nil {
@@ -156,7 +153,7 @@ func WebSocketReport(c *gin.Context) {
 	}
 	upgrader := websocket.Upgrader{
 		CheckOrigin: func(r *http.Request) bool {
-			return true // 被控
+			return ws.CheckAgentOrigin(r)
 		},
 	}
 	// Upgrade the HTTP connection to a WebSocket connection
@@ -178,19 +175,27 @@ func WebSocketReport(c *gin.Context) {
 
 	_, message, err := conn.ReadMessage()
 	if err != nil {
-		log.Println("Error reading message:", err)
+		logutil.Warn("REPORT", "failed to read initial websocket message",
+			slog.String("client_uuid", uuid),
+			slog.String("error", err.Error()),
+		)
 		return
 	}
 
 	// 接受新连接，并处理旧连接
 	if oldConn, exists := ws.GetConnectedClients()[uuid]; exists {
-		log.Printf("Client %s is reconnecting. Closing the old connection.", uuid)
+		logutil.Info("REPORT", "client reconnect detected; closing old connection",
+			slog.String("client_uuid", uuid),
+		)
 
 		// 强制关闭旧连接。这将导致旧连接的 ReadMessage() 循环出错退出。
 		go oldConn.Close()
 	}
 	ws.SetConnectedClients(uuid, conn)
-	log.Printf("Client %s is reconnect success, connID: %d", uuid, conn.ID)
+	logutil.Info("REPORT", "client websocket connected",
+		slog.String("client_uuid", uuid),
+		slog.Int64("conn_id", conn.ID),
+	)
 	go notifier.OnlineNotification(uuid, conn.ID)
 	defer func() {
 		ws.DeleteClientConditionally(uuid, conn)
@@ -206,7 +211,10 @@ func WebSocketReport(c *gin.Context) {
 		_, message, err := conn.ReadMessage()
 		if err != nil {
 			if websocket.IsUnexpectedCloseError(err, websocket.CloseGoingAway, websocket.CloseAbnormalClosure) {
-				log.Printf("Client %s connection error: %v", uuid, err)
+				logutil.Warn("REPORT", "client websocket closed unexpectedly",
+					slog.String("client_uuid", uuid),
+					slog.String("error", err.Error()),
+				)
 			}
 			break // 任何读错误（包括超时）都意味着连接已断开，退出循环
 		}
@@ -261,20 +269,39 @@ func processMessage(conn *ws.SafeConn, message []byte, uuid string) {
 		}
 		tasks.SavePingRecord(pingResult)
 	default:
-		log.Printf("Unknown message type: %s", msgType.Type)
+		logutil.Warn("REPORT", "received unknown report message type",
+			slog.String("client_uuid", uuid),
+			slog.String("message_type", msgType.Type),
+		)
 		conn.WriteJSON(gin.H{"status": "error", "error": "Unknown message type"})
 	}
 }
 
+func trimRecentReports(reports []common.Report, now time.Time) []common.Report {
+	if len(reports) == 0 {
+		return nil
+	}
+	cutoff := now.Add(-time.Minute).Unix()
+	trimmed := reports[:0]
+	for _, report := range reports {
+		if report.UpdatedAt.Unix() >= cutoff {
+			trimmed = append(trimmed, report)
+		}
+	}
+	return trimmed
+}
+
 func SaveClientReport(uuid string, report common.Report) error {
-	reports, _ := api.Records.Get(uuid)
+	existing, _ := api.Records.Get(uuid)
+	reports, _ := existing.([]common.Report)
 	if reports == nil {
 		reports = []common.Report{}
 	}
+	reports = trimRecentReports(reports, report.UpdatedAt)
 	if report.CPU.Usage < 0.01 {
 		report.CPU.Usage = 0.01
 	}
-	reports = append(reports.([]common.Report), report)
+	reports = append(reports, report)
 	api.Records.Set(uuid, reports, cache.DefaultExpiration)
 
 	return nil

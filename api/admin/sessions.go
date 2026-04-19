@@ -16,7 +16,7 @@ func GetSessions(c *gin.Context) {
 		return
 	}
 	current, _ := c.Cookie("session_token")
-	c.JSON(200, gin.H{"status": "success", "current": current, "data": ss})
+	c.JSON(200, gin.H{"status": "success", "current": accounts.SessionPublicID(current), "data": ss})
 }
 
 func DeleteSession(c *gin.Context) {

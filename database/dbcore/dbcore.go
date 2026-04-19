@@ -461,7 +461,14 @@ func GetDBInstance() *gorm.DB {
 			if err := instance.Exec("PRAGMA journal_mode = WAL;").Error; err != nil {
 				log.Printf("Failed to enable WAL mode for SQLite: %v", err)
 			}
-			instance.Exec("VACUUM;")
+			sqlDB, dbErr := instance.DB()
+			if dbErr != nil {
+				log.Fatalf("Failed to access SQLite connection pool: %v", dbErr)
+			}
+			sqlDB.SetMaxOpenConns(1)
+			sqlDB.SetMaxIdleConns(1)
+			sqlDB.SetConnMaxLifetime(5 * time.Minute)
+			sqlDB.SetConnMaxIdleTime(5 * time.Minute)
 			instance.Exec("PRAGMA wal_checkpoint(TRUNCATE);")
 		// case "mysql":
 		// 	// MySQL 连接

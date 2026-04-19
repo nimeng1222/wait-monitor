@@ -23,12 +23,18 @@ func GetPublicPingTasks(c *gin.Context) {
 		return
 	}
 
+	hiddenMap, err := loadHiddenClientMapForRequest(c)
+	if err != nil {
+		api.RespondError(c, http.StatusInternalServerError, "Failed to retrieve hidden client information: "+err.Error())
+		return
+	}
+
 	publicTasks := make([]PublicPingTask, len(tasks))
 	for i, task := range tasks {
 		publicTasks[i] = PublicPingTask{
 			Id:       task.Id,
 			Name:     task.Name,
-			Clients:  task.Clients,
+			Clients:  filterVisibleClientIDs(task.Clients, hiddenMap),
 			Type:     task.Type,
 			Interval: task.Interval,
 		}

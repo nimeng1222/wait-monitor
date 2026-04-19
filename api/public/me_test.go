@@ -2,26 +2,47 @@ package public
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 
 	"github.com/gin-gonic/gin"
-	"github.com/wait/wait/database/accounts"
 	"github.com/stretchr/testify/assert"
+	"github.com/wait/wait/database/models"
 )
 
 func TestGetMe(t *testing.T) {
-	// 设置测试模式
 	gin.SetMode(gin.TestMode)
-
-	// 创建测试用户
-	user, err := accounts.CreateAccount("testuser", "password")
-	if err != nil {
-		t.Fatalf("Failed to create test user: %v", err)
+	originalGetMeSessionUUID := getMeSessionUUID
+	originalGetMeUserByUUID := getMeUserByUUID
+	getMeSessionUUID = func(session string) (string, error) {
+		switch session {
+		case "valid_session":
+			return "user-1", nil
+		case "deleted_user_session":
+			return "user-2", nil
+		default:
+			return "", errors.New("session not found")
+		}
 	}
-	uuid := user.UUID
-	sessionToken, _ := accounts.CreateSession(uuid, 2592000, "test_user_agent", "127.0.0.1", "oauth")
+	getMeUserByUUID = func(uuid string) (models.User, error) {
+		switch uuid {
+		case "user-1":
+			return models.User{
+				UUID:     "user-1",
+				Username: "testuser",
+				SSOType:  "",
+				SSOID:    "",
+			}, nil
+		default:
+			return models.User{}, errors.New("user not found")
+		}
+	}
+	defer func() {
+		getMeSessionUUID = originalGetMeSessionUUID
+		getMeUserByUUID = originalGetMeUserByUUID
+	}()
 
 	tests := []struct {
 		name           string
@@ -31,10 +52,15 @@ func TestGetMe(t *testing.T) {
 	}{
 		{
 			name:           "有效的会话",
-			sessionToken:   sessionToken,
+			sessionToken:   "valid_session",
 			expectedStatus: http.StatusOK,
 			expectedBody: map[string]interface{}{
-				"username": "testuser",
+				"username":    "testuser",
+				"logged_in":   true,
+				"uuid":        "user-1",
+				"sso_type":    "",
+				"sso_id":      "",
+				"2fa_enabled": false,
 			},
 		},
 		{
@@ -42,7 +68,17 @@ func TestGetMe(t *testing.T) {
 			sessionToken:   "invalid_token",
 			expectedStatus: http.StatusOK,
 			expectedBody: map[string]interface{}{
-				"username": "Guest",
+				"username":  "Guest",
+				"logged_in": false,
+			},
+		},
+		{
+			name:           "会话存在但用户已不存在",
+			sessionToken:   "deleted_user_session",
+			expectedStatus: http.StatusOK,
+			expectedBody: map[string]interface{}{
+				"username":  "Guest",
+				"logged_in": false,
 			},
 		},
 		{
@@ -50,7 +86,8 @@ func TestGetMe(t *testing.T) {
 			sessionToken:   "",
 			expectedStatus: http.StatusOK,
 			expectedBody: map[string]interface{}{
-				"username": "Guest",
+				"username":  "Guest",
+				"logged_in": false,
 			},
 		},
 	}
@@ -88,8 +125,4 @@ func TestGetMe(t *testing.T) {
 			assert.Equal(t, tt.expectedBody, response)
 		})
 	}
-
-	// 清除测试数据
-	accounts.DeleteAccountByUsername("testuser")
-	accounts.DeleteAllSessions()
 }

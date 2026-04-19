@@ -13,7 +13,6 @@ import (
 	"github.com/wait/wait/config"
 	"github.com/wait/wait/database"
 	"github.com/wait/wait/database/clients"
-	"github.com/wait/wait/database/dbcore"
 	"github.com/wait/wait/database/models"
 	"github.com/wait/wait/database/tasks"
 	"github.com/wait/wait/utils"
@@ -25,6 +24,13 @@ import (
 
 // pingstats:<uuid>
 var pingStatsCache = cache.New(1*time.Minute, 2*time.Minute)
+
+const apiKeyAdminUUID = "00000000-0000-0000-0000-000000000000"
+
+var (
+	resolveClientUUIDByToken = clients.GetClientUUIDByToken
+	loadHiddenClientUUIDMap  = clients.GetHiddenClientUUIDMap
+)
 
 type pingStat struct {
 	Name   string  `json:"name"`
@@ -421,11 +427,24 @@ func getMe(ctx context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) 
 	}
 
 	meta := rpc.MetaFromContext(ctx)
+	if meta == nil {
+		meta = &rpc.ContextMeta{Permission: "guest"}
+	}
 
 	switch meta.Permission {
 	case "admin":
-		resp.TwoFAEnabled = meta.User.TwoFactor != ""
 		resp.LoggedIn = true
+		if meta.User == nil {
+			resp.SSOId = "api_key"
+			resp.SSOType = "api_key"
+			resp.Username = "api_key"
+			resp.UUID = meta.UserUUID
+			if resp.UUID == "" {
+				resp.UUID = apiKeyAdminUUID
+			}
+			return resp, nil
+		}
+		resp.TwoFAEnabled = meta.User.TwoFactor != ""
 		resp.SSOId = meta.User.SSOID
 		resp.SSOType = meta.User.SSOType
 		resp.Username = meta.User.Username
@@ -439,10 +458,12 @@ func getMe(ctx context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) 
 		resp.SSOId = "client"
 		resp.SSOType = "client"
 		resp.Username = "client"
-		resp.UUID = meta.ClientToken
-		client, err := clients.GetClientUUIDByToken(meta.ClientToken)
-		if err != nil {
-			resp.UUID = client
+		resp.UUID = meta.ClientUUID
+		if resp.UUID == "" && meta.ClientToken != "" {
+			clientUUID, err := resolveClientUUIDByToken(meta.ClientToken)
+			if err == nil {
+				resp.UUID = clientUUID
+			}
 		}
 		return resp, nil
 	default:
@@ -469,20 +490,19 @@ func getNodeRecentStatus(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rp
 		return nil, rpc.MakeError(rpc.InvalidParams, "UUID is required", params)
 	}
 	meta := rpc.MetaFromContext(ctx)
-	// 登录状态检查
-	isLogin := false
-	if meta.Permission == "admin" {
-		isLogin = true
+	if meta == nil {
+		meta = &rpc.ContextMeta{Permission: "guest"}
 	}
+	// 登录状态检查
+	isLogin := meta.Permission == "admin"
 
 	// 仅在未登录时需要 Hidden 信息做过滤
 	hiddenMap := map[string]bool{}
 	if !isLogin {
-		var hiddenClients []models.Client
-		db := dbcore.GetDBInstance()
-		_ = db.Select("uuid").Where("hidden = ?", true).Find(&hiddenClients).Error
-		for _, cli := range hiddenClients {
-			hiddenMap[cli.UUID] = true
+		var err error
+		hiddenMap, err = loadHiddenClientUUIDMap()
+		if err != nil {
+			return nil, rpc.MakeError(rpc.InternalError, "Failed to get hidden client info", err.Error())
 		}
 
 		if hiddenMap[params.UUID] {

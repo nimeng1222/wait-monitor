@@ -1,19 +1,20 @@
 package api
 
 import (
-	"log"
+	"log/slog"
 	"net/http"
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/wait/wait/common"
 	"github.com/patrickmn/go-cache"
+	"github.com/wait/wait/common"
 
 	"strconv"
 
 	"github.com/wait/wait/database/dbcore"
 	"github.com/wait/wait/database/models"
 	"github.com/wait/wait/utils"
+	logutil "github.com/wait/wait/utils/log"
 )
 
 var (
@@ -33,7 +34,9 @@ func SaveClientReportToDB() error {
 
 		reports, ok := x.Object.([]common.Report)
 		if !ok {
-			log.Printf("Invalid report type for UUID %s", uuid)
+			logutil.Warn("REPORT", "invalid report cache payload type",
+				slog.String("client_uuid", uuid),
+			)
 			continue
 		}
 
@@ -73,7 +76,10 @@ func SaveClientReportToDB() error {
 			deduped = append(deduped, rec)
 		}
 		if err := db.Model(&models.Record{}).Create(&deduped).Error; err != nil {
-			log.Printf("Failed to save records to database: %v", err)
+			logutil.Error("REPORT", "failed to save aggregated records",
+				slog.Int("count", len(deduped)),
+				slog.String("error", err.Error()),
+			)
 			return err
 		}
 	}
@@ -91,7 +97,10 @@ func SaveClientReportToDB() error {
 			gpuDeduped = append(gpuDeduped, rec)
 		}
 		if err := db.Model(&models.GPURecord{}).Create(&gpuDeduped).Error; err != nil {
-			log.Printf("Failed to save GPU records to database: %v", err)
+			logutil.Error("REPORT", "failed to save aggregated gpu records",
+				slog.Int("count", len(gpuDeduped)),
+				slog.String("error", err.Error()),
+			)
 			return err
 		}
 	}

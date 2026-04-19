@@ -3,13 +3,15 @@ package public
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 
 	"github.com/gin-gonic/gin"
-	"github.com/wait/wait/database/accounts"
 	"github.com/stretchr/testify/assert"
+	"github.com/wait/wait/database/accounts"
+	"github.com/wait/wait/database/models"
 )
 
 func TestLogin(t *testing.T) {
@@ -30,9 +32,7 @@ func TestLogin(t *testing.T) {
 			},
 			expectedStatus: http.StatusOK,
 			expectedBody: map[string]interface{}{
-				"set-cookie": map[string]interface{}{
-					"session_token": "",
-				},
+				"status": "success",
 			},
 		},
 		{
@@ -43,8 +43,8 @@ func TestLogin(t *testing.T) {
 			},
 			expectedStatus: http.StatusBadRequest,
 			expectedBody: map[string]interface{}{
-				"status": "error",
-				"error":  "Invalid request body",
+				"status":  "error",
+				"message": "Invalid request body: Username and password are required",
 			},
 		},
 		{
@@ -55,8 +55,8 @@ func TestLogin(t *testing.T) {
 			},
 			expectedStatus: http.StatusUnauthorized,
 			expectedBody: map[string]interface{}{
-				"status": "error",
-				"error":  "Invalid credentials",
+				"status":  "error",
+				"message": "Invalid credentials",
 			},
 		},
 	}
@@ -88,8 +88,24 @@ func TestLogin(t *testing.T) {
 
 			// 断言响应体
 			if tt.expectedStatus == http.StatusOK {
-				// 对于成功的情况，我们只检查响应结构，不检查具体的 session token
-				assert.Contains(t, response, "set-cookie")
+				assert.Equal(t, tt.expectedBody["status"], response["status"])
+				data, ok := response["data"].(map[string]interface{})
+				assert.True(t, ok)
+				setCookie, ok := data["set-cookie"].(map[string]interface{})
+				assert.True(t, ok)
+				assert.NotEmpty(t, setCookie["session_token"])
+
+				var sessionCookie *http.Cookie
+				for _, cookie := range w.Result().Cookies() {
+					if cookie.Name == "session_token" {
+						sessionCookie = cookie
+						break
+					}
+				}
+				if assert.NotNil(t, sessionCookie) {
+					assert.True(t, sessionCookie.HttpOnly)
+					assert.Equal(t, http.SameSiteStrictMode, sessionCookie.SameSite)
+				}
 			} else {
 				assert.Equal(t, tt.expectedBody, response)
 			}
@@ -98,4 +114,52 @@ func TestLogin(t *testing.T) {
 	// 清除测试数据
 	accounts.DeleteAccountByUsername("testuser")
 	accounts.DeleteAllSessions()
+}
+
+func TestLoginFailsWhenUserLookupFailsAfterPasswordCheck(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	originalGetDisablePasswordLogin := getDisablePasswordLogin
+	originalCheckLoginPassword := checkLoginPassword
+	originalLoadLoginUserByUUID := loadLoginUserByUUID
+	getDisablePasswordLogin = func() (bool, error) {
+		return false, nil
+	}
+	checkLoginPassword = func(username, passwd string) (string, bool) {
+		if username == "testuser_lookup_error" && passwd == "correctpassword" {
+			return "user-1", true
+		}
+		return "", false
+	}
+	loadLoginUserByUUID = func(uuid string) (models.User, error) {
+		return models.User{}, errors.New("database unavailable")
+	}
+	defer func() {
+		getDisablePasswordLogin = originalGetDisablePasswordLogin
+		checkLoginPassword = originalCheckLoginPassword
+		loadLoginUserByUUID = originalLoadLoginUserByUUID
+	}()
+
+	router := gin.New()
+	router.POST("/login", Login)
+
+	jsonBody, _ := json.Marshal(LoginRequest{
+		Username: "testuser_lookup_error",
+		Password: "correctpassword",
+	})
+	req, _ := http.NewRequest("POST", "/login", bytes.NewBuffer(jsonBody))
+	req.Header.Set("Content-Type", "application/json")
+
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+
+	assert.Equal(t, http.StatusInternalServerError, w.Code)
+
+	var response map[string]interface{}
+	err := json.Unmarshal(w.Body.Bytes(), &response)
+	assert.NoError(t, err)
+	assert.Equal(t, map[string]interface{}{
+		"status":  "error",
+		"message": "Failed to load user information",
+	}, response)
 }

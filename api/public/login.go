@@ -20,8 +20,16 @@ type LoginRequest struct {
 	TwoFa    string `json:"2fa_code"`
 }
 
+var (
+	getDisablePasswordLogin = func() (bool, error) {
+		return config.GetAs[bool](config.DisablePasswordLoginKey, false)
+	}
+	checkLoginPassword  = accounts.CheckPassword
+	loadLoginUserByUUID = accounts.GetUserByUUID
+)
+
 func Login(c *gin.Context) {
-	DisablePasswordLogin, _ := config.GetAs[bool](config.DisablePasswordLoginKey, false)
+	DisablePasswordLogin, _ := getDisablePasswordLogin()
 	if DisablePasswordLogin {
 		api.RespondError(c, http.StatusForbidden, "Password login is disabled")
 		return
@@ -44,13 +52,17 @@ func Login(c *gin.Context) {
 		return
 	}
 
-	uuid, success := accounts.CheckPassword(data.Username, data.Password)
+	uuid, success := checkLoginPassword(data.Username, data.Password)
 	if !success {
 		api.RespondError(c, http.StatusUnauthorized, "Invalid credentials")
 		return
 	}
 	// 2FA
-	user, _ := accounts.GetUserByUUID(uuid)
+	user, err := loadLoginUserByUUID(uuid)
+	if err != nil {
+		api.RespondError(c, http.StatusInternalServerError, "Failed to load user information")
+		return
+	}
 	if user.TwoFactor != "" { // 开启了2FA
 		if data.TwoFa == "" {
 			api.RespondError(c, http.StatusUnauthorized, "2FA code is required")

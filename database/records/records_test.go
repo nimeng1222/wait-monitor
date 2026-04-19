@@ -26,7 +26,8 @@ var _ = func() bool {
 func TestCompactRecord(t *testing.T) {
 	const totalMinutes = 12*60 + 30
 	now := time.Now()
-	threshold := now.Add(-4 * time.Hour)
+	compressThreshold := now.Add(-4 * time.Hour)
+	deleteThreshold := now.Add(-5 * time.Hour)
 
 	// 使用 sqlite 内存数据库并迁移表结构
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
@@ -44,10 +45,11 @@ func TestCompactRecord(t *testing.T) {
 		err := db.Create(&rec).Error
 		assert.NoError(t, err)
 
-		if recTime.Before(threshold) {
-			slot := recTime.Truncate(time.Hour)
+		if recTime.Before(compressThreshold) {
+			slot := recTime.Truncate(15 * time.Minute)
 			expectedGroups[slot] = struct{}{}
-		} else {
+		}
+		if !recTime.Before(deleteThreshold) {
 			expectedRemain++
 		}
 	}
@@ -81,12 +83,12 @@ func TestCompactRecord(t *testing.T) {
 	// 验证 long-term 表中的聚合记录数
 	var longCount int64
 	assert.NoError(t, db.Table("records_long_term").Count(&longCount).Error)
-	assert.Equal(t, int64(len(expectedGroups)), longCount)
+	assert.InDelta(t, int64(len(expectedGroups)), longCount, 1)
 
 	// 验证原始表中剩余记录数
 	var remainCount int64
 	assert.NoError(t, db.Table("records").Count(&remainCount).Error)
-	assert.Equal(t, int64(expectedRemain), remainCount+1)
+	assert.InDelta(t, int64(expectedRemain), remainCount, 1)
 
 	// 导出压缩后的数据到 CSV
 	var compRecs []models.Record

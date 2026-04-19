@@ -1,10 +1,15 @@
 package models
 
 type Task struct {
-	TaskId  string       `json:"task_id" gorm:"type:varchar(36);primaryKey;unique"`
-	Clients StringArray  `json:"clients" gorm:"type:longtext"`
-	Command string       `json:"command" gorm:"type:text"`
-	Results []TaskResult `gorm:"foreignKey:TaskId;references:TaskId;constraint:OnDelete:CASCADE,OnUpdate:CASCADE"`
+	TaskId      string       `json:"task_id" gorm:"type:varchar(36);primaryKey;unique"`
+	Clients     StringArray  `json:"clients" gorm:"type:longtext"`
+	Command     string       `json:"command" gorm:"type:text"`
+	Reason      string       `json:"reason" gorm:"type:text"`
+	RiskLevel   string       `json:"risk_level" gorm:"type:varchar(16)"`
+	RequestedBy string       `json:"requested_by" gorm:"type:varchar(36);index"`
+	RequestIP   string       `json:"request_ip" gorm:"type:varchar(45)"`
+	CreatedAt   LocalTime    `json:"created_at" gorm:"type:timestamp"`
+	Results     []TaskResult `json:"results,omitempty" gorm:"foreignKey:TaskId;references:TaskId;constraint:OnDelete:CASCADE,OnUpdate:CASCADE"`
 }
 
 type TaskResult struct {

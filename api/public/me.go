@@ -6,18 +6,23 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+var (
+	getMeSessionUUID = accounts.GetSession
+	getMeUserByUUID  = accounts.GetUserByUUID
+)
+
 func GetMe(c *gin.Context) {
 	session, err := c.Cookie("session_token")
 	if err != nil {
 		c.JSON(200, gin.H{"username": "Guest", "logged_in": false})
 		return
 	}
-	uuid, err := accounts.GetSession(session)
+	uuid, err := getMeSessionUUID(session)
 	if err != nil {
 		c.JSON(200, gin.H{"username": "Guest", "logged_in": false})
 		return
 	}
-	user, err := accounts.GetUserByUUID(uuid)
+	user, err := getMeUserByUUID(uuid)
 	if err != nil {
 		c.JSON(200, gin.H{"username": "Guest", "logged_in": false})
 		return

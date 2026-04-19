@@ -1,19 +1,45 @@
 package tasks
 
 import (
+	"strings"
 	"time"
 
 	"github.com/wait/wait/database/dbcore"
 	"github.com/wait/wait/database/models"
 )
 
-func CreateTask(taskId string, clients []string, command string) error {
+type CreateTaskOptions struct {
+	Reason      string
+	RiskLevel   string
+	RequestedBy string
+	RequestIP   string
+	CreatedAt   models.LocalTime
+}
+
+type TaskQueryOptions struct {
+	Limit       int
+	RiskLevel   string
+	RequestedBy string
+	Client      string
+	Keyword     string
+}
+
+func CreateTask(taskId string, clients []string, command string, opts CreateTaskOptions) error {
 	db := dbcore.GetDBInstance()
+	createdAt := opts.CreatedAt
+	if time.Time(createdAt).IsZero() {
+		createdAt = models.FromTime(time.Now())
+	}
 	// Create a new task in the database with clients as JSON array
 	task := models.Task{
-		TaskId:  taskId,
-		Clients: models.StringArray(clients),
-		Command: command,
+		TaskId:      taskId,
+		Clients:     models.StringArray(clients),
+		Command:     command,
+		Reason:      opts.Reason,
+		RiskLevel:   opts.RiskLevel,
+		RequestedBy: opts.RequestedBy,
+		RequestIP:   opts.RequestIP,
+		CreatedAt:   createdAt,
 	}
 	if err := db.Create(&task).Error; err != nil {
 		return err
@@ -26,7 +52,7 @@ func CreateTask(taskId string, clients []string, command string) error {
 			Result:     "",
 			ExitCode:   nil,
 			FinishedAt: nil,
-			CreatedAt:  models.FromTime(time.Now()),
+			CreatedAt:  createdAt,
 		})
 	}
 	if len(taskResults) > 0 {
@@ -64,12 +90,41 @@ func GetAllTasksResultByUUID(uuid string) ([]models.TaskResult, error) {
 	}
 	return results, nil
 }
-func GetAllTasks() ([]models.Task, error) {
+func GetTasks(opts TaskQueryOptions) ([]models.Task, error) {
 	var tasks []models.Task
-	if err := dbcore.GetDBInstance().Find(&tasks).Error; err != nil {
+	query := dbcore.GetDBInstance().Model(&models.Task{}).Order("created_at DESC")
+
+	if riskLevel := strings.TrimSpace(opts.RiskLevel); riskLevel != "" {
+		query = query.Where("LOWER(risk_level) = ?", strings.ToLower(riskLevel))
+	}
+	if requestedBy := strings.TrimSpace(opts.RequestedBy); requestedBy != "" {
+		query = query.Where("requested_by = ?", requestedBy)
+	}
+	if client := strings.TrimSpace(opts.Client); client != "" {
+		query = query.Where("clients LIKE ?", "%"+client+"%")
+	}
+	if keyword := strings.TrimSpace(opts.Keyword); keyword != "" {
+		likeKeyword := "%" + strings.ToLower(keyword) + "%"
+		query = query.Where(
+			"LOWER(task_id) LIKE ? OR LOWER(command) LIKE ? OR LOWER(reason) LIKE ? OR LOWER(request_ip) LIKE ?",
+			likeKeyword,
+			likeKeyword,
+			likeKeyword,
+			likeKeyword,
+		)
+	}
+	if opts.Limit > 0 {
+		query = query.Limit(opts.Limit)
+	}
+
+	if err := query.Find(&tasks).Error; err != nil {
 		return nil, err
 	}
 	return tasks, nil
+}
+
+func GetAllTasks() ([]models.Task, error) {
+	return GetTasks(TaskQueryOptions{})
 }
 
 func GetTaskResultsByTaskId(taskId string) ([]models.TaskResult, error) {

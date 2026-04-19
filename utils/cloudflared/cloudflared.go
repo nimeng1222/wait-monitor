@@ -1,7 +1,9 @@
 package cloudflared
 
 import (
+	"archive/tar"
 	"bufio"
+	"compress/gzip"
 	"fmt"
 	"io"
 	"log"
@@ -9,19 +11,40 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"strings"
+	"sync/atomic"
+	"time"
+)
+
+var (
+	httpGet                 = http.Get
+	execCommand             = exec.Command
+	cloudflaredStartupDelay = 5 * time.Second
 )
 
 func downloadCloudflared(downloadURL, filePath string) error {
 	log.Println("downloading cloudflared...")
-	resp, err := http.Get(downloadURL)
+	resp, err := httpGet(downloadURL)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		return fmt.Errorf("failed to download cloudflared: unexpected status %s", resp.Status)
+	}
 	out, err := os.Create(filePath)
 	if err != nil {
 		return err
 	}
+	shouldCleanup := true
+	defer func() {
+		if shouldCleanup {
+			if removeErr := os.Remove(filePath); removeErr != nil && !os.IsNotExist(removeErr) {
+				log.Printf("failed to remove partial cloudflared download %s: %v", filePath, removeErr)
+			}
+		}
+	}()
+
 	_, err = io.Copy(out, resp.Body)
 	closeErr := out.Close() // 先关闭文件
 	if err != nil {
@@ -36,16 +59,117 @@ func downloadCloudflared(downloadURL, filePath string) error {
 			return err
 		}
 	}
+	shouldCleanup = false
 	return nil
 }
 
 var cloudflaredCmd *exec.Cmd
+
+func isGzipArchive(filePath string) bool {
+	file, err := os.Open(filePath)
+	if err != nil {
+		return false
+	}
+	defer file.Close()
+
+	header := make([]byte, 2)
+	if _, err := io.ReadFull(file, header); err != nil {
+		return false
+	}
+
+	return header[0] == 0x1f && header[1] == 0x8b
+}
+
+func extractTarGzBinary(archivePath, filePath string) error {
+	archive, err := os.Open(archivePath)
+	if err != nil {
+		return err
+	}
+	defer archive.Close()
+
+	gzr, err := gzip.NewReader(archive)
+	if err != nil {
+		return err
+	}
+	defer gzr.Close()
+
+	tr := tar.NewReader(gzr)
+	for {
+		header, err := tr.Next()
+		if err == io.EOF {
+			return fmt.Errorf("no executable found in archive %s", archivePath)
+		}
+		if err != nil {
+			return err
+		}
+		if header.Typeflag != tar.TypeReg {
+			continue
+		}
+
+		out, err := os.Create(filePath)
+		if err != nil {
+			return err
+		}
+		if _, err := io.Copy(out, tr); err != nil {
+			out.Close()
+			return err
+		}
+		if err := out.Close(); err != nil {
+			return err
+		}
+		return os.Chmod(filePath, 0755)
+	}
+}
+
+func ensureDarwinExecutable(filePath, archivePath string) (string, error) {
+	if _, err := os.Stat(filePath); err == nil && !isGzipArchive(filePath) {
+		return filePath, nil
+	}
+
+	legacyArchivePath := filePath
+	legacyExecPath := filePath + ".bin"
+	if _, err := os.Stat(archivePath); err == nil {
+		return filePath, extractTarGzBinary(archivePath, filePath)
+	}
+	if _, err := os.Stat(legacyExecPath); err == nil && !isGzipArchive(legacyExecPath) {
+		return legacyExecPath, nil
+	}
+	if _, err := os.Stat(legacyArchivePath); err == nil && isGzipArchive(legacyArchivePath) {
+		return legacyExecPath, extractTarGzBinary(legacyArchivePath, legacyExecPath)
+	}
+
+	return "", fmt.Errorf("cloudflared archive not found")
+}
+
+func isCloudflaredReadyLog(line string) bool {
+	line = strings.ToLower(line)
+	return strings.Contains(line, "registered tunnel connection") ||
+		strings.Contains(line, "connection registered")
+}
+
+func streamCloudflaredLogs(reader io.Reader, ready chan<- struct{}) {
+	scanner := bufio.NewScanner(reader)
+	for scanner.Scan() {
+		line := scanner.Text()
+		log.Printf("[cloudflared] %s", line)
+		if isCloudflaredReadyLog(line) {
+			select {
+			case ready <- struct{}{}:
+			default:
+			}
+		}
+	}
+}
 
 func RunCloudflared() error {
 	var (
 		downloadURL string
 		fileName    = "cloudflared"
 	)
+	token := strings.TrimSpace(os.Getenv("WAIT_CLOUDFLARED_TOKEN"))
+	if token == "" {
+		return fmt.Errorf("WAIT_CLOUDFLARED_TOKEN is required")
+	}
 	if _, err := os.Stat("data"); os.IsNotExist(err) {
 		os.Mkdir("data", 0755)
 	}
@@ -88,18 +212,37 @@ func RunCloudflared() error {
 	}
 
 	filePath := "data/" + fileName
-	if _, err := os.Stat(filePath); os.IsNotExist(err) {
-		err := downloadCloudflared(downloadURL, filePath)
+	downloadPath := filePath
+	if runtime.GOOS == "darwin" {
+		downloadPath = filePath + ".tgz"
+	}
+	needDownload := false
+	if _, err := os.Stat(downloadPath); os.IsNotExist(err) {
+		needDownload = true
+		if runtime.GOOS == "darwin" {
+			if _, legacyErr := os.Stat(filePath); legacyErr == nil {
+				needDownload = false
+			}
+		}
+	}
+	if needDownload {
+		err := downloadCloudflared(downloadURL, downloadPath)
+		if err != nil {
+			return err
+		}
+	}
+	if runtime.GOOS == "darwin" {
+		var err error
+		filePath, err = ensureDarwinExecutable(filePath, downloadPath)
 		if err != nil {
 			return err
 		}
 	}
 
 	args := []string{"tunnel", "--no-autoupdate", "run", "--token"}
-	token := os.Getenv("WAIT_CLOUDFLARED_TOKEN")
 	args = append(args, token)
 
-	cmd := exec.Command(filePath, args...)
+	cmd := execCommand(filePath, args...)
 	cloudflaredCmd = cmd
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -112,26 +255,42 @@ func RunCloudflared() error {
 	if err := cmd.Start(); err != nil {
 		return err
 	}
+	ready := make(chan struct{}, 1)
+	waitErr := make(chan error, 1)
+	var startupComplete atomic.Bool
+
+	go streamCloudflaredLogs(stdout, ready)
+	go streamCloudflaredLogs(stderr, ready)
 	go func() {
-		scanner := bufio.NewScanner(stdout)
-		for scanner.Scan() {
-			log.Printf("[cloudflared] %s", scanner.Text())
+		err := cmd.Wait()
+		if !startupComplete.Load() {
+			waitErr <- err
+			return
 		}
-	}()
-	go func() {
-		scanner := bufio.NewScanner(stderr)
-		for scanner.Scan() {
-			log.Printf("[cloudflared] %s", scanner.Text())
-		}
-	}()
-	go func() {
-		if err := cmd.Wait(); err != nil {
+		if err != nil {
 			log.Printf("cloudflared exited with error: %v", err)
 		} else {
 			log.Println("cloudflared exited successfully")
 		}
-		os.Exit(1)
 	}()
+
+	timer := time.NewTimer(cloudflaredStartupDelay)
+	defer timer.Stop()
+	select {
+	case <-ready:
+		startupComplete.Store(true)
+	case err := <-waitErr:
+		startupComplete.Store(true)
+		cloudflaredCmd = nil
+		if err != nil {
+			return fmt.Errorf("cloudflared exited during startup: %w", err)
+		}
+		return fmt.Errorf("cloudflared exited during startup")
+	case <-timer.C:
+		startupComplete.Store(true)
+		Kill()
+		return fmt.Errorf("timed out waiting for cloudflared tunnel readiness")
+	}
 	log.Println("cloudflared started")
 	return nil
 }
