@@ -6,6 +6,7 @@ import (
 	"slices"
 
 	"github.com/gin-gonic/gin"
+	"github.com/wait/wait/api"
 	"github.com/wait/wait/config"
 	"github.com/wait/wait/database/accounts"
 	"github.com/wait/wait/database/auditlog"
@@ -112,6 +113,10 @@ func OAuthCallback(c *gin.Context) {
 
 	// 设置cookie并返回
 	utils.SetCookieSameSite(c, "session_token", session, 2592000, "/", "", true, http.SameSiteStrictMode)
+	if err := api.EnsureCSRFCookie(c); err != nil {
+		c.JSON(500, gin.H{"status": "error", "message": "failed to initialize csrf token"})
+		return
+	}
 	auditlog.Log(c.ClientIP(), user.UUID, "logged in (OAuth)", "login")
 	c.Redirect(302, "/admin")
 }

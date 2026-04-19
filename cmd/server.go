@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
 	"net/http"
@@ -25,6 +26,7 @@ import (
 	"github.com/wait/wait/api/terminal"
 	"github.com/wait/wait/cmd/flags"
 
+	"github.com/spf13/cobra"
 	"github.com/wait/wait/config"
 	"github.com/wait/wait/database"
 	"github.com/wait/wait/database/accounts"
@@ -42,12 +44,37 @@ import (
 	"github.com/wait/wait/utils/messageSender"
 	"github.com/wait/wait/utils/notifier"
 	"github.com/wait/wait/utils/oauth"
-	"github.com/spf13/cobra"
 )
 
 var (
 	DynamicCorsEnabled bool = false
 )
+
+const initialAdminCredentialsPath = "./data/initial-admin-credentials.json"
+
+type initialAdminCredentials struct {
+	Username    string `json:"username"`
+	Password    string `json:"password"`
+	GeneratedAt string `json:"generated_at"`
+}
+
+func writeInitialAdminCredentials(username, password string) (string, error) {
+	if err := os.MkdirAll("./data", 0o700); err != nil {
+		return "", err
+	}
+	payload, err := json.MarshalIndent(initialAdminCredentials{
+		Username:    username,
+		Password:    password,
+		GeneratedAt: time.Now().Format(time.RFC3339),
+	}, "", "  ")
+	if err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(initialAdminCredentialsPath, payload, 0o600); err != nil {
+		return "", err
+	}
+	return initialAdminCredentialsPath, nil
+}
 
 var ServerCmd = &cobra.Command{
 	Use:   "server",
@@ -184,6 +211,7 @@ func RunServer() {
 		if len(c.Request.URL.Path) >= 4 && c.Request.URL.Path[:4] == "/api" {
 			c.Header("Cache-Control", "no-store")
 		}
+		c.Header("Content-Security-Policy", "default-src 'self' https: http: data: blob:; script-src 'self' 'unsafe-inline' 'unsafe-eval' https: http:; style-src 'self' 'unsafe-inline' https: http:; img-src 'self' data: blob: https: http:; font-src 'self' data: https: http:; connect-src 'self' ws: wss: https: http:; object-src 'none'; base-uri 'self'; frame-ancestors 'self'")
 		c.Next()
 	})
 
@@ -221,7 +249,7 @@ func RunServer() {
 		tokenAuthrized.POST("/ping/result", client.UploadPingResult)
 	}
 	// #region 管理员
-	adminAuthrized := r.Group("/api/admin", api.RequireRole(api.RoleAdmin))
+	adminAuthrized := r.Group("/api/admin", api.RequireRole(api.RoleAdmin), api.RequireCSRF())
 	{
 		adminAuthrized.GET("/download/backup", admin.DownloadBackup)
 		adminAuthrized.POST("/upload/backup", admin.UploadBackup)
@@ -406,7 +434,12 @@ func InitDatabase() {
 		if err != nil {
 			panic(err)
 		}
-		log.Println("Default admin account created. Username:", user, ", Password:", passwd)
+		credentialPath, credErr := writeInitialAdminCredentials(user, passwd)
+		if credErr != nil {
+			log.Printf("Default admin account created for %s, but failed to persist initial credentials: %v", user, credErr)
+			return
+		}
+		log.Printf("Default admin account created for %s. Initial credentials written to %s", user, credentialPath)
 	}
 }
 

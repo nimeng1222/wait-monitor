@@ -80,7 +80,9 @@ func migrateInPlace() {
 		}
 	}
 
-	db.AutoMigrate(&ConfigItem{})
+	if err := db.AutoMigrate(&ConfigItem{}); err != nil {
+		panic("failed to migrate config items: " + err.Error())
+	}
 }
 
 // Get 获取原始值 (反序列化为 interface{})

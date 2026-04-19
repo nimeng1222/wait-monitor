@@ -5,10 +5,10 @@ import (
 	"net/http"
 
 	"github.com/gin-gonic/gin"
+	"github.com/pquerna/otp/totp"
 	"github.com/wait/wait/api"
 	"github.com/wait/wait/database/accounts"
 	"github.com/wait/wait/utils"
-	"github.com/pquerna/otp/totp"
 )
 
 func Generate2FA(c *gin.Context) {
@@ -26,7 +26,14 @@ func Generate2FA(c *gin.Context) {
 func Enable2FA(c *gin.Context) {
 	uuid, _ := c.Get("uuid")
 	secret, _ := c.Cookie("2fa_secret")
-	code := c.Query("code")
+	var req struct {
+		Code string `json:"code"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		api.RespondError(c, 400, "2FA secret or code not provided")
+		return
+	}
+	code := req.Code
 	if secret == "" || uuid == nil || code == "" {
 		api.RespondError(c, 400, "2FA secret or code not provided")
 		return

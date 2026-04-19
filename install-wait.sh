@@ -159,7 +159,7 @@ install_binary() {
     log_step "下载 wait 二进制文件..."
     log_info "URL: $download_url"
 
-    if ! curl -fL -o "$BINARY_PATH" "$download_url"; then
+    if ! curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fL -o "$BINARY_PATH" "$download_url"; then
         log_error "下载失败，请确认 release 产物存在且当前安装脚本有权限访问该下载地址"
         return 1
     fi
@@ -187,11 +187,13 @@ install_binary() {
         
         log_step "正在获取初始密码..."
         sleep 5 
-        local password=$(journalctl -u ${SERVICE_NAME} --since "1 minute ago" | grep "admin account created." | tail -n 1 | sed -e 's/.*admin account created.//')
+        local credential_file="${DATA_DIR}/data/initial-admin-credentials.json"
+        local username=$(sed -n 's/.*"username":[[:space:]]*"\([^"]*\)".*/\1/p' "$credential_file" 2>/dev/null | head -n 1)
+        local password=$(sed -n 's/.*"password":[[:space:]]*"\([^"]*\)".*/\1/p' "$credential_file" 2>/dev/null | head -n 1)
         if [ -z "$password" ]; then
-            log_error "未能获取初始密码，请检查日志"
+            log_error "未能读取初始凭据文件，请检查 ${credential_file}"
         fi
-        show_access_info "$password" "$LISTEN_PORT"
+        show_access_info "$username" "$password" "$LISTEN_PORT" "$credential_file"
     else
         log_error "wait 服务启动失败"
         log_info "查看日志: journalctl -u ${SERVICE_NAME} -f"
@@ -226,15 +228,22 @@ EOF
 
 # Show access information
 show_access_info() {
-    local password=$1
-    local port=${2:-$DEFAULT_PORT}
+    local username=$1
+    local password=$2
+    local port=${3:-$DEFAULT_PORT}
+    local credential_file=$4
     echo
     log_success "安装完成！"
     echo
     log_info "访问信息："
     log_info "  URL: http://$(hostname -I | awk '{print $1}'):${port}"
     if [ -n "$password" ]; then
-        log_info "初始登录信息（仅显示一次）: $password"
+        log_info "初始登录信息（仅显示一次）:"
+        log_info "  用户名: ${username:-admin}"
+        log_info "  密码: $password"
+        if [ -n "$credential_file" ]; then
+            log_info "  凭据文件: $credential_file"
+        fi
     fi
     echo
     log_info "服务管理命令："
@@ -272,7 +281,7 @@ upgrade_wait() {
     local download_url="${RELEASE_REPO_URL}/latest/download/${file_name}"
 
     log_step "下载最新版本..."
-    if ! curl -fL -o "$BINARY_PATH" "$download_url"; then
+    if ! curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fL -o "$BINARY_PATH" "$download_url"; then
         log_error "下载失败，正在从备份恢复"
         mv -f "$backup_path" "$BINARY_PATH"
         systemctl start ${SERVICE_NAME}.service

@@ -21,27 +21,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "23"
-
-      - name: Clone and build frontend
+      - name: Verify embedded frontend assets
         run: |
-          git clone https://github.com/nimeng1222/wait-web-next web
-          cd web
-          npm install
-          npm run build
-          cd ..
-          mkdir -p public/defaultTheme/dist
-          rm -rf public/defaultTheme/dist/*
-          cp -r web/dist/* public/defaultTheme/dist/
-          cp -f web/wait-theme.json public/defaultTheme/
-          if [ -f web/preview.png ]; then cp -f web/preview.png public/defaultTheme/; fi
-          if [ -f web/perview.png ]; then cp -f web/perview.png public/defaultTheme/; fi
-          # Compatibility: ensure both filenames exist if only one is present
-          if [ -f public/defaultTheme/preview.png ] && [ ! -f public/defaultTheme/perview.png ]; then cp -f public/defaultTheme/preview.png public/defaultTheme/perview.png; fi
-          if [ -f public/defaultTheme/perview.png ] && [ ! -f public/defaultTheme/preview.png ]; then cp -f public/defaultTheme/perview.png public/defaultTheme/preview.png; fi
+          test -f public/defaultTheme/dist/index.html
+          test -f public/defaultTheme/wait-theme.json
 
       - name: Set up Go
         uses: actions/setup-go@v5
@@ -51,6 +34,10 @@ jobs:
       - name: Install Zig
         run: |
           wget https://ziglang.org/download/0.14.1/zig-x86_64-linux-0.14.1.tar.xz
+          wget https://ziglang.org/download/0.14.1/zig-x86_64-linux-0.14.1.tar.xz.minisig
+          sudo apt-get update
+          sudo apt-get install -y minisign
+          minisign -Vm zig-x86_64-linux-0.14.1.tar.xz -P "RWSGOq2NVecA2UPNdBUZykf1CCb147pkmdtYxgb3Ti+JO/wCYvhbAb/U"
           sudo tar -C /usr/local -Jxf zig-x86_64-linux-0.14.1.tar.xz
           echo "PATH=$PATH:/usr/local/zig-x86_64-linux-0.14.1" >> $GITHUB_ENV
 
@@ -100,3 +87,4 @@ jobs:
           platforms: linux/amd64,linux/arm64
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          provenance: true

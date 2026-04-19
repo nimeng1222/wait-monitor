@@ -21,6 +21,12 @@ import (
 	"gorm.io/gorm"
 )
 
+const (
+	backupRestoreMaxEntries   = 1024
+	backupRestoreMaxFileSize  = 100 << 20
+	backupRestoreMaxTotalSize = 512 << 20
+)
+
 // zipDirectoryExcluding 将 srcDir 打包为 dstZip，exclude 是绝对路径集合需要排除
 func zipDirectoryExcluding(srcDir, dstZip string, exclude map[string]struct{}) error {
 	// 规范化排除路径为绝对路径
@@ -119,6 +125,10 @@ func removeAllInDirExcept(dir string, exclude map[string]struct{}) error {
 
 // unzipToDir 将 zipPath 解压到 dstDir，包含路径遍历保护
 func unzipToDir(zipPath, dstDir string) error {
+	return unzipToDirWithLimits(zipPath, dstDir, backupRestoreMaxEntries, backupRestoreMaxFileSize, backupRestoreMaxTotalSize)
+}
+
+func unzipToDirWithLimits(zipPath, dstDir string, maxEntries int, maxFileSize, maxTotalSize int64) error {
 	zr, err := zip.OpenReader(zipPath)
 	if err != nil {
 		return err
@@ -129,8 +139,14 @@ func unzipToDir(zipPath, dstDir string) error {
 		return err
 	}
 	absDst, _ := filepath.Abs(dstDir)
+	entryCount := 0
+	var totalExtracted int64
 
 	for _, f := range zr.File {
+		entryCount++
+		if entryCount > maxEntries {
+			return fmt.Errorf("zip contains too many entries: %d > %d", entryCount, maxEntries)
+		}
 		// 构造目标路径并做路径遍历保护
 		cleanName := filepath.Clean(f.Name)
 		targetPath := filepath.Join(absDst, cleanName)
@@ -142,6 +158,12 @@ func unzipToDir(zipPath, dstDir string) error {
 				return err
 			}
 			continue
+		}
+		if maxFileSize > 0 && f.UncompressedSize64 > uint64(maxFileSize) {
+			return fmt.Errorf("zip entry %q exceeds max size", f.Name)
+		}
+		if maxTotalSize > 0 && totalExtracted >= maxTotalSize {
+			return fmt.Errorf("zip exceeds total decompressed size limit")
 		}
 		if err := os.MkdirAll(filepath.Dir(targetPath), 0755); err != nil {
 			return err
@@ -155,13 +177,37 @@ func unzipToDir(zipPath, dstDir string) error {
 			rc.Close()
 			return err
 		}
-		if _, err := io.Copy(out, rc); err != nil {
+		entryLimit := maxFileSize
+		if maxTotalSize > 0 {
+			remainingTotal := maxTotalSize - totalExtracted
+			if remainingTotal <= 0 {
+				out.Close()
+				rc.Close()
+				os.Remove(targetPath)
+				return fmt.Errorf("zip exceeds total decompressed size limit")
+			}
+			if entryLimit <= 0 || remainingTotal < entryLimit {
+				entryLimit = remainingTotal
+			}
+		}
+
+		written, err := io.Copy(out, io.LimitReader(rc, entryLimit+1))
+		if err != nil {
 			out.Close()
 			rc.Close()
+			os.Remove(targetPath)
 			return err
 		}
 		out.Close()
 		rc.Close()
+		if written > entryLimit {
+			os.Remove(targetPath)
+			if maxTotalSize > 0 && totalExtracted+entryLimit >= maxTotalSize {
+				return fmt.Errorf("zip exceeds total decompressed size limit")
+			}
+			return fmt.Errorf("zip entry %q exceeds max size", f.Name)
+		}
+		totalExtracted += written
 	}
 	return nil
 }

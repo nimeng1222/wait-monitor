@@ -21,6 +21,24 @@ import (
 	"github.com/wait/wait/public"
 )
 
+func createUploadedThemeTempZip(data []byte) (string, error) {
+	file, err := os.CreateTemp("", "uploaded_theme-*.zip")
+	if err != nil {
+		return "", err
+	}
+	defer file.Close()
+
+	if _, err := file.Write(data); err != nil {
+		os.Remove(file.Name())
+		return "", err
+	}
+	if err := file.Chmod(0o600); err != nil {
+		os.Remove(file.Name())
+		return "", err
+	}
+	return file.Name(), nil
+}
+
 // UploadTheme 上传主题
 func UploadTheme(c *gin.Context) {
 	// 支持 multipart/form-data（字段名 "file"）和 raw body 两种上传方式
@@ -47,9 +65,8 @@ func UploadTheme(c *gin.Context) {
 		}
 	}
 
-	// 临时文件名
-	tempFile := filepath.Join(os.TempDir(), "uploaded_theme.zip")
-	if err := os.WriteFile(tempFile, data, 0644); err != nil {
+	tempFile, err := createUploadedThemeTempZip(data)
+	if err != nil {
 		api.RespondError(c, http.StatusInternalServerError, "保存文件失败: "+err.Error())
 		return
 	}

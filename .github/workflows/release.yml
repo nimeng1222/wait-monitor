@@ -6,7 +6,6 @@ on:
 
 permissions:
   contents: write
-  packages: write
 
 env:
   REGISTRY: ghcr.io
@@ -42,8 +41,10 @@ jobs:
       - name: Install Zig cross-compiler toolchain
         run: |
           sudo apt-get update # Update apt package lists
-          sudo apt-get install -y build-essential curl
-          wget https://ziglang.org/download/0.14.1/zig-x86_64-linux-0.14.1.tar.xz
+          sudo apt-get install -y build-essential curl minisign
+          curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSLO https://ziglang.org/download/0.14.1/zig-x86_64-linux-0.14.1.tar.xz
+          curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSLO https://ziglang.org/download/0.14.1/zig-x86_64-linux-0.14.1.tar.xz.minisig
+          minisign -Vm zig-x86_64-linux-0.14.1.tar.xz -P "RWSGOq2NVecA2UPNdBUZykf1CCb147pkmdtYxgb3Ti+JO/wCYvhbAb/U"
           sudo tar -C /usr/local -Jxf zig-x86_64-linux-0.14.1.tar.xz
           echo "PATH=$PATH:/usr/local/zig-x86_64-linux-0.14.1" >> $GITHUB_ENV
 
@@ -73,5 +74,5 @@ jobs:
             BINARY_NAME=${BINARY_NAME}.exe
           fi
           # Upload the binary as a release asset using GitHub CLI
-          gh release upload ${{ github.event.release.tag_name }} $BINARY_NAME --repo ${{ github.repository }} --clobber
+          gh release upload ${{ github.event.release.tag_name }} $BINARY_NAME --repo ${{ github.repository }}
         shell: bash

@@ -6,11 +6,14 @@ WORKDIR /app
 ARG TARGETOS
 ARG TARGETARCH
 
-RUN apk add --no-cache tzdata
+RUN apk add --no-cache tzdata \
+    && addgroup -S wait \
+    && adduser -S -G wait wait
 
 COPY wait-${TARGETOS}-${TARGETARCH} /app/wait
 
-RUN chmod +x /app/wait
+RUN chmod +x /app/wait \
+    && chown -R wait:wait /app
 
 ENV GIN_MODE=release
 ENV WAIT_DB_TYPE=sqlite
@@ -23,5 +26,7 @@ ENV WAIT_DB_NAME=wait
 ENV WAIT_LISTEN=0.0.0.0:25774
 
 EXPOSE 25774
+
+USER wait
 
 CMD ["/app/wait", "server"]

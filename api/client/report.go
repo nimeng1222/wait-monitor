@@ -116,12 +116,10 @@ func UploadReport(c *gin.Context) {
 	}
 	report.UpdatedAt = time.Now()
 
-	// 优先使用 body 中的 UUID，若为空则从中间件注入的上下文中获取
-	uuid := report.UUID
-	if uuid == "" {
-		if v, ok := c.Get("client_uuid"); ok {
-			uuid, _ = v.(string)
-		}
+	// 仅信任认证中间件注入的 client_uuid，禁止请求体覆盖认证身份。
+	uuid := ""
+	if v, ok := c.Get("client_uuid"); ok {
+		uuid, _ = v.(string)
 	}
 	if uuid == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "UUID is required"})

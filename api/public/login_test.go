@@ -6,7 +6,9 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -106,6 +108,17 @@ func TestLogin(t *testing.T) {
 					assert.True(t, sessionCookie.HttpOnly)
 					assert.Equal(t, http.SameSiteStrictMode, sessionCookie.SameSite)
 				}
+				var csrfCookie *http.Cookie
+				for _, cookie := range w.Result().Cookies() {
+					if cookie.Name == "csrf_token" {
+						csrfCookie = cookie
+						break
+					}
+				}
+				if assert.NotNil(t, csrfCookie) {
+					assert.False(t, csrfCookie.HttpOnly)
+					assert.Equal(t, http.SameSiteStrictMode, csrfCookie.SameSite)
+				}
 			} else {
 				assert.Equal(t, tt.expectedBody, response)
 			}
@@ -114,6 +127,68 @@ func TestLogin(t *testing.T) {
 	// 清除测试数据
 	accounts.DeleteAccountByUsername("testuser")
 	accounts.DeleteAllSessions()
+}
+
+func TestLoginRateLimitAndFailureAudit(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	originalGetDisablePasswordLogin := getDisablePasswordLogin
+	originalCheckLoginPassword := checkLoginPassword
+	originalLoadLoginUserByUUID := loadLoginUserByUUID
+	originalLoginNow := loginNow
+	originalAuditLoginEvent := auditLoginEvent
+	resetLoginAttemptStateForTests()
+	getDisablePasswordLogin = func() (bool, error) { return false, nil }
+	checkLoginPassword = func(username, passwd string) (string, bool) {
+		return "", false
+	}
+	loadLoginUserByUUID = func(uuid string) (models.User, error) {
+		return models.User{}, nil
+	}
+	fakeNow := time.Date(2026, 4, 19, 17, 30, 0, 0, time.UTC)
+	loginNow = func() time.Time { return fakeNow }
+	var auditMessages []string
+	auditLoginEvent = func(ip, uuid, message, msgType string) {
+		auditMessages = append(auditMessages, msgType+":"+message)
+	}
+	defer func() {
+		getDisablePasswordLogin = originalGetDisablePasswordLogin
+		checkLoginPassword = originalCheckLoginPassword
+		loadLoginUserByUUID = originalLoadLoginUserByUUID
+		loginNow = originalLoginNow
+		auditLoginEvent = originalAuditLoginEvent
+		resetLoginAttemptStateForTests()
+	}()
+
+	router := gin.New()
+	router.POST("/login", Login)
+
+	requestBody := LoginRequest{
+		Username: "rate_user",
+		Password: "wrongpassword",
+	}
+	jsonBody, _ := json.Marshal(requestBody)
+
+	for i := 0; i < 3; i++ {
+		req, _ := http.NewRequest("POST", "/login", bytes.NewBuffer(jsonBody))
+		req.Header.Set("Content-Type", "application/json")
+		req.RemoteAddr = "203.0.113.10:1234"
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		assert.Equal(t, http.StatusUnauthorized, w.Code)
+	}
+
+	req, _ := http.NewRequest("POST", "/login", bytes.NewBuffer(jsonBody))
+	req.Header.Set("Content-Type", "application/json")
+	req.RemoteAddr = "203.0.113.10:1234"
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+
+	assert.Equal(t, http.StatusTooManyRequests, w.Code)
+	assert.Equal(t, "1", w.Header().Get("Retry-After"))
+	assert.True(t, len(auditMessages) >= 4)
+	assert.True(t, strings.Contains(strings.Join(auditMessages, "\n"), "failed login for username:rate_user"))
+	assert.True(t, strings.Contains(strings.Join(auditMessages, "\n"), "login rate limited for username:rate_user"))
 }
 
 func TestLoginFailsWhenUserLookupFailsAfterPasswordCheck(t *testing.T) {

@@ -19,6 +19,70 @@ import (
 	"github.com/wait/wait/ws"
 )
 
+const (
+	rpcResponseQueueSize = 128
+	rpcMaxInFlightCalls  = 64
+)
+
+type queuedRPCWriter struct {
+	conn *ws.SafeConn
+	ch   chan interface{}
+	done chan struct{}
+}
+
+func newQueuedRPCWriter(conn *ws.SafeConn, queueSize int) *queuedRPCWriter {
+	writer := &queuedRPCWriter{
+		conn: conn,
+		ch:   make(chan interface{}, queueSize),
+		done: make(chan struct{}),
+	}
+	go func() {
+		defer close(writer.done)
+		for payload := range writer.ch {
+			if payload == nil {
+				continue
+			}
+			if err := writer.conn.WriteJSON(payload); err != nil {
+				return
+			}
+		}
+	}()
+	return writer
+}
+
+func (w *queuedRPCWriter) enqueue(payload interface{}) bool {
+	select {
+	case w.ch <- payload:
+		return true
+	default:
+		return false
+	}
+}
+
+func (w *queuedRPCWriter) write(payload interface{}) {
+	if w.enqueue(payload) {
+		return
+	}
+	_ = w.conn.WriteJSON(payload)
+}
+
+func (w *queuedRPCWriter) close() {
+	close(w.ch)
+	<-w.done
+}
+
+func dispatchRPCCallAsync(writer *queuedRPCWriter, inFlight chan struct{}, ctx context.Context, req *rpc.JsonRpcRequest) {
+	select {
+	case inFlight <- struct{}{}:
+		go func() {
+			defer func() { <-inFlight }()
+			writer.write(rpc.CallWithContext(ctx, req.ID, req.Method, req.Params))
+		}()
+	default:
+		writer.write(rpc.ErrorResponse(req.ID, http.StatusTooManyRequests, "RPC request queue full", nil))
+	}
+}
+
 // OnInternalRequest 内部调用 RPC 方法，支持权限控制
 // group: 调用者的权限分组 (guest/client/admin)
 // method: RPC 方法名 (如 "common:getNodes")
@@ -81,6 +145,9 @@ func OnRpcRequest(c *gin.Context) {
 		}
 		permissionGroup := detectPermissionGroup(c)
 		meta := buildContextMeta(c, permissionGroup)
+		writer := newQueuedRPCWriter(conn, rpcResponseQueueSize)
+		inFlight := make(chan struct{}, rpcMaxInFlightCalls)
+		defer writer.close()
 		defer conn.Close()
 		for {
 			var req rpc.JsonRpcRequest
@@ -90,17 +157,17 @@ func OnRpcRequest(c *gin.Context) {
 				var se *json.SyntaxError
 				var ute *json.UnmarshalTypeError
 				if errors.As(err, &se) || errors.As(err, &ute) {
-					conn.WriteJSON(rpc.ErrorResponse(nil, rpc.InvalidRequest, "bad request: "+err.Error(), nil))
+					writer.write(rpc.ErrorResponse(nil, rpc.InvalidRequest, "bad request: "+err.Error(), nil))
 					continue
 				}
 				// 其它视为连接/IO 错误
 				break
 			}
 			if jerr := req.Validate(); jerr != nil {
-				conn.WriteJSON(jerr.ResponseWithID(req.ID))
+				writer.write(jerr.ResponseWithID(req.ID))
 				continue
 			}
-			dispatchByPermissionWithMeta(conn, permissionGroup, meta, &req)
+			dispatchByPermissionWithMeta(writer, inFlight, permissionGroup, meta, &req)
 		}
 		return
 	}
@@ -208,7 +275,7 @@ func buildContextMeta(c *gin.Context, permissionGroup string) *rpc.ContextMeta {
 }
 
 // dispatchByPermissionWithMeta 与原函数类似，但会携带 meta 上下文给 handler
-func dispatchByPermissionWithMeta(conn *ws.SafeConn, permissionGroup string, meta *rpc.ContextMeta, req *rpc.JsonRpcRequest) {
+func dispatchByPermissionWithMeta(writer *queuedRPCWriter, inFlight chan struct{}, permissionGroup string, meta *rpc.ContextMeta, req *rpc.JsonRpcRequest) {
 	fc := strings.Split(req.Method, ":")
 	if len(fc) == 1 {
 		fc[0] = "common"
@@ -216,21 +283,21 @@ func dispatchByPermissionWithMeta(conn *ws.SafeConn, permissionGroup string, met
 	ctx := rpc.NewContextWithMeta(context.TODO(), meta)
 	switch fc[0] {
 	case "guest", "", "rpc", "common":
-		go conn.WriteJSON(rpc.CallWithContext(ctx, req.ID, req.Method, req.Params))
+		dispatchRPCCallAsync(writer, inFlight, ctx, req)
 	case "client":
 		if permissionGroup == "client" || permissionGroup == "admin" {
-			go conn.WriteJSON(rpc.CallWithContext(ctx, req.ID, req.Method, req.Params))
+			dispatchRPCCallAsync(writer, inFlight, ctx, req)
 		} else {
-			conn.WriteJSON(rpc.ErrorResponse(req.ID, 401, "Unauthorized", nil))
+			writer.write(rpc.ErrorResponse(req.ID, 401, "Unauthorized", nil))
 		}
 	case "admin":
 		if permissionGroup == "admin" {
-			go conn.WriteJSON(rpc.CallWithContext(ctx, req.ID, req.Method, req.Params))
+			dispatchRPCCallAsync(writer, inFlight, ctx, req)
 		} else {
-			conn.WriteJSON(rpc.ErrorResponse(req.ID, 401, "Unauthorized", nil))
+			writer.write(rpc.ErrorResponse(req.ID, 401, "Unauthorized", nil))
 		}
 	default:
-		conn.WriteJSON(rpc.ErrorResponse(req.ID, 401, "Unauthorized", nil))
+		writer.write(rpc.ErrorResponse(req.ID, 401, "Unauthorized", nil))
 	}
 }
 
