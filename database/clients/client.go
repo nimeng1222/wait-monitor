@@ -352,13 +352,57 @@ func GetClientTokenByUUID(uuid string) (token string, err error) {
 	return client.Token, nil
 }
 
-func GetAllClientBasicInfo() (clients []models.Client, err error) {
+type ClientListOptions struct {
+	Limit   int
+	Offset  int
+	Keyword string
+}
+
+func ListClientBasicInfo(opts ClientListOptions) (clients []models.Client, filteredCount int64, totalCount int64, err error) {
 	db := dbcore.GetDBInstance()
-	err = db.Find(&clients).Error
+	baseQuery := db.Model(&models.Client{})
+	if err := baseQuery.Count(&totalCount).Error; err != nil {
+		return nil, 0, 0, err
+	}
+
+	query := db.Model(&models.Client{})
+	if keyword := strings.ToLower(strings.TrimSpace(opts.Keyword)); keyword != "" {
+		likeKeyword := "%" + keyword + "%"
+		query = query.Where(
+			"LOWER(name) LIKE ? OR LOWER(uuid) LIKE ? OR LOWER(ipv4) LIKE ? OR LOWER(ipv6) LIKE ? OR LOWER(`group`) LIKE ? OR LOWER(remark) LIKE ? OR LOWER(public_remark) LIKE ?",
+			likeKeyword,
+			likeKeyword,
+			likeKeyword,
+			likeKeyword,
+			likeKeyword,
+			likeKeyword,
+			likeKeyword,
+		)
+	}
+	if err := query.Count(&filteredCount).Error; err != nil {
+		return nil, 0, totalCount, err
+	}
+
+	query = query.Order("weight ASC").Order("created_at DESC").Order("uuid ASC")
+	if opts.Limit > 0 {
+		query = query.Limit(opts.Limit)
+	}
+	if opts.Offset > 0 {
+		query = query.Offset(opts.Offset)
+	}
+	if err := query.Find(&clients).Error; err != nil {
+		return nil, 0, totalCount, err
+	}
+
+	normalizeClientTrafficLimits(clients)
+	return clients, filteredCount, totalCount, nil
+}
+
+func GetAllClientBasicInfo() (clients []models.Client, err error) {
+	clients, _, _, err = ListClientBasicInfo(ClientListOptions{})
 	if err != nil {
 		return nil, err
 	}
-	normalizeClientTrafficLimits(clients)
 	return clients, nil
 }
 

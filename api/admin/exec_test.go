@@ -223,6 +223,76 @@ func TestExecSupportsPartialDispatchAndAuditsRequest(t *testing.T) {
 	}
 }
 
+func TestDispatchExecTaskReturnsErrorWhenAllOnlineDispatchesFail(t *testing.T) {
+	originalCreateTask := execCreateTask
+	originalSaveResult := execSaveResult
+	originalGenerateID := execGenerateID
+	originalAudit := execAudit
+	originalNow := execNow
+	originalConnectedClients := execConnectedClients
+	defer func() {
+		execCreateTask = originalCreateTask
+		execSaveResult = originalSaveResult
+		execGenerateID = originalGenerateID
+		execAudit = originalAudit
+		execNow = originalNow
+		execConnectedClients = originalConnectedClients
+	}()
+
+	var createdTaskID string
+	var savedResults []string
+	var auditMessage string
+
+	execGenerateID = func() string { return "task-failed-dispatch" }
+	execNow = func() time.Time { return time.Date(2026, 4, 19, 0, 15, 0, 0, time.UTC) }
+	execConnectedClients = func() map[string]execMessageWriter {
+		return map[string]execMessageWriter{
+			"client-fail": &fakeExecWriter{err: errors.New("socket closed")},
+		}
+	}
+	execCreateTask = func(taskID string, clients []string, command string, opts tasks.CreateTaskOptions) error {
+		createdTaskID = taskID
+		return nil
+	}
+	execSaveResult = func(taskID, clientID, result string, _ int, _ models.LocalTime) error {
+		savedResults = append(savedResults, clientID+":"+result)
+		return nil
+	}
+	execAudit = func(_ string, _ string, message string, _ string) {
+		auditMessage = message
+	}
+
+	result, err := dispatchExecTask(execDispatchRequest{
+		Command:       "echo hello",
+		Clients:       []string{"client-fail", "client-offline"},
+		Reason:        "testing failure path",
+		RiskLevel:     execRiskLevelNormal,
+		RequesterUUID: "admin-1",
+		RequestIP:     "192.0.2.10",
+	})
+	if !errors.Is(err, errNoSuccessfulExecDispatches) {
+		t.Fatalf("expected all-failed dispatch error, got result=%#v err=%v", result, err)
+	}
+	if result != nil {
+		t.Fatalf("expected no dispatch result on total failure, got %#v", result)
+	}
+	if createdTaskID != "task-failed-dispatch" {
+		t.Fatalf("expected task to be created before failure accounting, got %q", createdTaskID)
+	}
+	if len(savedResults) != 2 {
+		t.Fatalf("expected both failed and offline results to be recorded, got %#v", savedResults)
+	}
+	if !strings.Contains(strings.Join(savedResults, "\n"), "client-fail:Dispatch failed: socket closed") {
+		t.Fatalf("expected failed websocket dispatch to be recorded, got %#v", savedResults)
+	}
+	if !strings.Contains(strings.Join(savedResults, "\n"), "client-offline:Client offline!") {
+		t.Fatalf("expected offline client to be recorded, got %#v", savedResults)
+	}
+	if !strings.Contains(auditMessage, "dispatched=0") || !strings.Contains(auditMessage, "failed=1") || !strings.Contains(auditMessage, "offline=1") {
+		t.Fatalf("unexpected audit message for failed dispatch: %q", auditMessage)
+	}
+}
+
 func TestExecReturnsForbiddenWhenDisabled(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 

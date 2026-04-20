@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"runtime"
 	"time"
 
 	"github.com/dop251/goja"
@@ -12,10 +13,19 @@ import (
 	"github.com/wait/wait/utils/messageSender/factory"
 )
 
+var (
+	jsExecutionTimeout           = 30 * time.Second
+	jsPromisePollInterval        = 10 * time.Millisecond
+	jsMemoryPollInterval         = 25 * time.Millisecond
+	jsMemoryLimitBytes    uint64 = 64 << 20
+	jsReadMemStats               = runtime.ReadMemStats
+)
+
 type JavaScriptSender struct {
 	Addition
-	vm          *goja.Runtime
-	noopProgram *goja.Program
+	vm                 *goja.Runtime
+	noopProgram        *goja.Program
+	scheduledCallbacks chan goja.Value
 }
 
 func (j *JavaScriptSender) GetName() string {
@@ -33,6 +43,8 @@ func (j *JavaScriptSender) Init() error {
 
 	// 创建 JavaScript 运行时
 	j.vm = goja.New()
+	j.vm.SetMaxCallStackSize(1024)
+	j.scheduledCallbacks = make(chan goja.Value, 32)
 
 	// 预编译一个 no-op 程序,用于驱动微任务队列
 	prog, errc := goja.Compile("noop.js", "void 0", false)
@@ -88,72 +100,13 @@ func (j *JavaScriptSender) SendTextMessage(message, title string) error {
 		return errors.New("sendMessage is not a callable function")
 	}
 
-	// 调用 sendMessage 函数
-	resultChan := make(chan error, 1)
-	timeoutChan := time.After(30 * time.Second)
-
-	go func() {
-		defer func() {
-			if r := recover(); r != nil {
-				resultChan <- fmt.Errorf("JavaScript panic: %v", r)
-			}
-		}()
-
+	return j.runWithExecutionLimits(func() error {
 		result, err := sendMessageFunc(goja.Undefined(), j.vm.ToValue(message), j.vm.ToValue(title))
 		if err != nil {
-			resultChan <- fmt.Errorf("JavaScript error: %v", err)
-			return
+			return fmt.Errorf("JavaScript error: %w", err)
 		}
-
-		// 处理 Promise 返回值
-		if promise, ok := result.Export().(*goja.Promise); ok {
-			// 等待 Promise 完成
-			ticker := time.NewTicker(50 * time.Millisecond)
-			defer ticker.Stop()
-
-			for {
-				select {
-				case <-timeoutChan:
-					resultChan <- errors.New("JavaScript execution timeout")
-					return
-				case <-ticker.C:
-					// 运行微任务以处理 Promise 回调
-					j.runMicrotasks()
-
-					state := promise.State()
-					if state == goja.PromiseStateFulfilled {
-						// Promise 成功完成,检查返回值
-						promiseResult := promise.Result()
-						if !promiseResult.ToBoolean() {
-							resultChan <- errors.New("sendMessage returned false")
-						} else {
-							resultChan <- nil
-						}
-						return
-					} else if state == goja.PromiseStateRejected {
-						// Promise 被拒绝
-						resultChan <- fmt.Errorf("Promise rejected: %v", promise.Result())
-						return
-					}
-					// state == goja.PromiseStatePending, 继续等待
-				}
-			}
-		} else {
-			// 处理布尔或其他返回值
-			if result.ToBoolean() {
-				resultChan <- nil
-			} else {
-				resultChan <- errors.New("sendMessage returned false")
-			}
-		}
-	}()
-
-	select {
-	case err := <-resultChan:
-		return err
-	case <-timeoutChan:
-		return errors.New("JavaScript execution timeout after 30 seconds")
-	}
+		return j.awaitBooleanResult(result, "sendMessage returned false")
+	})
 }
 
 func (j *JavaScriptSender) SendEvent(event models.EventMessage) error {
@@ -187,72 +140,13 @@ func (j *JavaScriptSender) SendEvent(event models.EventMessage) error {
 		return fmt.Errorf("failed to unmarshal event: %v", err)
 	}
 
-	// 调用 sendEvent 函数
-	resultChan := make(chan error, 1)
-	timeoutChan := time.After(30 * time.Second)
-
-	go func() {
-		defer func() {
-			if r := recover(); r != nil {
-				resultChan <- fmt.Errorf("JavaScript panic: %v", r)
-			}
-		}()
-
+	return j.runWithExecutionLimits(func() error {
 		result, err := sendEventFunc(goja.Undefined(), j.vm.ToValue(eventMap))
 		if err != nil {
-			resultChan <- fmt.Errorf("JavaScript error: %v", err)
-			return
+			return fmt.Errorf("JavaScript error: %w", err)
 		}
-
-		// 处理 Promise 返回值
-		if promise, ok := result.Export().(*goja.Promise); ok {
-			// 等待 Promise 完成
-			ticker := time.NewTicker(10 * time.Millisecond)
-			defer ticker.Stop()
-
-			for {
-				select {
-				case <-timeoutChan:
-					resultChan <- errors.New("JavaScript execution timeout")
-					return
-				case <-ticker.C:
-					// 运行微任务以处理 Promise 回调
-					j.runMicrotasks()
-
-					state := promise.State()
-					if state == goja.PromiseStateFulfilled {
-						// Promise 成功完成,检查返回值
-						promiseResult := promise.Result()
-						if !promiseResult.ToBoolean() {
-							resultChan <- errors.New("sendEvent returned false")
-						} else {
-							resultChan <- nil
-						}
-						return
-					} else if state == goja.PromiseStateRejected {
-						// Promise 被拒绝
-						resultChan <- fmt.Errorf("Promise rejected: %v", promise.Result())
-						return
-					}
-					// state == goja.PromiseStatePending, 继续等待
-				}
-			}
-		} else {
-			// 处理布尔或其他返回值
-			if result.ToBoolean() {
-				resultChan <- nil
-			} else {
-				resultChan <- errors.New("sendEvent returned false")
-			}
-		}
-	}()
-
-	select {
-	case err := <-resultChan:
-		return err
-	case <-timeoutChan:
-		return errors.New("JavaScript execution timeout after 30 seconds")
-	}
+		return j.awaitBooleanResult(result, "sendEvent returned false")
+	})
 }
 
 // fallbackToTextMessage 当没有定义 sendEvent 时,回退到使用文本消息格式
@@ -286,16 +180,24 @@ func (j *JavaScriptSender) fallbackToTextMessage(event models.EventMessage) erro
 }
 
 // runMicrotasks 安全地推动 goja 的微任务队列(例如 Promise 回调)
-func (j *JavaScriptSender) runMicrotasks() {
+func (j *JavaScriptSender) runMicrotasks() error {
 	if j.vm == nil {
-		return
+		return nil
+	}
+	if err := j.drainScheduledCallbacks(); err != nil {
+		return err
 	}
 	if j.noopProgram != nil {
-		_, _ = j.vm.RunProgram(j.noopProgram)
-		return
+		if _, err := j.vm.RunProgram(j.noopProgram); err != nil {
+			return normalizeJavaScriptError(err)
+		}
+		return j.drainScheduledCallbacks()
 	}
 	// 兜底: 直接运行一段 no-op 代码
-	_, _ = j.vm.RunString("void 0")
+	if _, err := j.vm.RunString("void 0"); err != nil {
+		return normalizeJavaScriptError(err)
+	}
+	return j.drainScheduledCallbacks()
 }
 
 func (j *JavaScriptSender) setupGlobals() {
@@ -331,12 +233,23 @@ func (j *JavaScriptSender) setupGlobals() {
 	// 注入 setTimeout
 	j.vm.Set("setTimeout", func(call goja.FunctionCall) goja.Value {
 		callback := call.Argument(0)
+		if _, ok := goja.AssertFunction(callback); !ok {
+			return goja.Undefined()
+		}
 		delay := call.Argument(1).ToInteger()
+		if delay < 0 {
+			delay = 0
+		}
+		callbacks := j.scheduledCallbacks
 
 		go func() {
 			time.Sleep(time.Duration(delay) * time.Millisecond)
-			if fn, ok := goja.AssertFunction(callback); ok {
-				fn(goja.Undefined())
+			if callbacks == nil {
+				return
+			}
+			select {
+			case callbacks <- callback:
+			default:
 			}
 		}()
 
@@ -349,6 +262,144 @@ func (j *JavaScriptSender) setupGlobals() {
 			// Promise polyfill 会由 goja 自动提供
 		}
 	`)
+}
+
+func (j *JavaScriptSender) awaitBooleanResult(result goja.Value, falseMessage string) error {
+	if promise, ok := result.Export().(*goja.Promise); ok {
+		ticker := time.NewTicker(jsPromisePollInterval)
+		defer ticker.Stop()
+
+		for {
+			if err := j.runMicrotasks(); err != nil {
+				return err
+			}
+
+			switch promise.State() {
+			case goja.PromiseStateFulfilled:
+				if !promise.Result().ToBoolean() {
+					return errors.New(falseMessage)
+				}
+				return nil
+			case goja.PromiseStateRejected:
+				return fmt.Errorf("Promise rejected: %v", promise.Result())
+			}
+
+			<-ticker.C
+		}
+	}
+
+	if result.ToBoolean() {
+		return nil
+	}
+	return errors.New(falseMessage)
+}
+
+func (j *JavaScriptSender) runWithExecutionLimits(run func() error) error {
+	if j.vm == nil {
+		return errors.New("JavaScript runtime is not initialized")
+	}
+
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	baselineAlloc := currentJSMemoryAlloc()
+
+	go func() {
+		defer close(done)
+
+		timeout := time.NewTimer(jsExecutionTimeout)
+		defer timeout.Stop()
+
+		var memoryTicker *time.Ticker
+		var memoryTick <-chan time.Time
+		if jsMemoryLimitBytes > 0 {
+			memoryTicker = time.NewTicker(jsMemoryPollInterval)
+			defer memoryTicker.Stop()
+			memoryTick = memoryTicker.C
+		}
+
+		for {
+			select {
+			case <-stop:
+				return
+			case <-timeout.C:
+				j.vm.Interrupt(fmt.Errorf("JavaScript execution timeout after %s", jsExecutionTimeout))
+				return
+			case <-memoryTick:
+				if jsMemoryLimitExceeded(baselineAlloc, currentJSMemoryAlloc()) {
+					j.vm.Interrupt(fmt.Errorf("JavaScript memory limit exceeded (%d bytes)", jsMemoryLimitBytes))
+					return
+				}
+			}
+		}
+	}()
+
+	err := func() (err error) {
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				err = fmt.Errorf("JavaScript panic: %v", recovered)
+			}
+		}()
+		return run()
+	}()
+
+	close(stop)
+	<-done
+	j.vm.ClearInterrupt()
+	return normalizeJavaScriptError(err)
+}
+
+func (j *JavaScriptSender) drainScheduledCallbacks() error {
+	if j.scheduledCallbacks == nil {
+		return nil
+	}
+
+	for {
+		select {
+		case callback := <-j.scheduledCallbacks:
+			if fn, ok := goja.AssertFunction(callback); ok {
+				if _, err := fn(goja.Undefined()); err != nil {
+					return normalizeJavaScriptError(err)
+				}
+			}
+		default:
+			return nil
+		}
+	}
+}
+
+func currentJSMemoryAlloc() uint64 {
+	var stats runtime.MemStats
+	jsReadMemStats(&stats)
+	return stats.Alloc
+}
+
+func jsMemoryLimitExceeded(baseline, current uint64) bool {
+	if jsMemoryLimitBytes == 0 || current < baseline {
+		return false
+	}
+	return current-baseline > jsMemoryLimitBytes
+}
+
+func normalizeJavaScriptError(err error) error {
+	if err == nil {
+		return nil
+	}
+
+	var interrupted *goja.InterruptedError
+	if !errors.As(err, &interrupted) {
+		return err
+	}
+
+	if wrapped := interrupted.Unwrap(); wrapped != nil {
+		return wrapped
+	}
+	if value := interrupted.Value(); value != nil {
+		if valueErr, ok := value.(error); ok {
+			return valueErr
+		}
+		return fmt.Errorf("JavaScript interrupted: %v", value)
+	}
+	return err
 }
 
 func init() {

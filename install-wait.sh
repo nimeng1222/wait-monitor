@@ -35,15 +35,34 @@ REPO_OWNER="nimeng1222"
 REPO_NAME="wait-monitor"
 DEFAULT_RELEASE_REPO_URL="https://github.com/nimeng1222/wait-release/releases"
 RELEASE_REPO_URL="${WAIT_MAIN_RELEASE_REPO_URL:-$DEFAULT_RELEASE_REPO_URL}"
+RELEASE_VERSION="${WAIT_MAIN_RELEASE_VERSION:-}"
+SERVICE_USER="wait"
+SERVICE_GROUP="wait"
+RUNTIME_USER="root"
+RUNTIME_GROUP="root"
+SERVICE_DATA_DIR="${INSTALL_DIR}/data"
 
 # Show banner
 show_banner() {
     clear
     echo "=============================================================="
     echo "            waiting System Installer"
-    echo "       ${RELEASE_REPO_URL}"
+    if [ -n "$RELEASE_VERSION" ]; then
+        echo "       ${RELEASE_REPO_URL} (${RELEASE_VERSION})"
+    else
+        echo "       ${RELEASE_REPO_URL} (latest)"
+    fi
     echo "=============================================================="
     echo
+}
+
+build_download_url() {
+    local file_name="$1"
+    if [ -n "$RELEASE_VERSION" ]; then
+        echo "${RELEASE_REPO_URL}/download/${RELEASE_VERSION}/${file_name}"
+    else
+        echo "${RELEASE_REPO_URL}/latest/download/${file_name}"
+    fi
 }
 
 # Check if running as root
@@ -117,6 +136,152 @@ install_dependencies() {
     fi
 }
 
+sha256_file() {
+    local file_path="$1"
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$file_path" | awk '{print $1}'
+        return
+    fi
+    if command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$file_path" | awk '{print $1}'
+        return
+    fi
+    if command -v openssl >/dev/null 2>&1; then
+        openssl dgst -sha256 "$file_path" | awk '{print $NF}'
+        return
+    fi
+    log_error "未找到 sha256 校验工具"
+    exit 1
+}
+
+copy_backup_verified() {
+    local source_path="$1"
+    local backup_path="$2"
+
+    rm -f "$backup_path"
+    cp "$source_path" "$backup_path"
+    if [ ! -s "$backup_path" ]; then
+        return 1
+    fi
+
+    local source_hash
+    local backup_hash
+    source_hash="$(sha256_file "$source_path")"
+    backup_hash="$(sha256_file "$backup_path")"
+    if [ "$source_hash" != "$backup_hash" ]; then
+        return 1
+    fi
+
+    chmod +x "$backup_path"
+    printf '%s\n' "$source_hash"
+}
+
+restore_backup_verified() {
+    local backup_path="$1"
+    local destination_path="$2"
+    local expected_hash="$3"
+
+    cp "$backup_path" "$destination_path"
+    chmod +x "$destination_path"
+    if [ -n "$expected_hash" ] && [ "$(sha256_file "$destination_path")" != "$expected_hash" ]; then
+        return 1
+    fi
+}
+
+verify_binary_compatible() {
+    local binary_path="$1"
+    local verify_output
+    verify_output=$("$binary_path" server -l 0.0.0.0:1 2>&1 | head -5 || true)
+    if echo "$verify_output" | grep -qi "CGO_ENABLED\|go-sqlite3\|requires cgo\|sqlite3.*cgo"; then
+        return 1
+    fi
+}
+
+ensure_service_account() {
+    if id -u "$SERVICE_USER" >/dev/null 2>&1; then
+        return 0
+    fi
+
+    if command -v useradd >/dev/null 2>&1; then
+        useradd --system --home-dir "$INSTALL_DIR" --shell /usr/sbin/nologin --user-group "$SERVICE_USER" 2>/dev/null \
+            || useradd --system --home "$INSTALL_DIR" --shell /bin/false "$SERVICE_USER" 2>/dev/null \
+            || true
+    elif command -v adduser >/dev/null 2>&1; then
+        adduser --system --home "$INSTALL_DIR" --shell /usr/sbin/nologin "$SERVICE_USER" 2>/dev/null \
+            || adduser -S -D -H -h "$INSTALL_DIR" "$SERVICE_USER" 2>/dev/null \
+            || true
+    fi
+
+    id -u "$SERVICE_USER" >/dev/null 2>&1
+}
+
+select_runtime_identity() {
+    local port="$1"
+    RUNTIME_USER="root"
+    RUNTIME_GROUP="root"
+
+    if ! ensure_service_account; then
+        log_info "无法创建专用服务账号，将继续以 root 运行"
+        return
+    fi
+
+    if [ "$port" -lt 1024 ] && ! command -v setcap >/dev/null 2>&1; then
+        log_info "监听端口低于 1024 且未检测到 setcap，将继续以 root 运行"
+        return
+    fi
+
+    RUNTIME_USER="$SERVICE_USER"
+    RUNTIME_GROUP="$SERVICE_GROUP"
+}
+
+prepare_runtime_paths() {
+    mkdir -p "$INSTALL_DIR" "$DATA_DIR" "$SERVICE_DATA_DIR"
+    chmod 755 "$INSTALL_DIR"
+    if [ "$RUNTIME_USER" != "root" ]; then
+        chown -R "$RUNTIME_USER:$RUNTIME_GROUP" "$SERVICE_DATA_DIR"
+        chmod 750 "$SERVICE_DATA_DIR"
+    fi
+}
+
+current_service_file() {
+    echo "/etc/systemd/system/${SERVICE_NAME}.service"
+}
+
+current_service_user() {
+    local service_file
+    service_file="$(current_service_file)"
+    if [ ! -f "$service_file" ]; then
+        echo "root"
+        return
+    fi
+    sed -n 's/^User=//p' "$service_file" | head -n 1
+}
+
+current_service_port() {
+    local service_file
+    service_file="$(current_service_file)"
+    if [ ! -f "$service_file" ]; then
+        echo "$DEFAULT_PORT"
+        return
+    fi
+    sed -n 's/^ExecStart=.*0\.0\.0\.0:\([0-9][0-9]*\).*$/\1/p' "$service_file" | head -n 1
+}
+
+configure_binary_runtime_privileges() {
+    local port="$1"
+    if command -v setcap >/dev/null 2>&1; then
+        setcap -r "$BINARY_PATH" 2>/dev/null || true
+    fi
+
+    if [ "$RUNTIME_USER" != "root" ] && [ "$port" -lt 1024 ]; then
+        if ! command -v setcap >/dev/null 2>&1; then
+            log_error "端口低于 1024 时需要 setcap 支持非 root 绑定"
+            return 1
+        fi
+        setcap cap_net_bind_service=+ep "$BINARY_PATH"
+    fi
+}
+
 
 # Binary installation
 install_binary() {
@@ -147,14 +312,18 @@ install_binary() {
     local arch=$(detect_arch)
     log_info "检测到架构: $arch"
 
+    select_runtime_identity "$LISTEN_PORT"
+
     log_step "创建安装目录: $INSTALL_DIR"
     mkdir -p "$INSTALL_DIR"
 
     log_step "创建数据目录: $DATA_DIR"
     mkdir -p "$DATA_DIR"
+    prepare_runtime_paths
 
     local file_name="wait-linux-${arch}"
-    local download_url="${RELEASE_REPO_URL}/latest/download/${file_name}"
+    local download_url
+    download_url="$(build_download_url "$file_name")"
 
     log_step "下载 wait 二进制文件..."
     log_info "URL: $download_url"
@@ -166,6 +335,14 @@ install_binary() {
 
     chmod +x "$BINARY_PATH"
     log_success "wait 二进制文件安装完成: $BINARY_PATH"
+    log_step "验证二进制兼容性..."
+    if ! verify_binary_compatible "$BINARY_PATH"; then
+        log_error "二进制文件不兼容：检测到 CGO_ENABLED=0 构建，go-sqlite3 无法工作"
+        return 1
+    fi
+    if ! configure_binary_runtime_privileges "$LISTEN_PORT"; then
+        return 1
+    fi
 
     if ! check_systemd; then
         log_step "警告：未检测到 systemd，跳过服务创建。"
@@ -217,7 +394,19 @@ Type=simple
 ExecStart=${BINARY_PATH} server -l 0.0.0.0:${port}
 WorkingDirectory=${DATA_DIR}
 Restart=always
-User=root
+User=${RUNTIME_USER}
+Group=${RUNTIME_GROUP}
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+ProtectControlGroups=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+RestrictSUIDSGID=true
+LockPersonality=true
+ReadWritePaths=${SERVICE_DATA_DIR}
 
 [Install]
 WantedBy=multi-user.target
@@ -273,32 +462,73 @@ upgrade_wait() {
 
     log_step "备份当前二进制文件..."
     local backup_path="${BINARY_PATH}.backup"
-    rm -f "$backup_path"
-    cp "$BINARY_PATH" "$backup_path"
+    local backup_hash
+    backup_hash="$(copy_backup_verified "$BINARY_PATH" "$backup_path")" || {
+        log_error "备份当前二进制失败，已中止升级"
+        systemctl start ${SERVICE_NAME}.service
+        return 1
+    }
+    local current_port
+    local configured_user
+    current_port="$(current_service_port)"
+    configured_user="$(current_service_user)"
+    if [ -z "$current_port" ]; then
+        current_port="$DEFAULT_PORT"
+    fi
+    if [ -n "$configured_user" ] && [ "$configured_user" != "root" ]; then
+        ensure_service_account || log_info "未能确认专用服务账号存在，将保留当前服务文件配置"
+        RUNTIME_USER="$configured_user"
+        RUNTIME_GROUP="$configured_user"
+    else
+        RUNTIME_USER="root"
+        RUNTIME_GROUP="root"
+    fi
+    prepare_runtime_paths
 
     local arch=$(detect_arch)
     local file_name="wait-linux-${arch}"
-    local download_url="${RELEASE_REPO_URL}/latest/download/${file_name}"
+    local download_url
+    download_url="$(build_download_url "$file_name")"
 
     log_step "下载最新版本..."
     if ! curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fL -o "$BINARY_PATH" "$download_url"; then
         log_error "下载失败，正在从备份恢复"
-        mv -f "$backup_path" "$BINARY_PATH"
+        restore_backup_verified "$backup_path" "$BINARY_PATH" "$backup_hash" || log_error "恢复备份校验失败，请手动检查 ${backup_path}"
+        configure_binary_runtime_privileges "$current_port" || true
         systemctl start ${SERVICE_NAME}.service
         return 1
     fi
 
-    rm -f "$backup_path"
-
     chmod +x "$BINARY_PATH"
+    log_step "验证新二进制兼容性..."
+    if ! verify_binary_compatible "$BINARY_PATH"; then
+        log_error "新二进制不兼容，恢复备份并终止"
+        restore_backup_verified "$backup_path" "$BINARY_PATH" "$backup_hash" || log_error "恢复备份校验失败，请手动检查 ${backup_path}"
+        configure_binary_runtime_privileges "$current_port" || true
+        systemctl start ${SERVICE_NAME}.service
+        return 1
+    fi
+    if ! configure_binary_runtime_privileges "$current_port"; then
+        log_error "应用运行权限失败，恢复备份并终止"
+        restore_backup_verified "$backup_path" "$BINARY_PATH" "$backup_hash" || log_error "恢复备份校验失败，请手动检查 ${backup_path}"
+        configure_binary_runtime_privileges "$current_port" || true
+        systemctl start ${SERVICE_NAME}.service
+        return 1
+    fi
 
     log_step "重启 wait 服务..."
     systemctl start ${SERVICE_NAME}.service
 
     if systemctl is-active --quiet ${SERVICE_NAME}.service; then
+        rm -f "$backup_path"
         log_success "wait 升级成功"
     else
         log_error "服务在升级后未能启动"
+        log_info "正在回滚到备份版本..."
+        restore_backup_verified "$backup_path" "$BINARY_PATH" "$backup_hash" || log_error "恢复备份校验失败，请手动检查 ${backup_path}"
+        configure_binary_runtime_privileges "$current_port" || true
+        systemctl start ${SERVICE_NAME}.service || true
+        return 1
     fi
 }
 

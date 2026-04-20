@@ -36,14 +36,17 @@ func TestListClientsOmitsTokenFromResponse(t *testing.T) {
 		adminListClientBasicInfo = originalListClients
 	}()
 
-	adminListClientBasicInfo = func() ([]models.Client, error) {
+	adminListClientBasicInfo = func(limit, offset int, keyword string) ([]models.Client, int64, int64, error) {
+		if limit != defaultClientListLimit || offset != 0 || keyword != "" {
+			t.Fatalf("unexpected pagination query: limit=%d offset=%d keyword=%q", limit, offset, keyword)
+		}
 		return []models.Client{
 			{
 				UUID:  "client-1",
 				Token: "secret-token",
 				Name:  "demo-node",
 			},
-		}, nil
+		}, 1, 1, nil
 	}
 
 	router := gin.New()
@@ -58,6 +61,60 @@ func TestListClientsOmitsTokenFromResponse(t *testing.T) {
 	}
 	if strings.Contains(w.Body.String(), "secret-token") || strings.Contains(w.Body.String(), "\"token\"") {
 		t.Fatalf("expected client list response to omit token, got %s", w.Body.String())
+	}
+	if total := w.Header().Get("X-Total-Count"); total != "1" {
+		t.Fatalf("expected X-Total-Count header, got %q", total)
+	}
+	if total := w.Header().Get("X-Total-Unfiltered-Count"); total != "1" {
+		t.Fatalf("expected X-Total-Unfiltered-Count header, got %q", total)
+	}
+}
+
+func TestListClientsAppliesPaginationHeadersAndKeyword(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	originalListClients := adminListClientBasicInfo
+	defer func() {
+		adminListClientBasicInfo = originalListClients
+	}()
+
+	adminListClientBasicInfo = func(limit, offset int, keyword string) ([]models.Client, int64, int64, error) {
+		if limit != 50 {
+			t.Fatalf("expected capped limit 50, got %d", limit)
+		}
+		if offset != 100 {
+			t.Fatalf("expected offset 100, got %d", offset)
+		}
+		if keyword != "node-a" {
+			t.Fatalf("expected keyword to be forwarded, got %q", keyword)
+		}
+		return []models.Client{
+			{UUID: "client-101", Name: "node-a-101"},
+			{UUID: "client-102", Name: "node-a-102"},
+		}, 275, 402, nil
+	}
+
+	router := gin.New()
+	router.GET("/clients", ListClients)
+
+	req, _ := http.NewRequest(http.MethodGet, "/clients?page=3&limit=50&keyword=node-a", nil)
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200 response, got %d: %s", w.Code, w.Body.String())
+	}
+	if got := w.Header().Get("X-Page"); got != "3" {
+		t.Fatalf("expected X-Page header to be 3, got %q", got)
+	}
+	if got := w.Header().Get("X-Limit"); got != "50" {
+		t.Fatalf("expected X-Limit header to be 50, got %q", got)
+	}
+	if got := w.Header().Get("X-Total-Count"); got != "275" {
+		t.Fatalf("expected X-Total-Count header to be 275, got %q", got)
+	}
+	if got := w.Header().Get("X-Total-Unfiltered-Count"); got != "402" {
+		t.Fatalf("expected X-Total-Unfiltered-Count header to be 402, got %q", got)
 	}
 }
 

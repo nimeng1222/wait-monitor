@@ -1,7 +1,10 @@
 package admin
 
 import (
+	"archive/zip"
+	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -40,5 +43,98 @@ func TestCreateUploadedThemeTempZipUsesUnique0600Files(t *testing.T) {
 	}
 	if string(content) != "second" {
 		t.Fatalf("expected written temp data to round-trip, got %q", string(content))
+	}
+}
+
+func writeThemeZipFixture(t *testing.T, entries map[string]string, symlinkName string) string {
+	t.Helper()
+
+	zipPath := filepath.Join(t.TempDir(), "theme.zip")
+	file, err := os.Create(zipPath)
+	if err != nil {
+		t.Fatalf("failed to create zip fixture: %v", err)
+	}
+	defer file.Close()
+
+	zw := zip.NewWriter(file)
+	for name, content := range entries {
+		w, err := zw.Create(name)
+		if err != nil {
+			t.Fatalf("failed to create zip entry %q: %v", name, err)
+		}
+		if _, err := io.WriteString(w, content); err != nil {
+			t.Fatalf("failed to write zip entry %q: %v", name, err)
+		}
+	}
+
+	if symlinkName != "" {
+		header := &zip.FileHeader{
+			Name:   symlinkName,
+			Method: zip.Store,
+		}
+		header.SetMode(os.ModeSymlink | 0o777)
+		w, err := zw.CreateHeader(header)
+		if err != nil {
+			t.Fatalf("failed to create symlink zip entry %q: %v", symlinkName, err)
+		}
+		if _, err := io.WriteString(w, "../outside"); err != nil {
+			t.Fatalf("failed to write symlink payload: %v", err)
+		}
+	}
+
+	if err := zw.Close(); err != nil {
+		t.Fatalf("failed to finalize zip fixture: %v", err)
+	}
+	return zipPath
+}
+
+func openThemeZipEntries(t *testing.T, zipPath string) []*zip.File {
+	t.Helper()
+
+	reader, err := zip.OpenReader(zipPath)
+	if err != nil {
+		t.Fatalf("failed to open zip fixture: %v", err)
+	}
+	t.Cleanup(func() {
+		reader.Close()
+	})
+	return reader.File
+}
+
+func TestExtractThemeArchiveEntriesRejectsExistingSymlinkPath(t *testing.T) {
+	rootDir := t.TempDir()
+	outsideDir := t.TempDir()
+	linkTarget := filepath.Join(rootDir, "assets")
+	if err := os.Symlink(outsideDir, linkTarget); err != nil {
+		t.Fatalf("failed to create symlink target: %v", err)
+	}
+
+	zipPath := writeThemeZipFixture(t, map[string]string{
+		"wait-theme.json":      `{"name":"Test","short":"test"}`,
+		"assets/preview.png":   "preview",
+		"templates/index.html": "<html></html>",
+	}, "")
+
+	err := extractThemeArchiveEntries(openThemeZipEntries(t, zipPath), rootDir)
+	if err == nil {
+		t.Fatal("expected symlink path extraction to fail")
+	}
+	if !strings.Contains(err.Error(), "符号链接") {
+		t.Fatalf("expected symlink-related error, got %v", err)
+	}
+}
+
+func TestExtractThemeArchiveEntriesRejectsSymlinkEntries(t *testing.T) {
+	rootDir := t.TempDir()
+	zipPath := writeThemeZipFixture(t, map[string]string{
+		"wait-theme.json": `{"name":"Test","short":"test"}`,
+	}, "assets/link")
+
+	err := extractThemeArchiveEntries(openThemeZipEntries(t, zipPath), rootDir)
+	if err == nil {
+		t.Fatal("expected symlink archive entry to fail")
+	}
+	if !strings.Contains(err.Error(), "符号链接") {
+		t.Fatalf("expected symlink entry error, got %v", err)
 	}
 }

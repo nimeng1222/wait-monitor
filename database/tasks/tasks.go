@@ -6,6 +6,7 @@ import (
 
 	"github.com/wait/wait/database/dbcore"
 	"github.com/wait/wait/database/models"
+	"gorm.io/gorm"
 )
 
 type CreateTaskOptions struct {
@@ -41,9 +42,6 @@ func CreateTask(taskId string, clients []string, command string, opts CreateTask
 		RequestIP:   opts.RequestIP,
 		CreatedAt:   createdAt,
 	}
-	if err := db.Create(&task).Error; err != nil {
-		return err
-	}
 	var taskResults []models.TaskResult
 	for _, client := range clients {
 		taskResults = append(taskResults, models.TaskResult{
@@ -55,10 +53,17 @@ func CreateTask(taskId string, clients []string, command string, opts CreateTask
 			CreatedAt:  createdAt,
 		})
 	}
-	if len(taskResults) > 0 {
-		return db.Create(&taskResults).Error
-	}
-	return nil
+	return db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Create(&task).Error; err != nil {
+			return err
+		}
+		if len(taskResults) > 0 {
+			if err := tx.Create(&taskResults).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 func GetTaskByTaskId(taskId string) (*models.Task, error) {
 	var task models.Task

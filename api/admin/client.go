@@ -1,7 +1,9 @@
 package admin
 
 import (
+	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -14,10 +16,21 @@ import (
 )
 
 var (
-	adminDeleteClient         = clients.DeleteClient
-	adminGetClientByUUID      = clients.GetClientByUUID
-	adminListClientBasicInfo  = clients.GetAllClientBasicInfo
+	adminDeleteClient        = clients.DeleteClient
+	adminGetClientByUUID     = clients.GetClientByUUID
+	adminListClientBasicInfo = func(limit, offset int, keyword string) ([]models.Client, int64, int64, error) {
+		return clients.ListClientBasicInfo(clients.ClientListOptions{
+			Limit:   limit,
+			Offset:  offset,
+			Keyword: keyword,
+		})
+	}
 	adminGetClientTokenByUUID = clients.GetClientTokenByUUID
+)
+
+const (
+	defaultClientListLimit = 200
+	maxClientListLimit     = 200
 )
 
 func buildAdminClientResponse(client models.Client) gin.H {
@@ -178,7 +191,7 @@ func ForceRemoveClient(c *gin.Context) {
 		RequestIP:     c.ClientIP(),
 	})
 	if err != nil {
-		if err.Error() == "No clients connected" {
+		if errors.Is(err, errNoConnectedExecClients) {
 			api.RespondError(c, 400, "Client is offline; use remove to delete the record only")
 			return
 		}
@@ -246,17 +259,56 @@ func GetClient(c *gin.Context) {
 }
 
 func ListClients(c *gin.Context) {
-	cls, err := adminListClientBasicInfo()
+	limit := parseClientListLimit(c.Query("limit"))
+	page := parseClientListPage(c.Query("page"))
+	keyword := strings.TrimSpace(c.Query("keyword"))
+	offset := (page - 1) * limit
+
+	cls, filteredCount, totalCount, err := adminListClientBasicInfo(limit, offset, keyword)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": err.Error()})
 		return
 	}
+
+	c.Header("X-Page", strconv.Itoa(page))
+	c.Header("X-Limit", strconv.Itoa(limit))
+	c.Header("X-Total-Count", strconv.FormatInt(filteredCount, 10))
+	c.Header("X-Total-Unfiltered-Count", strconv.FormatInt(totalCount, 10))
 
 	response := make([]gin.H, 0, len(cls))
 	for _, client := range cls {
 		response = append(response, buildAdminClientResponse(client))
 	}
 	c.JSON(http.StatusOK, response)
+}
+
+func parseClientListLimit(value string) int {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return defaultClientListLimit
+	}
+
+	limit, err := strconv.Atoi(value)
+	if err != nil || limit <= 0 {
+		return defaultClientListLimit
+	}
+	if limit > maxClientListLimit {
+		return maxClientListLimit
+	}
+	return limit
+}
+
+func parseClientListPage(value string) int {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return 1
+	}
+
+	page, err := strconv.Atoi(value)
+	if err != nil || page <= 0 {
+		return 1
+	}
+	return page
 }
 
 func GetClientToken(c *gin.Context) {

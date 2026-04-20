@@ -259,48 +259,9 @@ func extractAndValidateTheme(zipPath string) (models.Theme, error) {
 		return themeInfo, fmt.Errorf("创建主题临时目录失败: %v", err)
 	}
 
-	// 解压文件到临时目录
-	for _, f := range r.File {
-		path := filepath.Join(themeTmpDir, f.Name)
-
-		// 安全检查，防止路径遍历攻击
-		if !strings.HasPrefix(path, filepath.Clean(themeTmpDir)+string(os.PathSeparator)) {
-			continue
-		}
-
-		if f.FileInfo().IsDir() {
-			os.MkdirAll(path, f.FileInfo().Mode())
-			continue
-		}
-
-		// 创建目录
-		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
-			os.RemoveAll(themeTmpDir)
-			return themeInfo, fmt.Errorf("创建目录失败: %v", err)
-		}
-
-		// 解压文件
-		rc, err := f.Open()
-		if err != nil {
-			os.RemoveAll(themeTmpDir)
-			return themeInfo, fmt.Errorf("打开压缩文件失败: %v", err)
-		}
-
-		outFile, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, f.FileInfo().Mode())
-		if err != nil {
-			rc.Close()
-			os.RemoveAll(themeTmpDir)
-			return themeInfo, fmt.Errorf("创建文件失败: %v", err)
-		}
-
-		_, err = io.Copy(outFile, rc)
-		outFile.Close()
-		rc.Close()
-
-		if err != nil {
-			os.RemoveAll(themeTmpDir)
-			return themeInfo, fmt.Errorf("解压文件失败: %v", err)
-		}
+	if err := extractThemeArchiveEntries(r.File, themeTmpDir); err != nil {
+		os.RemoveAll(themeTmpDir)
+		return themeInfo, err
 	}
 
 	// 解压成功，原子替换：删除旧目录，重命名临时目录
@@ -316,6 +277,143 @@ func extractAndValidateTheme(zipPath string) (models.Theme, error) {
 	}
 
 	return themeInfo, nil
+}
+
+func extractThemeArchiveEntries(files []*zip.File, dstDir string) error {
+	rootReal, err := filepath.EvalSymlinks(dstDir)
+	if err != nil {
+		return fmt.Errorf("解析主题目录失败: %v", err)
+	}
+
+	for _, f := range files {
+		relPath, err := sanitizeThemeArchivePath(f.Name)
+		if err != nil {
+			return err
+		}
+		if relPath == "" {
+			continue
+		}
+
+		mode := f.Mode()
+		if mode&os.ModeSymlink != 0 {
+			return fmt.Errorf("主题压缩包包含不安全的符号链接: %s", f.Name)
+		}
+
+		path, err := safeThemeArchivePath(dstDir, rootReal, relPath, f.FileInfo().IsDir())
+		if err != nil {
+			return err
+		}
+
+		if f.FileInfo().IsDir() {
+			if err := os.MkdirAll(path, 0o755); err != nil {
+				return fmt.Errorf("创建目录失败: %v", err)
+			}
+			continue
+		}
+
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			return fmt.Errorf("创建目录失败: %v", err)
+		}
+		if err := ensureThemePathWithinRoot(rootReal, filepath.Dir(path)); err != nil {
+			return err
+		}
+
+		rc, err := f.Open()
+		if err != nil {
+			return fmt.Errorf("打开压缩文件失败: %v", err)
+		}
+
+		fileMode := mode.Perm()
+		if fileMode == 0 {
+			fileMode = 0o644
+		}
+		outFile, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, fileMode)
+		if err != nil {
+			rc.Close()
+			return fmt.Errorf("创建文件失败: %v", err)
+		}
+
+		_, err = io.Copy(outFile, rc)
+		outFile.Close()
+		rc.Close()
+
+		if err != nil {
+			return fmt.Errorf("解压文件失败: %v", err)
+		}
+	}
+	return nil
+}
+
+func sanitizeThemeArchivePath(name string) (string, error) {
+	cleanName := filepath.Clean(name)
+	if cleanName == "." || cleanName == "" {
+		return "", nil
+	}
+	if filepath.IsAbs(cleanName) {
+		return "", fmt.Errorf("主题压缩包包含非法绝对路径: %s", name)
+	}
+	if cleanName == ".." || strings.HasPrefix(cleanName, ".."+string(os.PathSeparator)) {
+		return "", fmt.Errorf("主题压缩包包含非法路径: %s", name)
+	}
+	return cleanName, nil
+}
+
+func safeThemeArchivePath(rootDir, rootReal, relPath string, isDir bool) (string, error) {
+	targetPath := filepath.Join(rootDir, relPath)
+	if err := ensureThemePathWithinRoot(rootReal, filepath.Dir(targetPath)); err != nil {
+		return "", err
+	}
+	if err := rejectThemeSymlinkTarget(rootReal, targetPath, isDir); err != nil {
+		return "", err
+	}
+	return targetPath, nil
+}
+
+func ensureThemePathWithinRoot(rootReal, path string) error {
+	checkPath := path
+	for {
+		info, err := os.Lstat(checkPath)
+		if err == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("主题压缩包试图写入符号链接路径: %s", checkPath)
+			}
+			break
+		}
+		if !os.IsNotExist(err) {
+			return fmt.Errorf("检查主题路径失败: %v", err)
+		}
+		parent := filepath.Dir(checkPath)
+		if parent == checkPath {
+			break
+		}
+		checkPath = parent
+	}
+
+	resolvedPath, err := filepath.EvalSymlinks(checkPath)
+	if err != nil {
+		return fmt.Errorf("解析主题路径失败: %v", err)
+	}
+	if resolvedPath != rootReal && !strings.HasPrefix(resolvedPath, rootReal+string(os.PathSeparator)) {
+		return fmt.Errorf("主题压缩包试图写出目标目录: %s", path)
+	}
+	return nil
+}
+
+func rejectThemeSymlinkTarget(rootReal, targetPath string, requireDir bool) error {
+	info, err := os.Lstat(targetPath)
+	if err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("主题压缩包试图覆盖符号链接: %s", targetPath)
+		}
+		if requireDir && !info.IsDir() {
+			return fmt.Errorf("主题压缩包目录与现有文件冲突: %s", targetPath)
+		}
+		return ensureThemePathWithinRoot(rootReal, targetPath)
+	}
+	if !os.IsNotExist(err) {
+		return fmt.Errorf("检查主题目标路径失败: %v", err)
+	}
+	return nil
 }
 
 // loadThemeConfig 加载主题配置

@@ -11,6 +11,8 @@ on:
 
 permissions:
   contents: read
+  attestations: write
+  id-token: write
 
 jobs:
   build-binaries:
@@ -71,3 +73,8 @@ jobs:
         with:
           name: wait-${{ matrix.goos }}-${{ matrix.goarch }}
           path: wait-${{ matrix.goos }}-${{ matrix.goarch }}*
+
+      - name: Attest binary provenance
+        uses: actions/attest-build-provenance@v1
+        with:
+          subject-path: wait-${{ matrix.goos }}-${{ matrix.goarch }}

@@ -2,6 +2,7 @@ package admin
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -29,6 +30,11 @@ const (
 	execRiskLevelNormal        = "normal"
 	execRiskLevelHigh          = "high"
 	execHighRiskConfirmPhrase  = "EXECUTE HIGH RISK"
+)
+
+var (
+	errNoConnectedExecClients     = errors.New("no clients connected")
+	errNoSuccessfulExecDispatches = errors.New("failed to dispatch command to any connected clients")
 )
 
 type execMessageWriter interface {
@@ -254,7 +260,7 @@ func dispatchExecTask(req execDispatchRequest) (*execDispatchResult, error) {
 		}
 	}
 	if len(onlineClients) == 0 {
-		return nil, fmt.Errorf("No clients connected")
+		return nil, errNoConnectedExecClients
 	}
 
 	taskID := execGenerateID()
@@ -303,6 +309,9 @@ func dispatchExecTask(req execDispatchRequest) (*execDispatchResult, error) {
 	}
 
 	execAudit(req.RequestIP, req.RequesterUUID, buildExecAuditMessage(taskID, req.Command, req.Reason, req.RiskLevel, requestedClients, dispatchedClients, failedClients, offlineClients), "warn")
+	if len(dispatchedClients) == 0 {
+		return nil, errNoSuccessfulExecDispatches
+	}
 
 	return &execDispatchResult{
 		TaskID:            taskID,
