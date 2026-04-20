@@ -102,6 +102,28 @@ func TestExtractClientTokenAllowsLegacyTransportsWhenEnabled(t *testing.T) {
 	}
 }
 
+func TestExtractClientTokenRejectsLegacyTransportOutsideCompatPaths(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	originalAllowLegacy := allowLegacyClientTokenTransport
+	defer func() {
+		allowLegacyClientTokenTransport = originalAllowLegacy
+	}()
+
+	allowLegacyClientTokenTransport = func() bool { return true }
+
+	queryWriter := httptest.NewRecorder()
+	queryContext, _ := gin.CreateTestContext(queryWriter)
+	queryRequest, _ := http.NewRequest(http.MethodPost, "/api/clients/task/result?token=query-token", bytes.NewBufferString(`{"token":"body-token"}`))
+	queryRequest.Header.Set("Content-Type", "application/json")
+	queryContext.Request = queryRequest
+
+	token, source := extractClientToken(queryContext)
+	if token != "" || source != clientTokenSourceNone {
+		t.Fatalf("expected legacy transports to be rejected on unsupported paths, got token=%q source=%q", token, source)
+	}
+}
+
 func TestIdentityMiddlewareMigratesLegacyAPIKeyAndAcceptsHashedValue(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	_ = dbcore.GetDBInstance()

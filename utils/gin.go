@@ -1,10 +1,49 @@
 package utils
 
 import (
+	"net"
 	"net/http"
+	"os"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 )
+
+var trustForwardedSchemeHeaders = func() bool {
+	return strings.EqualFold(os.Getenv("WAIT_TRUST_PROXY_HEADERS"), "true")
+}
+
+func isTrustedForwardedSchemePeer(remoteAddr string) bool {
+	if trustForwardedSchemeHeaders() {
+		return true
+	}
+	remoteAddr = strings.TrimSpace(remoteAddr)
+	if remoteAddr == "" {
+		return true
+	}
+
+	host := remoteAddr
+	if parsedHost, _, err := net.SplitHostPort(remoteAddr); err == nil {
+		host = parsedHost
+	}
+	host = strings.Trim(host, "[]")
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return false
+	}
+	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified()
+}
+
+func normalizedForwardedScheme(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "http":
+		return "http"
+	case "https":
+		return "https"
+	default:
+		return ""
+	}
+}
 
 // https://github.com/labstack/echo/blob/98ca08e7dd64075b858e758d6693bf9799340756/context.go#L275-L294
 func GetScheme(c *gin.Context) string {
@@ -13,17 +52,19 @@ func GetScheme(c *gin.Context) string {
 	if c.Request.TLS != nil {
 		return "https"
 	}
-	if scheme := c.Request.Header.Get("X-Forwarded-Proto"); scheme != "" {
-		return scheme
-	}
-	if scheme := c.Request.Header.Get("X-Forwarded-Protocol"); scheme != "" {
-		return scheme
-	}
-	if ssl := c.Request.Header.Get("X-Forwarded-Ssl"); ssl == "on" {
-		return "https"
-	}
-	if scheme := c.Request.Header.Get("X-Url-Scheme"); scheme != "" {
-		return scheme
+	if isTrustedForwardedSchemePeer(c.Request.RemoteAddr) {
+		if scheme := normalizedForwardedScheme(c.Request.Header.Get("X-Forwarded-Proto")); scheme != "" {
+			return scheme
+		}
+		if scheme := normalizedForwardedScheme(c.Request.Header.Get("X-Forwarded-Protocol")); scheme != "" {
+			return scheme
+		}
+		if ssl := strings.ToLower(strings.TrimSpace(c.Request.Header.Get("X-Forwarded-Ssl"))); ssl == "on" {
+			return "https"
+		}
+		if scheme := normalizedForwardedScheme(c.Request.Header.Get("X-Url-Scheme")); scheme != "" {
+			return scheme
+		}
 	}
 	return "http"
 }

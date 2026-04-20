@@ -167,7 +167,7 @@ func OnRpcRequest(c *gin.Context) {
 				writer.write(jerr.ResponseWithID(req.ID))
 				continue
 			}
-			dispatchByPermissionWithMeta(writer, inFlight, permissionGroup, meta, &req)
+			dispatchByPermissionWithMeta(c.Request.Context(), writer, inFlight, permissionGroup, meta, &req)
 		}
 		return
 	}
@@ -218,7 +218,7 @@ func OnRpcRequest(c *gin.Context) {
 			responses = append(responses, rpc.ErrorResponse(rreq.ID, 401, "Unauthorized", nil))
 			continue
 		}
-		responses = append(responses, rpc.CallWithContext(rpc.NewContextWithMeta(context.TODO(), meta), rreq.ID, rreq.Method, rreq.Params))
+		responses = append(responses, rpc.CallWithContext(rpc.NewContextWithMeta(c.Request.Context(), meta), rreq.ID, rreq.Method, rreq.Params))
 	}
 	// 单个请求直接对象，批量请求数组 (符合 JSON-RPC 2.0)
 	if len(responses) == 1 {
@@ -275,12 +275,15 @@ func buildContextMeta(c *gin.Context, permissionGroup string) *rpc.ContextMeta {
 }
 
 // dispatchByPermissionWithMeta 与原函数类似，但会携带 meta 上下文给 handler
-func dispatchByPermissionWithMeta(writer *queuedRPCWriter, inFlight chan struct{}, permissionGroup string, meta *rpc.ContextMeta, req *rpc.JsonRpcRequest) {
+func dispatchByPermissionWithMeta(baseCtx context.Context, writer *queuedRPCWriter, inFlight chan struct{}, permissionGroup string, meta *rpc.ContextMeta, req *rpc.JsonRpcRequest) {
 	fc := strings.Split(req.Method, ":")
 	if len(fc) == 1 {
 		fc[0] = "common"
 	}
-	ctx := rpc.NewContextWithMeta(context.TODO(), meta)
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	ctx := rpc.NewContextWithMeta(baseCtx, meta)
 	switch fc[0] {
 	case "guest", "", "rpc", "common":
 		dispatchRPCCallAsync(writer, inFlight, ctx, req)

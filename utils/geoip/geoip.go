@@ -1,14 +1,15 @@
 package geoip
 
 import (
+	"fmt"
 	"log/slog"
 	"net"
 	"strings"
 	"time"
 	"unicode"
 
-	"github.com/wait/wait/config"
 	"github.com/patrickmn/go-cache"
+	"github.com/wait/wait/config"
 )
 
 var CurrentProvider GeoIPService
@@ -51,16 +52,18 @@ func GetRegionUnicodeEmoji(isoCode string) string {
 	return string(rune1) + string(rune2)
 }
 
-func InitGeoIp() {
+func InitGeoIp() error {
 	conf, err := config.GetMany(map[string]any{
 		config.GeoIpEnabledKey:  true,
 		config.GeoIpProviderKey: "ipinfo",
 	})
 	if err != nil {
-		panic("Failed to get configuration for GeoIP: " + err.Error())
+		CurrentProvider = &EmptyProvider{}
+		return fmt.Errorf("failed to get configuration for GeoIP: %w", err)
 	}
 	if !conf[config.GeoIpEnabledKey].(bool) {
-		return
+		CurrentProvider = &EmptyProvider{}
+		return nil
 	}
 	switch conf[config.GeoIpProviderKey].(string) {
 	case "mmdb":
@@ -70,9 +73,10 @@ func InitGeoIp() {
 		}
 		if NewCurrentProvider != nil {
 			CurrentProvider = NewCurrentProvider
+			return nil
 		} else {
 			CurrentProvider = &EmptyProvider{}
-			slog.Error("Failed to initialize MaxMind GeoIP service, using EmptyProvider instead.")
+			return fmt.Errorf("failed to initialize MaxMind GeoIP service, using EmptyProvider instead")
 		}
 	case "ip-api":
 		NewCurrentProvider, err := NewIPAPIService()
@@ -82,9 +86,10 @@ func InitGeoIp() {
 		if NewCurrentProvider != nil {
 			CurrentProvider = NewCurrentProvider
 			slog.Info("Using ip-api.com as GeoIP provider.")
+			return nil
 		} else {
 			CurrentProvider = &EmptyProvider{}
-			slog.Info("Failed to initialize ip-api service, using EmptyProvider instead.")
+			return fmt.Errorf("failed to initialize ip-api service, using EmptyProvider instead")
 		}
 	case "geojs":
 		NewCurrentProvider, err := NewGeoJSService()
@@ -94,9 +99,10 @@ func InitGeoIp() {
 		if NewCurrentProvider != nil {
 			CurrentProvider = NewCurrentProvider
 			slog.Info("Using geojs.io as GeoIP provider.")
+			return nil
 		} else {
 			CurrentProvider = &EmptyProvider{}
-			slog.Info("Failed to initialize GeoJS service, using EmptyProvider instead.")
+			return fmt.Errorf("failed to initialize GeoJS service, using EmptyProvider instead")
 		}
 	case "ipinfo":
 		NewCurrentProvider, err := NewIPInfoService()
@@ -106,13 +112,19 @@ func InitGeoIp() {
 		if NewCurrentProvider != nil {
 			CurrentProvider = NewCurrentProvider
 			slog.Info("Using ipinfo.io as GeoIP provider.")
+			return nil
 		} else {
 			CurrentProvider = &EmptyProvider{}
-			slog.Info("Failed to initialize IPInfo service, using EmptyProvider instead.")
+			return fmt.Errorf("failed to initialize IPInfo service, using EmptyProvider instead")
 		}
+	case "":
+		CurrentProvider = &EmptyProvider{}
+		return nil
 	default:
 		CurrentProvider = &EmptyProvider{}
+		return fmt.Errorf("unsupported GeoIP provider %q", conf[config.GeoIpProviderKey].(string))
 	}
+	return nil
 }
 
 func GetGeoInfo(ip net.IP) (*GeoInfo, error) {

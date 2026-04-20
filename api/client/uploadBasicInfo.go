@@ -2,7 +2,7 @@ package client
 
 import (
 	"net"
-	"strings"
+	"net/http"
 
 	"github.com/wait/wait/config"
 	"github.com/wait/wait/database/clients"
@@ -33,23 +33,8 @@ func UploadBasicInfo(c *gin.Context) {
 	clientUUID, _ := c.Get("client_uuid")
 	uuid, _ := clientUUID.(string)
 	if uuid == "" {
-		token := c.Query("token")
-		if token == "" {
-			authorization := c.GetHeader("Authorization")
-			if strings.HasPrefix(authorization, "Token ") {
-				token = strings.TrimSpace(strings.TrimPrefix(authorization, "Token "))
-			}
-		}
-		if token == "" {
-			c.JSON(400, gin.H{"status": "error", "error": "Invalid token"})
-			return
-		}
-		var err error
-		uuid, err = clients.GetClientUUIDByToken(token)
-		if uuid == "" || err != nil {
-			c.JSON(400, gin.H{"status": "error", "error": "Invalid token"})
-			return
-		}
+		c.JSON(http.StatusUnauthorized, gin.H{"status": "error", "error": "Unauthorized"})
+		return
 	}
 
 	cbi["uuid"] = uuid

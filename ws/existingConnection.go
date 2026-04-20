@@ -12,13 +12,19 @@ var (
 	connectedClients = make(map[string]*SafeConn)
 	ConnectedUsers   = []*websocket.Conn{}
 	latestReport     = make(map[string]*common.Report)
+)
+
+type presenceState struct {
+	id     int64
+	seenAt time.Time
+	ttl    time.Duration
+}
+
+var (
 	// presenceOnly stores online state for non-WebSocket agents (e.g., Nezha gRPC)
-	// value keeps connectionID and a soft expiration to avoid flicker
-	presenceOnly = make(map[string]struct {
-		id     int64
-		expire time.Time
-	})
-	mu = sync.RWMutex{}
+	// value keeps connectionID and an elapsed-time TTL to avoid wall-clock skew.
+	presenceOnly = make(map[string]presenceState)
+	mu           = sync.RWMutex{}
 )
 
 func GetConnectedClients() map[string]*SafeConn {
@@ -58,10 +64,7 @@ func DeleteConnectedClients(uuid string) {
 func KeepAlivePresence(uuid string, connectionID int64, ttl time.Duration) {
 	mu.Lock()
 	defer mu.Unlock()
-	presenceOnly[uuid] = struct {
-		id     int64
-		expire time.Time
-	}{id: connectionID, expire: time.Now().Add(ttl)}
+	presenceOnly[uuid] = presenceState{id: connectionID, seenAt: time.Now(), ttl: ttl}
 }
 
 var defaultPresenceTTL = 20 * time.Second
@@ -71,10 +74,7 @@ func SetPresence(uuid string, connectionID int64, present bool) {
 	mu.Lock()
 	defer mu.Unlock()
 	if present {
-		presenceOnly[uuid] = struct {
-			id     int64
-			expire time.Time
-		}{id: connectionID, expire: time.Now().Add(defaultPresenceTTL)}
+		presenceOnly[uuid] = presenceState{id: connectionID, seenAt: time.Now(), ttl: defaultPresenceTTL}
 		return
 	}
 	if cur, ok := presenceOnly[uuid]; ok && cur.id == connectionID {
@@ -82,19 +82,26 @@ func SetPresence(uuid string, connectionID int64, present bool) {
 	}
 }
 
+func purgeExpiredPresenceLocked(now time.Time) {
+	for uuid, state := range presenceOnly {
+		if now.Sub(state.seenAt) >= state.ttl {
+			delete(presenceOnly, uuid)
+		}
+	}
+}
+
 // GetAllOnlineUUIDs returns a de-duplicated list of online UUIDs from both WebSocket and non-WebSocket agents.
 func GetAllOnlineUUIDs() []string {
-	mu.RLock()
-	defer mu.RUnlock()
+	mu.Lock()
+	defer mu.Unlock()
+	now := time.Now()
+	purgeExpiredPresenceLocked(now)
 	set := make(map[string]struct{})
 	for k := range connectedClients {
 		set[k] = struct{}{}
 	}
-	now := time.Now()
-	for k, v := range presenceOnly {
-		if v.expire.After(now) {
-			set[k] = struct{}{}
-		}
+	for k := range presenceOnly {
+		set[k] = struct{}{}
 	}
 	res := make([]string, 0, len(set))
 	for k := range set {

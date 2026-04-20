@@ -40,6 +40,15 @@ var allowLegacyClientTokenTransport = func() bool {
 	return strings.EqualFold(os.Getenv("WAIT_ALLOW_LEGACY_CLIENT_TOKEN_TRANSPORT"), "true")
 }
 
+func legacyClientTokenTransportAllowedForPath(path string) bool {
+	switch path {
+	case "/api/clients/report", "/api/clients/uploadBasicInfo":
+		return true
+	default:
+		return false
+	}
+}
+
 // IdentityMiddleware 统一身份识别中间件，在路由栈最外层运行。
 // 负责识别当前请求者身份（Admin / Client / Guest），并写入 Context。
 func IdentityMiddleware() gin.HandlerFunc {
@@ -212,6 +221,9 @@ func extractClientToken(c *gin.Context) (string, clientTokenSource) {
 	}
 
 	if !allowLegacyClientTokenTransport() {
+		return "", clientTokenSourceNone
+	}
+	if !legacyClientTokenTransportAllowedForPath(c.Request.URL.Path) {
 		return "", clientTokenSourceNone
 	}
 

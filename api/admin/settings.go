@@ -13,6 +13,25 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+const maxCustomInjectionLength = 16 * 1024
+
+func validateSettingsUpdate(cfg map[string]interface{}) error {
+	for _, key := range []string{config.CustomHeadKey, config.CustomBodyKey} {
+		raw, exists := cfg[key]
+		if !exists {
+			continue
+		}
+		value, ok := raw.(string)
+		if !ok {
+			return fmt.Errorf("%s must be a string", key)
+		}
+		if len(value) > maxCustomInjectionLength {
+			return fmt.Errorf("%s exceeds %d bytes", key, maxCustomInjectionLength)
+		}
+	}
+	return nil
+}
+
 // GetSettings 获取自定义配置
 func GetSettings(c *gin.Context) {
 	cst, err := config.GetAll()
@@ -44,6 +63,10 @@ func EditSettings(c *gin.Context) {
 			return
 		}
 		delete(cfg, config.ApiKeyKey)
+	}
+	if err := validateSettingsUpdate(cfg); err != nil {
+		api.RespondError(c, 400, "Invalid settings payload: "+err.Error())
+		return
 	}
 
 	if err := config.SetMany(cfg); err != nil {

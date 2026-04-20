@@ -27,6 +27,7 @@ func TestOAuthSetsStateCookieWithHttpOnlyAndLaxSameSite(t *testing.T) {
 
 	req, _ := http.NewRequest(http.MethodGet, "/api/oauth", nil)
 	req.Host = "panel.example.test"
+	req.RemoteAddr = "127.0.0.1:1234"
 	req.Header.Set("X-Forwarded-Proto", "https")
 	w := httptest.NewRecorder()
 	router.ServeHTTP(w, req)

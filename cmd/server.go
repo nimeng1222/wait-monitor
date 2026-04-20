@@ -92,6 +92,15 @@ func init() {
 	RootCmd.AddCommand(ServerCmd)
 }
 
+func initGeoIPAsync() {
+	go func() {
+		if err := geoip.InitGeoIp(); err != nil {
+			log.Printf("GeoIP initialization error: %v", err)
+			auditlog.EventLog("warn", fmt.Sprintf("GeoIP initialization error: %v", err))
+		}
+	}()
+}
+
 func RunServer() {
 	// #region 初始化
 	if err := os.MkdirAll("./data/theme", os.ModePerm); err != nil {
@@ -105,7 +114,7 @@ func RunServer() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	go geoip.InitGeoIp()
+	initGeoIPAsync()
 	go DoScheduledWork()
 	go messageSender.Initialize()
 	// oidcInit
@@ -172,8 +181,8 @@ func RunServer() {
 		if ok, t := config.IsChangedT[bool](event, config.AllowCorsKey); ok {
 			DynamicCorsEnabled = t
 		}
-		if event.IsChanged(config.GeoIpProviderKey) {
-			go geoip.InitGeoIp()
+		if event.IsChanged(config.GeoIpProviderKey) || event.IsChanged(config.GeoIpEnabledKey) {
+			initGeoIPAsync()
 		}
 
 		if event.IsChanged(config.NotificationMethodKey) {
