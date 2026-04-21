@@ -318,7 +318,8 @@ func downloadFont() {
 	}
 
 	// 下载 ZIP
-	resp, err := http.Get(fontURL)
+	httpClient := &http.Client{Timeout: 60 * time.Second}
+	resp, err := httpClient.Get(fontURL)
 	if err != nil {
 		fontMutex.Lock()
 		fontError = fmt.Errorf("failed to download font: %w", err)
@@ -1007,59 +1008,64 @@ func fetchNodeData(ctx context.Context) ([]NodeInfo, map[string]NodeStatus, erro
 		return nodes, statuses, fmt.Errorf("%v", statusResp.Error.Message)
 	}
 	if statusResp != nil && statusResp.Result != nil {
-		// 使用反射处理任意 map 类型，添加 panic recovery
-		defer func() {
-			if r := recover(); r != nil {
-				fmt.Printf("[MJPEG] Panic in status parsing: %v\n", r)
-			}
-		}()
-
-		statusMap := statusResp.Result
-		if m, ok := statusMap.(map[string]interface{}); ok {
-			for uuid, v := range m {
-				if statusData, ok := v.(map[string]interface{}); ok {
-					statuses[uuid] = parseNodeStatus(statusData)
+		parseErr := func() (err error) {
+			defer func() {
+				if r := recover(); r != nil {
+					err = fmt.Errorf("panic in status parsing: %v", r)
 				}
-			}
-		} else {
-			// 用反射处理其他 map 类型
-			resultVal := reflect.ValueOf(statusMap)
-			if resultVal.Kind() == reflect.Map {
-				for _, key := range resultVal.MapKeys() {
-					uuid := fmt.Sprint(key.Interface())
-					value := resultVal.MapIndex(key)
+			}()
 
-					// 将值转换为 map[string]interface{}
-					statusData := make(map[string]interface{})
-					if value.Kind() == reflect.Struct {
-						// 如果是结构体，使用反射获取字段
-						valueType := value.Type()
-						for i := 0; i < value.NumField(); i++ {
-							field := valueType.Field(i)
-							fieldVal := value.Field(i)
-							jsonTag := field.Tag.Get("json")
-							if jsonTag == "" {
-								jsonTag = strings.ToLower(field.Name)
-							}
-							// 移除 json tag 中的选项（如 ,omitempty）
-							jsonTag = strings.Split(jsonTag, ",")[0]
-
-							// 处理类型转换
-							switch v := fieldVal.Interface().(type) {
-							case float32:
-								statusData[jsonTag] = float64(v)
-							case float64:
-								statusData[jsonTag] = v
-							default:
-								statusData[jsonTag] = v
-							}
-						}
+			statusMap := statusResp.Result
+			if m, ok := statusMap.(map[string]interface{}); ok {
+				for uuid, v := range m {
+					if statusData, ok := v.(map[string]interface{}); ok {
 						statuses[uuid] = parseNodeStatus(statusData)
-					} else if valueMap, ok := value.Interface().(map[string]interface{}); ok {
-						statuses[uuid] = parseNodeStatus(valueMap)
+					}
+				}
+			} else {
+				// 用反射处理其他 map 类型
+				resultVal := reflect.ValueOf(statusMap)
+				if resultVal.Kind() == reflect.Map {
+					for _, key := range resultVal.MapKeys() {
+						uuid := fmt.Sprint(key.Interface())
+						value := resultVal.MapIndex(key)
+
+						// 将值转换为 map[string]interface{}
+						statusData := make(map[string]interface{})
+						if value.Kind() == reflect.Struct {
+							// 如果是结构体，使用反射获取字段
+							valueType := value.Type()
+							for i := 0; i < value.NumField(); i++ {
+								field := valueType.Field(i)
+								fieldVal := value.Field(i)
+								jsonTag := field.Tag.Get("json")
+								if jsonTag == "" {
+									jsonTag = strings.ToLower(field.Name)
+								}
+								// 移除 json tag 中的选项（如 ,omitempty）
+								jsonTag = strings.Split(jsonTag, ",")[0]
+
+								// 处理类型转换
+								switch v := fieldVal.Interface().(type) {
+								case float32:
+									statusData[jsonTag] = float64(v)
+								case float64:
+									statusData[jsonTag] = v
+								default:
+									statusData[jsonTag] = v
+								}
+							}
+							statuses[uuid] = parseNodeStatus(statusData)
+						} else if valueMap, ok := value.Interface().(map[string]interface{}); ok {
+							statuses[uuid] = parseNodeStatus(valueMap)
+						}
 					}
 				}
 			}
+			return nil
+		}()
+		if parseErr != nil {
+			return nodes, statuses, parseErr
 		}
 	}
 	return nodes, statuses, nil

@@ -91,11 +91,17 @@ func TestLogin(t *testing.T) {
 			// 断言响应体
 			if tt.expectedStatus == http.StatusOK {
 				assert.Equal(t, tt.expectedBody["status"], response["status"])
-				data, ok := response["data"].(map[string]interface{})
-				assert.True(t, ok)
-				setCookie, ok := data["set-cookie"].(map[string]interface{})
-				assert.True(t, ok)
-				assert.NotEmpty(t, setCookie["session_token"])
+				data, hasData := response["data"]
+				if hasData {
+					if dataMap, ok := data.(map[string]interface{}); ok {
+						_, hasSessionToken := dataMap["session_token"]
+						assert.False(t, hasSessionToken)
+						if setCookie, ok := dataMap["set-cookie"].(map[string]interface{}); ok {
+							_, hasNestedToken := setCookie["session_token"]
+							assert.False(t, hasNestedToken)
+						}
+					}
+				}
 
 				var sessionCookie *http.Cookie
 				for _, cookie := range w.Result().Cookies() {

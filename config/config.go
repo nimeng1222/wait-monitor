@@ -684,6 +684,14 @@ func publishEvent(oldVal, newVal map[string]any) {
 	defer subscribersMu.RUnlock()
 	for _, sub := range subscribers {
 		event := ConfigEvent{Old: oldVal, New: newVal}
-		go sub(event)
+		fn := sub
+		go func() {
+			defer func() {
+				if r := recover(); r != nil {
+					slog.Error("config subscriber panicked", "error", r)
+				}
+			}()
+			fn(event)
+		}()
 	}
 }

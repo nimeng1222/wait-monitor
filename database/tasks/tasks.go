@@ -1,6 +1,7 @@
 package tasks
 
 import (
+	"errors"
 	"strings"
 	"time"
 
@@ -24,6 +25,8 @@ type TaskQueryOptions struct {
 	Client      string
 	Keyword     string
 }
+
+var ErrTaskResultNotFound = errors.New("task result not found")
 
 func CreateTask(taskId string, clients []string, command string, opts CreateTaskOptions) error {
 	db := dbcore.GetDBInstance()
@@ -74,7 +77,12 @@ func GetTaskByTaskId(taskId string) (*models.Task, error) {
 }
 func GetTasksByClientId(clientId string) ([]models.Task, error) {
 	var tasks []models.Task
-	if err := dbcore.GetDBInstance().Where("clients LIKE ?", "%"+clientId+"%").Find(&tasks).Error; err != nil {
+	db := dbcore.GetDBInstance()
+	query := db.Model(&models.Task{}).
+		Distinct("tasks.*").
+		Joins("JOIN task_results ON task_results.task_id = tasks.task_id").
+		Where("task_results.client = ?", clientId)
+	if err := query.Find(&tasks).Error; err != nil {
 		return nil, err
 	}
 	return tasks, nil
@@ -106,12 +114,12 @@ func GetTasks(opts TaskQueryOptions) ([]models.Task, error) {
 		query = query.Where("requested_by = ?", requestedBy)
 	}
 	if client := strings.TrimSpace(opts.Client); client != "" {
-		query = query.Where("clients LIKE ?", "%"+client+"%")
+		query = query.Joins("JOIN task_results ON task_results.task_id = tasks.task_id").Where("task_results.client = ?", client).Distinct("tasks.*")
 	}
 	if keyword := strings.TrimSpace(opts.Keyword); keyword != "" {
 		likeKeyword := "%" + strings.ToLower(keyword) + "%"
 		query = query.Where(
-			"LOWER(task_id) LIKE ? OR LOWER(command) LIKE ? OR LOWER(reason) LIKE ? OR LOWER(request_ip) LIKE ?",
+			"LOWER(tasks.task_id) LIKE ? OR LOWER(tasks.command) LIKE ? OR LOWER(tasks.reason) LIKE ? OR LOWER(tasks.request_ip) LIKE ?",
 			likeKeyword,
 			likeKeyword,
 			likeKeyword,
@@ -144,14 +152,21 @@ func DeleteTaskByTaskId(taskId string) error {
 }
 
 func SaveTaskResult(taskId, clientId, result string, exitCode int, timestamp models.LocalTime) error {
-	return dbcore.GetDBInstance().
+	updateResult := dbcore.GetDBInstance().
 		Model(&models.TaskResult{}).
 		Where("task_id = ? AND client = ?", taskId, clientId).
 		Updates(map[string]interface{}{
 			"result":      result,
 			"exit_code":   exitCode,
 			"finished_at": timestamp,
-		}).Error
+		})
+	if updateResult.Error != nil {
+		return updateResult.Error
+	}
+	if updateResult.RowsAffected == 0 {
+		return ErrTaskResultNotFound
+	}
+	return nil
 }
 
 func ClearTaskResultsByTimeBefore(before time.Time) error {

@@ -2,6 +2,7 @@ package api
 
 import (
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/base64"
 	"net/http"
 	"strings"
@@ -66,7 +67,7 @@ func RequireCSRF() gin.HandlerFunc {
 		}
 
 		headerToken := strings.TrimSpace(c.GetHeader(csrfHeaderName))
-		if headerToken == "" || headerToken != cookieToken {
+		if headerToken == "" || subtle.ConstantTimeCompare([]byte(headerToken), []byte(cookieToken)) != 1 {
 			RespondError(c, http.StatusForbidden, "CSRF token invalid")
 			c.Abort()
 			return

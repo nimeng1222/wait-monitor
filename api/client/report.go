@@ -24,16 +24,36 @@ import (
 )
 
 const (
-	// 如果超过这个时间没有收到任何消息，则认为连接已死
-	// 因为目前server没有存agent的信息上报间隔。只有写一个默认的
-	readWait = 11 * time.Second
+	defaultReadWait    = 11 * time.Second
+	minReadWait        = 11 * time.Second
+	maxReadWait        = 5 * time.Minute
+	readWaitMultiplier = 3.0
 )
+
+func heartbeatIntervalToReadWait(intervalSeconds float64) time.Duration {
+	if intervalSeconds <= 0 {
+		return defaultReadWait
+	}
+	interval := time.Duration(intervalSeconds * float64(time.Second))
+	if interval <= 0 {
+		return defaultReadWait
+	}
+	readWait := time.Duration(float64(interval) * readWaitMultiplier)
+	if readWait < minReadWait {
+		return minReadWait
+	}
+	if readWait > maxReadWait {
+		return maxReadWait
+	}
+	return readWait
+}
 
 // postPresenceEntry 保存单个客户端的 POST 上报会话状态
 type postPresenceEntry struct {
 	connID     int64
 	timer      *time.Timer
 	generation uint64 // 每次 Reset 递增，用于回调中判断是否为过期的旧回调
+	readWait   time.Duration
 }
 
 var (
@@ -43,15 +63,14 @@ var (
 
 // refreshPostPresence 管理 HTTP POST 上报者的在线/离线状态。
 // 每次 POST 刷新 TTL 定时器；定时器到期后触发离线通知。
-func refreshPostPresence(uuid string) {
+func refreshPostPresence(uuid string, readWait time.Duration) {
 	postPresenceMu.Lock()
 	defer postPresenceMu.Unlock()
 
 	if entry, exists := postPresenceStates[uuid]; exists {
-		// 已在线：递增 generation 使可能正在执行的旧回调失效
 		entry.generation++
 		entry.timer.Stop()
-		// 重新创建 AfterFunc 以在闭包中捕获新的 generation
+		entry.readWait = readWait
 		gen := entry.generation
 		entry.timer = time.AfterFunc(readWait, func() {
 			postPresenceExpired(uuid, entry.connID, gen)
@@ -60,7 +79,6 @@ func refreshPostPresence(uuid string) {
 		return
 	}
 
-	// 新 POST 会话：生成 connID，标记在线，启动超时定时器
 	connID := time.Now().UnixNano()
 	ws.KeepAlivePresence(uuid, connID, readWait)
 	go notifier.OnlineNotification(uuid, connID)
@@ -70,6 +88,7 @@ func refreshPostPresence(uuid string) {
 	entry := &postPresenceEntry{
 		connID:     connID,
 		generation: defaultGeneration,
+		readWait:   readWait,
 	}
 
 	entry.timer = time.AfterFunc(readWait, func() {
@@ -116,7 +135,6 @@ func UploadReport(c *gin.Context) {
 	}
 	report.UpdatedAt = time.Now()
 
-	// 仅信任认证中间件注入的 client_uuid，禁止请求体覆盖认证身份。
 	uuid := ""
 	if v, ok := c.Get("client_uuid"); ok {
 		uuid, _ = v.(string)
@@ -132,15 +150,11 @@ func UploadReport(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("%v", err)})
 		return
 	}
-	// Update report with method and token
-
 	ws.SetLatestReport(uuid, &report)
+	refreshPostPresence(uuid, heartbeatIntervalToReadWait(report.HeartbeatInterval))
 
-	// POST 上报后标记节点在线，超时未收到新 POST 则触发离线
-	refreshPostPresence(uuid)
-
-	c.Request.Body = io.NopCloser(bytes.NewBuffer(bodyBytes)) // Restore the body for further use
-	c.JSON(200, gin.H{"status": "success"})
+	c.Request.Body = io.NopCloser(bytes.NewBuffer(bodyBytes))
+	c.JSON(http.StatusOK, gin.H{"status": "success"})
 }
 
 func WebSocketReport(c *gin.Context) {
@@ -202,7 +216,7 @@ func WebSocketReport(c *gin.Context) {
 
 	// 首先处理第一次ws conn收到的消息
 	processMessage(conn, message, uuid)
-
+	readWait := heartbeatIntervalToReadWait(extractHeartbeatInterval(message))
 	for {
 		conn.SetReadDeadline(time.Now().Add(readWait))
 
@@ -214,13 +228,24 @@ func WebSocketReport(c *gin.Context) {
 					slog.String("error", err.Error()),
 				)
 			}
-			break // 任何读错误（包括超时）都意味着连接已断开，退出循环
+			break
 		}
+		readWait = heartbeatIntervalToReadWait(extractHeartbeatInterval(message))
 		processMessage(conn, message, uuid)
 	}
 }
 
 // 将消息处理逻辑提取到一个函数中，方便复用
+func extractHeartbeatInterval(message []byte) float64 {
+	var payload struct {
+		HeartbeatInterval float64 `json:"heartbeat_interval"`
+	}
+	if err := json.Unmarshal(message, &payload); err != nil {
+		return 0
+	}
+	return payload.HeartbeatInterval
+}
+
 func processMessage(conn *ws.SafeConn, message []byte, uuid string) {
 	type MessageType struct {
 		Type string `json:"type"`

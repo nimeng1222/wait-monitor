@@ -15,6 +15,11 @@ import (
 	"github.com/wait/wait/ws"
 )
 
+var getAllowCors = func() bool {
+	v, _ := config.GetAs[bool](config.AllowCorsKey, false)
+	return v
+}
+
 var terminalAccessAllowed = func() (bool, error) {
 	return config.GetAs[bool](config.AllowTerminalAccessKey, true)
 }
@@ -45,8 +50,11 @@ func RequestTerminal(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Require WebSocket upgrade"})
 		return
 	}
+	allowCors := getAllowCors()
 	upgrader := websocket.Upgrader{
-		CheckOrigin: ws.CheckOrigin,
+		CheckOrigin: func(r *http.Request) bool {
+			return ws.CheckOriginWithCORS(r, allowCors)
+		},
 	}
 	conn, err := upgrader.Upgrade(c.Writer, c.Request, nil)
 	if err != nil {

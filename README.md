@@ -60,6 +60,31 @@ chmod +x wait
 
 访问：`http://<your_server_ip>:25774`
 
+### 环境变量
+
+| 变量 | 说明 | 默认值 |
+|------|------|--------|
+| `WAIT_LISTEN` | 服务端监听地址 | `0.0.0.0:25774` |
+| `WAIT_CORS_ALLOWLIST` | 允许跨域访问的 Origin 列表，逗号分隔，例如 `https://panel.example.com,https://ops.example.com`。仅在面板设置中开启 CORS 时生效。未设置时，所有跨域请求均被拒绝。 | 空（拒绝所有跨域） |
+| `WAIT_WS_DISABLE_ORIGIN` | 设为 `true` 可禁用所有 WebSocket Origin 校验（仅限调试） | `false` |
+
+### Agent 心跳间隔兼容行为
+
+Agent 上报数据时可携带 `heartbeat_interval` 字段（单位秒），服务端据此动态推导 liveness 超时：
+
+- 公式：`readWait = clamp(heartbeat_interval × 3, 11s, 5min)`
+- 旧 Agent 不发送此字段时，服务端 fallback 为 11s（与旧版行为一致）
+- 旧服务端会忽略此字段，不受影响
+
+### 混合版本部署兼容矩阵
+
+| 组合 | 状态 | 说明 |
+|------|------|------|
+| 新服务端 + 新 Agent | 安全 | 所有新特性可用 |
+| 新服务端 + 旧 Agent | 安全 | liveness fallback 11s，旧 agent 无 `heartbeat_interval`，行为与旧版一致 |
+| 旧服务端 + 新 Agent | 安全 | 旧服务端忽略 `heartbeat_interval`，agent 行为不受影响 |
+| 新服务端 + CORS 开启但未设 `WAIT_CORS_ALLOWLIST` | 有风险 | 所有跨域请求被拒绝。升级后需设置 `WAIT_CORS_ALLOWLIST` |
+
 ---
 
 ## English
@@ -109,3 +134,37 @@ chmod +x wait
 ```
 
 Open: `http://<your_server_ip>:25774`
+
+### Environment Variables
+
+| Variable | Description | Default |
+|----------|-------------|---------|
+| `WAIT_LISTEN` | Server listen address | `0.0.0.0:25774` |
+| `WAIT_CORS_ALLOWLIST` | Comma-separated allowed origins for cross-origin browser access, e.g. `https://panel.example.com,https://ops.example.com`. Only effective when CORS is enabled in panel settings. When unset, all cross-origin requests are rejected. | empty (reject all cross-origin) |
+| `WAIT_WS_DISABLE_ORIGIN` | Set to `true` to disable all WebSocket Origin validation (debug only) | `false` |
+
+### Agent Heartbeat Interval Compatibility
+
+Agents may include a `heartbeat_interval` field (in seconds) when reporting. The server uses it to compute liveness timeout dynamically:
+
+- Formula: `readWait = clamp(heartbeat_interval × 3, 11s, 5min)`
+- When old agents omit this field, the server falls back to 11s (same as legacy behavior)
+- Old servers ignore the field — no impact
+
+### Agent CLI Flags
+
+| Flag | Description | Default |
+|------|-------------|---------|
+| `--ws-max-retries` / `-r` | Max WebSocket reconnect attempts. `-1` for unlimited. | `-1` |
+| `--task-result-max-retries` | Max task result upload retry attempts. `-1` for unlimited. | `-1` |
+| `--reconnect-interval` / `-c` | Reconnect backoff interval in seconds | `5` |
+| `--interval` / `-i` | Data collection interval in seconds | `1.0` |
+
+### Mixed-version Deployment Compatibility
+
+| Combination | Status | Notes |
+|-------------|--------|-------|
+| New server + New agent | Safe | All new features available |
+| New server + Old agent | Safe | Liveness falls back to 11s; old agent has no `heartbeat_interval` |
+| Old server + New agent | Safe | Old server ignores `heartbeat_interval`; agent behavior unchanged |
+| New server + CORS enabled without `WAIT_CORS_ALLOWLIST` | Risk | All cross-origin requests rejected. Set `WAIT_CORS_ALLOWLIST` after upgrade |

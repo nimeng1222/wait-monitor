@@ -1,6 +1,8 @@
 package client
 
 import (
+	"crypto/subtle"
+
 	"github.com/gin-gonic/gin"
 	"github.com/wait/wait/api"
 	"github.com/wait/wait/config"
@@ -19,9 +21,10 @@ func RegisterClient(c *gin.Context) {
 		api.RespondError(c, 500, "Failed to get AutoDiscovery Key: "+err.Error())
 		return
 	}
+	expectedAuth := "Bearer " + AutoDiscoveryKey
 	if AutoDiscoveryKey == "" ||
 		len(AutoDiscoveryKey) < 12 ||
-		"Bearer "+AutoDiscoveryKey != auth {
+		subtle.ConstantTimeCompare([]byte(expectedAuth), []byte(auth)) != 1 {
 
 		api.RespondError(c, 403, "Invalid AutoDiscovery Key")
 		return

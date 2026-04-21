@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -44,11 +45,10 @@ import (
 	"github.com/wait/wait/utils/messageSender"
 	"github.com/wait/wait/utils/notifier"
 	"github.com/wait/wait/utils/oauth"
+	"github.com/wait/wait/ws"
 )
 
-var (
-	DynamicCorsEnabled bool = false
-)
+var DynamicCorsEnabled atomic.Bool
 
 const initialAdminCredentialsPath = "./data/initial-admin-credentials.json"
 
@@ -176,10 +176,10 @@ func RunServer() {
 
 	// 动态 CORS 中间件
 
-	DynamicCorsEnabled = conf.AllowCors
+	DynamicCorsEnabled.Store(conf.AllowCors)
 	config.Subscribe(func(event config.ConfigEvent) {
 		if ok, t := config.IsChangedT[bool](event, config.AllowCorsKey); ok {
-			DynamicCorsEnabled = t
+			DynamicCorsEnabled.Store(t)
 		}
 		if event.IsChanged(config.GeoIpProviderKey) || event.IsChanged(config.GeoIpEnabledKey) {
 			initGeoIPAsync()
@@ -191,21 +191,22 @@ func RunServer() {
 
 	})
 	r.Use(func(c *gin.Context) {
-		if DynamicCorsEnabled {
+		if DynamicCorsEnabled.Load() {
 			origin := c.GetHeader("Origin")
-			if origin != "" {
-				// 当允许 Credentials 时，不能使用 *，必须回显具体的 Origin
+			if origin != "" && ws.OriginInCORSAllowlist(origin) {
 				c.Header("Access-Control-Allow-Origin", origin)
 				c.Header("Vary", "Origin")
-			} else {
-				c.Header("Access-Control-Allow-Origin", "*")
+				c.Header("Access-Control-Allow-Credentials", "true")
 			}
 			c.Header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS")
 			c.Header("Access-Control-Allow-Headers", "Origin, Content-Length, Content-Type, Authorization, Accept, X-CSRF-Token, X-Requested-With, Set-Cookie")
 			c.Header("Access-Control-Expose-Headers", "Content-Length, Authorization, Set-Cookie")
-			c.Header("Access-Control-Allow-Credentials", "true")
-			c.Header("Access-Control-Max-Age", "43200") // 12 hours
+			c.Header("Access-Control-Max-Age", "43200")
 			if c.Request.Method == "OPTIONS" {
+				if origin != "" && !ws.OriginInCORSAllowlist(origin) {
+					c.AbortWithStatus(403)
+					return
+				}
 				c.AbortWithStatus(204)
 				return
 			}
@@ -220,7 +221,7 @@ func RunServer() {
 		if len(c.Request.URL.Path) >= 4 && c.Request.URL.Path[:4] == "/api" {
 			c.Header("Cache-Control", "no-store")
 		}
-		c.Header("Content-Security-Policy", "default-src 'self' https: http: data: blob:; script-src 'self' 'unsafe-inline' 'unsafe-eval' https: http:; style-src 'self' 'unsafe-inline' https: http:; img-src 'self' data: blob: https: http:; font-src 'self' data: https: http:; connect-src 'self' ws: wss: https: http:; object-src 'none'; base-uri 'self'; frame-ancestors 'self'")
+		c.Header("Content-Security-Policy", "default-src 'self' https: http: data: blob:; script-src 'self' https: http:; style-src 'self' 'unsafe-inline' https: http:; img-src 'self' data: blob: https: http:; font-src 'self' data: https: http:; connect-src 'self' ws: wss: https: http:; object-src 'none'; base-uri 'self'; frame-ancestors 'self'")
 		c.Next()
 	})
 
@@ -449,6 +450,10 @@ func InitDatabase() {
 			return
 		}
 		log.Printf("Default admin account created for %s. Initial credentials written to %s", user, credentialPath)
+	} else {
+		if err := os.Remove(initialAdminCredentialsPath); err == nil {
+			log.Printf("Removed stale initial admin credentials file")
+		}
 	}
 }
 

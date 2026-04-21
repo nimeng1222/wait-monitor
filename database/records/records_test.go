@@ -34,6 +34,7 @@ func TestCompactRecord(t *testing.T) {
 	assert.NoError(t, err)
 	assert.NoError(t, db.AutoMigrate(&models.Record{}))
 	assert.NoError(t, db.Table("records_long_term").AutoMigrate(&models.Record{}))
+	assert.NoError(t, db.Exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_records_lt_client_time ON records_long_term (client, time)").Error)
 
 	expectedGroups := make(map[time.Time]struct{})
 	expectedRemain := 0

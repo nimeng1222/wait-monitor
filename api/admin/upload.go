@@ -1,7 +1,6 @@
 package admin
 
 import (
-	"archive/zip"
 	"fmt"
 	"io"
 	"log"
@@ -15,10 +14,21 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/wait/wait/api"
+	"github.com/wait/wait/database/dbcore"
 )
 
 // 只有一个备份恢复操作在进行
 var restoreMutex sync.Mutex
+var scheduleBackupRestoreRestart = func() {
+	go func() {
+		log.Println("Backup uploaded, restarting service in 2 seconds to apply on startup...")
+		time.Sleep(2 * time.Second)
+		// 发送 SIGTERM 触发优雅关闭，而不是直接 os.Exit
+		syscall.Kill(syscall.Getpid(), syscall.SIGTERM)
+	}()
+}
+
+const maxBackupUploadSize = 500 << 20 // 500 MB
 
 // UploadBackup 用于接收上传的备份文件并将其内容恢复到原始位置
 func UploadBackup(c *gin.Context) {
@@ -28,6 +38,8 @@ func UploadBackup(c *gin.Context) {
 		return
 	}
 	defer restoreMutex.Unlock()
+
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxBackupUploadSize)
 
 	// 获取上传的文件
 	file, header, err := c.Request.FormFile("backup")
@@ -67,22 +79,8 @@ func UploadBackup(c *gin.Context) {
 	}
 	tempFile.Close() // 关闭文件以便后续操作
 
-	// 基础校验：检查是否包含标记文件
-	if zr, err := zip.OpenReader(tempFilePath); err == nil {
-		hasMarkup := false
-		for _, f := range zr.File {
-			if f.Name == "wait-backup-markup" {
-				hasMarkup = true
-				break
-			}
-		}
-		zr.Close()
-		if !hasMarkup {
-			api.RespondError(c, http.StatusBadRequest, "Invalid backup file: missing wait-backup-markup file")
-			return
-		}
-	} else {
-		api.RespondError(c, http.StatusInternalServerError, fmt.Sprintf("Error opening zip file: %v", err))
+	if err := dbcore.ValidateBackupArchive(tempFilePath); err != nil {
+		api.RespondError(c, http.StatusBadRequest, err.Error())
 		return
 	}
 
@@ -118,10 +116,5 @@ func UploadBackup(c *gin.Context) {
 		"path":    "./data/backup.zip",
 	})
 
-	go func() {
-		log.Println("Backup uploaded, restarting service in 2 seconds to apply on startup...")
-		time.Sleep(2 * time.Second)
-		// 发送 SIGTERM 触发优雅关闭，而不是直接 os.Exit
-		syscall.Kill(syscall.Getpid(), syscall.SIGTERM)
-	}()
+	scheduleBackupRestoreRestart()
 }

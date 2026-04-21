@@ -3,6 +3,7 @@ package dbcore
 import (
 	"archive/zip"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -25,7 +26,99 @@ const (
 	backupRestoreMaxEntries   = 1024
 	backupRestoreMaxFileSize  = 100 << 20
 	backupRestoreMaxTotalSize = 512 << 20
+	backupMarkupFileName      = "wait-backup-markup"
+	backupDatabaseFileName    = "wait.db"
 )
+
+var (
+	ErrBackupArchiveMissingMarkup = errors.New("invalid backup file: missing wait-backup-markup")
+	ErrBackupArchiveMissingDB     = errors.New("invalid backup file: missing wait.db")
+)
+
+func validateBackupArchiveEntries(files []*zip.File) error {
+	hasMarkup := false
+	hasDB := false
+
+	for _, f := range files {
+		cleanName := filepath.ToSlash(filepath.Clean(strings.TrimSpace(f.Name)))
+		switch cleanName {
+		case backupMarkupFileName:
+			hasMarkup = true
+		case backupDatabaseFileName:
+			hasDB = true
+		}
+		if hasMarkup && hasDB {
+			return nil
+		}
+	}
+
+	if !hasMarkup {
+		return ErrBackupArchiveMissingMarkup
+	}
+	if !hasDB {
+		return ErrBackupArchiveMissingDB
+	}
+	return nil
+}
+
+func ValidateBackupArchive(zipPath string) error {
+	zr, err := zip.OpenReader(zipPath)
+	if err != nil {
+		return err
+	}
+	defer zr.Close()
+
+	return validateBackupArchiveEntries(zr.File)
+}
+
+func normalizeTaskResultRows(db *gorm.DB) error {
+	if db == nil || !db.Migrator().HasTable(&models.TaskResult{}) {
+		return nil
+	}
+	if db.Dialector.Name() != "sqlite" {
+		return nil
+	}
+
+	var duplicatePairs int64
+	if err := db.Raw(`
+		SELECT COUNT(*) FROM (
+			SELECT 1
+			FROM task_results
+			GROUP BY task_id, client
+			HAVING COUNT(*) > 1
+		) dup_pairs
+	`).Scan(&duplicatePairs).Error; err != nil {
+		return err
+	}
+	if duplicatePairs == 0 {
+		return nil
+	}
+
+	log.Printf("Normalizing %d duplicate task_results pair(s) before unique index migration", duplicatePairs)
+	return db.Transaction(func(tx *gorm.DB) error {
+		return tx.Exec(`
+			DELETE FROM task_results
+			WHERE rowid NOT IN (
+				SELECT rowid FROM (
+					SELECT
+						rowid,
+						ROW_NUMBER() OVER (
+							PARTITION BY task_id, client
+							ORDER BY
+								CASE WHEN finished_at IS NOT NULL THEN 1 ELSE 0 END DESC,
+								CASE WHEN COALESCE(result, '') <> '' THEN 1 ELSE 0 END DESC,
+								CASE WHEN exit_code IS NOT NULL THEN 1 ELSE 0 END DESC,
+								COALESCE(finished_at, created_at) DESC,
+								created_at DESC,
+								rowid DESC
+						) AS rn
+					FROM task_results
+				) ranked
+				WHERE rn = 1
+			)
+		`).Error
+	})
+}
 
 // zipDirectoryExcluding 将 srcDir 打包为 dstZip，exclude 是绝对路径集合需要排除
 func zipDirectoryExcluding(srcDir, dstZip string, exclude map[string]struct{}) error {
@@ -426,6 +519,11 @@ func GetDBInstance() *gorm.DB {
 				// 清理可能残留的上次失败的临时目录
 				os.RemoveAll(restoreTmpDir)
 
+				if validateErr := ValidateBackupArchive(backupZipPath); validateErr != nil {
+					log.Printf("[restore] invalid backup.zip: %v, aborting restore", validateErr)
+					return
+				}
+
 				// 1. 先将 backup.zip 解压到临时目录进行验证
 				if unzipErr := unzipToDir(backupZipPath, restoreTmpDir); unzipErr != nil {
 					log.Printf("[restore] failed to unzip backup to temp dir: %v, aborting restore", unzipErr)
@@ -433,21 +531,6 @@ func GetDBInstance() *gorm.DB {
 					return
 				}
 				log.Printf("[restore] backup.zip extracted to temp dir %s", restoreTmpDir)
-
-				// 2. 验证解压结果：至少需要包含 wait.db 或 wait-backup-markup
-				hasDB := false
-				if _, err := os.Stat(filepath.Join(restoreTmpDir, "wait.db")); err == nil {
-					hasDB = true
-				}
-				hasMarkup := false
-				if _, err := os.Stat(filepath.Join(restoreTmpDir, "wait-backup-markup")); err == nil {
-					hasMarkup = true
-				}
-				if !hasDB && !hasMarkup {
-					log.Printf("[restore] extracted backup appears invalid (no wait.db or markup file), aborting restore")
-					os.RemoveAll(restoreTmpDir)
-					return
-				}
 
 				// 3. 备份当前 ./data 到 ./backup/{time}.zip（排除 backup.zip 本身）
 				if mkErr := os.MkdirAll("./backup", 0755); mkErr != nil {
@@ -486,7 +569,7 @@ func GetDBInstance() *gorm.DB {
 				// 5. 清理：删除旧数据和标记文件
 				os.RemoveAll(dataOldDir)
 				os.Remove(filepath.Join("./data", "backup.zip"))
-				os.Remove(filepath.Join("./data", "wait-backup-markup"))
+				os.Remove(filepath.Join("./data", backupMarkupFileName))
 			}
 		}()
 
@@ -560,17 +643,24 @@ func GetDBInstance() *gorm.DB {
 		if err != nil {
 			log.Printf("Failed to create records_long_term table, it may already exist: %v", err)
 		}
+		instance.Exec("CREATE INDEX IF NOT EXISTS idx_records_client_time ON records (client, time)")
+		instance.Exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_records_lt_client_time ON records_long_term (client, time)")
+
 		err = instance.Table("gpu_records_long_term").AutoMigrate(
 			&models.GPURecord{},
 		)
 		if err != nil {
 			log.Printf("Failed to create gpu_records_long_term table, it may already exist: %v", err)
 		}
+		instance.Exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_gpu_records_lt_client_device_time ON gpu_records_long_term (client, device_index, device_name, time)")
 		err = instance.AutoMigrate(
 			&models.Session{},
 		)
 		if err != nil {
 			log.Printf("Failed to create Session table, it may already exist: %v", err)
+		}
+		if err := normalizeTaskResultRows(instance); err != nil {
+			log.Printf("Failed to normalize TaskResult rows before migration: %v", err)
 		}
 		err = instance.AutoMigrate(
 			&models.Task{},

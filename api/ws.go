@@ -103,10 +103,7 @@ func GetClients(c *gin.Context) {
 	AllowCors, _ := config.GetAs[bool](config.AllowCorsKey, false)
 	upgrader := websocket.Upgrader{
 		CheckOrigin: func(r *http.Request) bool {
-			if AllowCors {
-				return true
-			}
-			return ws.CheckOrigin(r)
+			return ws.CheckOriginWithCORS(r, AllowCors)
 		},
 	}
 	// Upgrade the HTTP connection to a WebSocket connection

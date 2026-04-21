@@ -1,21 +1,28 @@
 package client
 
 import (
+	"errors"
+	"net/http"
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/wait/wait/database/clients"
 	"github.com/wait/wait/database/models"
 	"github.com/wait/wait/database/tasks"
 )
 
 func TaskResult(c *gin.Context) {
-	token := c.Query("token")
-	clientId, _ := clients.GetClientUUIDByToken(token)
-	if clientId == "" {
-		c.JSON(400, gin.H{"status": "error", "message": "Invalid or missing token"})
+	// 使用 IdentityMiddleware 已注入的 client_uuid，不再读取 query token
+	clientUUID, exists := c.Get("client_uuid")
+	if !exists {
+		c.JSON(http.StatusUnauthorized, gin.H{"status": "error", "message": "Unauthorized: missing client identity"})
 		return
 	}
+	clientId, ok := clientUUID.(string)
+	if !ok || clientId == "" {
+		c.JSON(http.StatusUnauthorized, gin.H{"status": "error", "message": "Unauthorized: invalid client identity"})
+		return
+	}
+
 	var req struct {
 		TaskId     string    `json:"task_id" binding:"required"`
 		Result     string    `json:"result" binding:"required"`
@@ -28,7 +35,11 @@ func TaskResult(c *gin.Context) {
 	}
 
 	if err := tasks.SaveTaskResult(req.TaskId, clientId, req.Result, req.ExitCode, models.FromTime(req.FinishedAt)); err != nil {
-		c.JSON(500, gin.H{"status": "error", "message": "Failed to update task result: " + err.Error()})
+		if errors.Is(err, tasks.ErrTaskResultNotFound) {
+			c.JSON(http.StatusNotFound, gin.H{"status": "error", "message": "Task result record not found"})
+			return
+		}
+		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Failed to update task result: " + err.Error()})
 		return
 	}
 

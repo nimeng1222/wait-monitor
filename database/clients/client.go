@@ -1,6 +1,7 @@
 package clients
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -139,6 +140,99 @@ func UpdateOrInsertBasicInfo(cbi common.ClientInfo) error {
 	}
 	return nil
 }
+var ErrInvalidClientInfoInput = errors.New("invalid client info input")
+
+func invalidClientInfoInput(format string, args ...interface{}) error {
+	return fmt.Errorf("%w: %s", ErrInvalidClientInfoInput, fmt.Sprintf(format, args...))
+}
+
+func parseRequiredIntegerField(update map[string]interface{}, key string, max int64) (int64, error) {
+	raw, exists := update[key]
+	if !exists {
+		return 0, invalidClientInfoInput("missing %s", key)
+	}
+
+	var value float64
+	switch typed := raw.(type) {
+	case float64:
+		value = typed
+	case float32:
+		value = float64(typed)
+	case int:
+		value = float64(typed)
+	case int8:
+		value = float64(typed)
+	case int16:
+		value = float64(typed)
+	case int32:
+		value = float64(typed)
+	case int64:
+		value = float64(typed)
+	case uint:
+		value = float64(typed)
+	case uint8:
+		value = float64(typed)
+	case uint16:
+		value = float64(typed)
+	case uint32:
+		value = float64(typed)
+	case uint64:
+		value = float64(typed)
+	case json.Number:
+		parsed, err := typed.Float64()
+		if err != nil {
+			return 0, invalidClientInfoInput("%s must be a number", key)
+		}
+		value = parsed
+	default:
+		return 0, invalidClientInfoInput("%s must be a number", key)
+	}
+
+	if math.IsNaN(value) || math.IsInf(value, 0) {
+		return 0, invalidClientInfoInput("%s must be a finite number", key)
+	}
+	if math.Trunc(value) != value {
+		return 0, invalidClientInfoInput("%s must be an integer", key)
+	}
+	if value < 0 {
+		return 0, invalidClientInfoInput("%s must be non-negative", key)
+	}
+	if value > float64(max) {
+		return 0, invalidClientInfoInput("%s exceeds maximum allowed value", key)
+	}
+
+	return int64(value), nil
+}
+
+func ValidateClientBasicInfoUpdate(update map[string]interface{}) error {
+	if update == nil {
+		return invalidClientInfoInput("empty payload")
+	}
+
+	cpuCores, err := parseRequiredIntegerField(update, "cpu_cores", int64(math.MaxInt-1))
+	if err != nil {
+		return err
+	}
+	memTotal, err := parseRequiredIntegerField(update, "mem_total", math.MaxInt64-1)
+	if err != nil {
+		return err
+	}
+	swapTotal, err := parseRequiredIntegerField(update, "swap_total", math.MaxInt64-1)
+	if err != nil {
+		return err
+	}
+	diskTotal, err := parseRequiredIntegerField(update, "disk_total", math.MaxInt64-1)
+	if err != nil {
+		return err
+	}
+
+	update["cpu_cores"] = int(cpuCores)
+	update["mem_total"] = memTotal
+	update["swap_total"] = swapTotal
+	update["disk_total"] = diskTotal
+	return nil
+}
+
 func SaveClientInfo(update map[string]interface{}) error {
 	db := dbcore.GetDBInstance()
 	clientUUID, ok := update["uuid"].(string)
@@ -146,42 +240,15 @@ func SaveClientInfo(update map[string]interface{}) error {
 		return fmt.Errorf("invalid client UUID")
 	}
 
-	// 确保更新的字段不为空
 	if len(update) == 0 {
 		return fmt.Errorf("no fields to update")
 	}
 
-	update["updated_at"] = time.Now()
-
-	checkInt64 := func(name string, val float64) error {
-		if val < 0 {
-			return fmt.Errorf("%s must be non-negative, got %d", name, int64(val))
-		}
-		if val > math.MaxInt64-1 {
-			return fmt.Errorf("%s exceeds int64 max limit: %d", name, int64(val))
-		}
-		return nil
-	}
-
-	verify := func(update map[string]interface{}) error {
-		if update["cpu_cores"].(float64) < 0 || update["cpu_cores"].(float64) > math.MaxInt-1 {
-			return fmt.Errorf("Cpu.Cores be not a valid int64 number: %d", update["cpu_cores"])
-		}
-		if err := checkInt64("Ram.Total", update["mem_total"].(float64)); err != nil {
-			return err
-		}
-		if err := checkInt64("Swap.Total", update["swap_total"].(float64)); err != nil {
-			return err
-		}
-		if err := checkInt64("Disk.Total", update["disk_total"].(float64)); err != nil {
-			return err
-		}
-		return nil
-	}
-
-	if err := verify(update); err != nil {
+	if err := ValidateClientBasicInfoUpdate(update); err != nil {
 		return err
 	}
+
+	update["updated_at"] = time.Now()
 
 	err := db.Model(&models.Client{}).Where("uuid = ?", clientUUID).Updates(update).Error
 	if err != nil {

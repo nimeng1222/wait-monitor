@@ -73,8 +73,9 @@ type Report struct {
 	Uptime      int64             `json:"uptime"`
 	Process     int               `json:"process"`
 	Message     string            `json:"message"`
-	Method      string            `json:"method,omitempty"`
-	UpdatedAt   time.Time         `json:"updated_at"`
+	Method            string            `json:"method,omitempty"`
+	HeartbeatInterval float64           `json:"heartbeat_interval,omitempty"`
+	UpdatedAt         time.Time         `json:"updated_at"`
 }
 
 type CPUReport struct {

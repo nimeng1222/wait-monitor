@@ -141,6 +141,82 @@ func TestRequestTerminalReturnsForbiddenWhenDisabled(t *testing.T) {
 	}
 }
 
+func TestRequestTerminalUsesAllowlistWhenCORSEnabled(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	originalAllowed := terminalAccessAllowed
+	originalGetAllowCors := getAllowCors
+	defer func() {
+		terminalAccessAllowed = originalAllowed
+		getAllowCors = originalGetAllowCors
+	}()
+
+	terminalAccessAllowed = func() (bool, error) { return true, nil }
+
+	t.Setenv("WAIT_CORS_ALLOWLIST", "https://panel.example.com")
+
+	getAllowCors = func() bool { return true }
+
+	router := gin.New()
+	router.Use(func(c *gin.Context) {
+		c.Set("uuid", "admin-1")
+		c.Next()
+	})
+	router.GET("/terminal/:uuid", RequestTerminal)
+
+	req, _ := http.NewRequest(http.MethodGet, "/terminal/client-1", nil)
+	req.Header.Set("Origin", "https://panel.example.com")
+	req.Host = "wait.local"
+	req.Header.Set("Upgrade", "websocket")
+	req.Header.Set("Connection", "Upgrade")
+	req.Header.Set("Sec-WebSocket-Version", "13")
+	req.Header.Set("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+
+	if w.Code == http.StatusForbidden {
+		t.Fatalf("expected allowlisted cross-origin terminal request to not be forbidden, got %d", w.Code)
+	}
+}
+
+func TestRequestTerminalRejectsUnlistedCrossOrigin(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	originalAllowed := terminalAccessAllowed
+	originalGetAllowCors := getAllowCors
+	defer func() {
+		terminalAccessAllowed = originalAllowed
+		getAllowCors = originalGetAllowCors
+	}()
+
+	terminalAccessAllowed = func() (bool, error) { return true, nil }
+
+	t.Setenv("WAIT_CORS_ALLOWLIST", "https://panel.example.com")
+
+	getAllowCors = func() bool { return true }
+
+	router := gin.New()
+	router.Use(func(c *gin.Context) {
+		c.Set("uuid", "admin-1")
+		c.Next()
+	})
+	router.GET("/terminal/:uuid", RequestTerminal)
+
+	req, _ := http.NewRequest(http.MethodGet, "/terminal/client-1", nil)
+	req.Header.Set("Origin", "https://evil.example.com")
+	req.Host = "wait.local"
+	req.Header.Set("Upgrade", "websocket")
+	req.Header.Set("Connection", "Upgrade")
+	req.Header.Set("Sec-WebSocket-Version", "13")
+	req.Header.Set("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+
+	if w.Code == http.StatusSwitchingProtocols {
+		t.Fatalf("expected unlisted cross-origin terminal request to be rejected, got 101")
+	}
+}
+
 func TestEstablishConnectionReturnsForbiddenWhenDisabled(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 

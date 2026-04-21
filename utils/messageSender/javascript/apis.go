@@ -5,12 +5,85 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
 	"github.com/dop251/goja"
 )
+
+const maxResponseBodyBytes = 10 * 1024 * 1024 // 10 MB
+
+var lookupHost = net.LookupHost
+
+func readResponseBodyWithLimit(body io.Reader, limit int64) ([]byte, error) {
+	if limit <= 0 {
+		return io.ReadAll(body)
+	}
+
+	bodyBytes, err := io.ReadAll(io.LimitReader(body, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(bodyBytes)) > limit {
+		return nil, fmt.Errorf("response body exceeds limit of %d bytes", limit)
+	}
+	return bodyBytes, nil
+}
+
+func isPrivateHost(host string) bool {
+	ips, err := lookupHost(host)
+	if err != nil {
+		return true
+	}
+	for _, ipStr := range ips {
+		ip := net.ParseIP(ipStr)
+		if ip == nil {
+			continue
+		}
+		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
+			return true
+		}
+		if ip.Equal(net.IPv4(169, 254, 169, 254)) {
+			return true
+		}
+	}
+	return false
+}
+
+func validateURL(rawURL string) error {
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return fmt.Errorf("invalid URL: %v", err)
+	}
+	if parsed.Scheme != "http" && parsed.Scheme != "https" {
+		return fmt.Errorf("only http and https schemes are allowed")
+	}
+	if isPrivateHost(parsed.Hostname()) {
+		return fmt.Errorf("requests to private/internal addresses are not allowed")
+	}
+	return nil
+}
+
+func newSafeHTTPClient() *http.Client {
+	return &http.Client{
+		Timeout: 30 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return fmt.Errorf("too many redirects")
+			}
+			if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
+				return fmt.Errorf("redirect to non-http(s) scheme is not allowed")
+			}
+			if isPrivateHost(req.URL.Hostname()) {
+				return fmt.Errorf("redirect to private/internal address is not allowed")
+			}
+			return nil
+		},
+	}
+}
 
 // createFetchFunction 创建一个 fetch API 实现
 func (j *JavaScriptSender) createFetchFunction() func(goja.FunctionCall) goja.Value {
@@ -60,6 +133,11 @@ func (j *JavaScriptSender) createFetchFunction() func(goja.FunctionCall) goja.Va
 				}
 			}()
 
+			if err := validateURL(url); err != nil {
+				reject(j.vm.ToValue(fmt.Sprintf("Fetch blocked: %v", err)))
+				return
+			}
+
 			// 创建 HTTP 请求
 			method := options["method"].(string)
 			var body io.Reader
@@ -80,9 +158,7 @@ func (j *JavaScriptSender) createFetchFunction() func(goja.FunctionCall) goja.Va
 			}
 
 			// 发送请求
-			client := &http.Client{
-				Timeout: 30 * time.Second,
-			}
+			client := newSafeHTTPClient()
 			resp, err := client.Do(req)
 			if err != nil {
 				reject(j.vm.ToValue(fmt.Sprintf("Fetch failed: %v", err)))
@@ -91,7 +167,7 @@ func (j *JavaScriptSender) createFetchFunction() func(goja.FunctionCall) goja.Va
 			defer resp.Body.Close()
 
 			// 读取响应体
-			bodyBytes, err := io.ReadAll(resp.Body)
+			bodyBytes, err := readResponseBodyWithLimit(resp.Body, maxResponseBodyBytes)
 			if err != nil {
 				reject(j.vm.ToValue(fmt.Sprintf("Failed to read response: %v", err)))
 				return
@@ -204,6 +280,15 @@ func (j *JavaScriptSender) createXHRConstructor() func(goja.ConstructorCall) *go
 					}
 				}()
 
+				if err := validateURL(url); err != nil {
+					xhr.Set("readyState", 4)
+					xhr.Set("status", 0)
+					xhr.Set("statusText", err.Error())
+					j.callHandler(xhr, "onerror")
+					j.callHandler(xhr, "onreadystatechange")
+					return
+				}
+
 				// 创建请求
 				var body io.Reader
 				if requestBody != "" {
@@ -229,9 +314,7 @@ func (j *JavaScriptSender) createXHRConstructor() func(goja.ConstructorCall) *go
 				xhr.Set("readyState", 2)
 				j.callHandler(xhr, "onreadystatechange")
 
-				client := &http.Client{
-					Timeout: 30 * time.Second,
-				}
+				client := newSafeHTTPClient()
 				resp, err := client.Do(req)
 				if err != nil {
 					xhr.Set("readyState", 4)
@@ -247,7 +330,7 @@ func (j *JavaScriptSender) createXHRConstructor() func(goja.ConstructorCall) *go
 				xhr.Set("readyState", 3)
 				j.callHandler(xhr, "onreadystatechange")
 
-				bodyBytes, err := io.ReadAll(resp.Body)
+				bodyBytes, err := readResponseBodyWithLimit(resp.Body, maxResponseBodyBytes)
 				if err != nil {
 					xhr.Set("readyState", 4)
 					xhr.Set("status", resp.StatusCode)

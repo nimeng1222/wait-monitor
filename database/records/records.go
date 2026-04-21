@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	"github.com/wait/wait/cmd/flags"
 	"github.com/wait/wait/database/dbcore"
@@ -329,24 +330,16 @@ func flushRecordCompactionBatch(db *gorm.DB, batch []models.Record) error {
 		return nil
 	}
 
-	return db.Transaction(func(tx *gorm.DB) error {
-		for _, record := range batch {
-			var existingCount int64
-			if err := tx.Table("records_long_term").Where("client = ? AND time = ?", record.Client, record.Time).Count(&existingCount).Error; err != nil {
-				return err
-			}
-			if existingCount > 0 {
-				if err := tx.Table("records_long_term").Where("client = ? AND time = ?", record.Client, record.Time).Updates(&record).Error; err != nil {
-					return err
-				}
-				continue
-			}
-			if err := tx.Table("records_long_term").Create(&record).Error; err != nil {
-				return err
-			}
-		}
-		return nil
-	})
+	return db.Table("records_long_term").Clauses(clause.OnConflict{
+		Columns: []clause.Column{{Name: "client"}, {Name: "time"}},
+		DoUpdates: clause.AssignmentColumns([]string{
+			"cpu", "gpu", "load", "temp",
+			"ram", "ram_total", "swap", "swap_total",
+			"disk", "disk_total",
+			"net_in", "net_out", "net_total_up", "net_total_down",
+			"process", "connections", "connections_udp",
+		}),
+	}).Create(&batch).Error
 }
 
 func flushGPUCompactionBatch(db *gorm.DB, batch []models.GPURecord) error {
@@ -354,26 +347,12 @@ func flushGPUCompactionBatch(db *gorm.DB, batch []models.GPURecord) error {
 		return nil
 	}
 
-	return db.Transaction(func(tx *gorm.DB) error {
-		for _, record := range batch {
-			var existingCount int64
-			if err := tx.Table("gpu_records_long_term").Where("client = ? AND device_index = ? AND time = ? AND device_name = ?",
-				record.Client, record.DeviceIndex, record.Time, record.DeviceName).Count(&existingCount).Error; err != nil {
-				return err
-			}
-			if existingCount > 0 {
-				if err := tx.Table("gpu_records_long_term").Where("client = ? AND device_index = ? AND time = ? AND device_name = ?",
-					record.Client, record.DeviceIndex, record.Time, record.DeviceName).Updates(&record).Error; err != nil {
-					return err
-				}
-				continue
-			}
-			if err := tx.Table("gpu_records_long_term").Create(&record).Error; err != nil {
-				return err
-			}
-		}
-		return nil
-	})
+	return db.Table("gpu_records_long_term").Clauses(clause.OnConflict{
+		Columns: []clause.Column{{Name: "client"}, {Name: "device_index"}, {Name: "device_name"}, {Name: "time"}},
+		DoUpdates: clause.AssignmentColumns([]string{
+			"mem_total", "mem_used", "utilization", "temperature",
+		}),
+	}).Create(&batch).Error
 }
 
 func migrateOldRecords(db *gorm.DB) error {

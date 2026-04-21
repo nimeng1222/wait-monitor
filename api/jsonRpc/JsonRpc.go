@@ -133,10 +133,7 @@ func OnRpcRequest(c *gin.Context) {
 	// GET -> WebSocket
 	if c.Request.Method == http.MethodGet {
 		_conn, err := ws.UpgradeRequest(c, func(r *http.Request) bool {
-			if AllowCors {
-				return true
-			}
-			return ws.CheckOrigin(r)
+			return ws.CheckOriginWithCORS(r, AllowCors)
 		})
 		conn := ws.NewSafeConn(_conn)
 		if err != nil {

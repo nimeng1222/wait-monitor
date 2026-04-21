@@ -382,7 +382,7 @@ func Exec(c *gin.Context) {
 		RequestIP:     c.ClientIP(),
 	})
 	if err != nil {
-		if err.Error() == "No clients connected" {
+		if errors.Is(err, errNoConnectedExecClients) {
 			api.RespondError(c, 400, err.Error())
 			return
 		}
