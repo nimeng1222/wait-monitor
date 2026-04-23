@@ -58,6 +58,21 @@ func TestRemoveInitialAdminCredentialsAfterFirstSuccessLogin(t *testing.T) {
 }
 
 func TestDoScheduledWorkStopsOnContextCancel(t *testing.T) {
+	tempDir := t.TempDir()
+	originalWD, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("failed to get current working directory: %v", err)
+	}
+	if err := os.Chdir(tempDir); err != nil {
+		t.Fatalf("failed to change working directory: %v", err)
+	}
+	defer func() {
+		_ = os.Chdir(originalWD)
+	}()
+	if err := os.MkdirAll("data", 0o700); err != nil {
+		t.Fatalf("failed to create temporary data directory: %v", err)
+	}
+
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
