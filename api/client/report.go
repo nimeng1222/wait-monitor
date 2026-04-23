@@ -135,12 +135,9 @@ func UploadReport(c *gin.Context) {
 	}
 	report.UpdatedAt = time.Now()
 
-	uuid := ""
-	if v, ok := c.Get("client_uuid"); ok {
-		uuid, _ = v.(string)
-	}
+	uuid := api.ClientUUIDFromContext(c)
 	if uuid == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "UUID is required"})
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "Unauthorized"})
 		return
 	}
 	report.UUID = uuid
@@ -178,12 +175,11 @@ func WebSocketReport(c *gin.Context) {
 	defer conn.Close()
 
 	// 从中间件上下文获取已认证的 client UUID（IdentityMiddleware 已验证 token）
-	clientUUID, exists := c.Get("client_uuid")
-	if !exists {
+	uuid := api.ClientUUIDFromContext(c)
+	if uuid == "" {
 		conn.WriteJSON(gin.H{"status": "error", "error": "Unauthorized"})
 		return
 	}
-	uuid := clientUUID.(string)
 
 	_, message, err := conn.ReadMessage()
 	if err != nil {

@@ -3,6 +3,7 @@ package accounts
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -47,6 +48,17 @@ func TestCheckPasswordMigratesLegacyHash(t *testing.T) {
 	}
 	if err := bcrypt.CompareHashAndPassword([]byte(migrated.Passwd), []byte("correctpassword")); err != nil {
 		t.Fatalf("expected migrated password to use bcrypt, got compare error: %v", err)
+	}
+}
+
+func TestCreateAccountRejectsShortPassword(t *testing.T) {
+	username := fmt.Sprintf("short-pass-user-%d", time.Now().UnixNano())
+	_, err := CreateAccount(username, "short7")
+	if err == nil {
+		t.Fatal("expected short password to be rejected")
+	}
+	if !strings.Contains(err.Error(), "at least 8") {
+		t.Fatalf("unexpected error: %v", err)
 	}
 }
 

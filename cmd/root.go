@@ -33,17 +33,18 @@ var RootCmd = &cobra.Command{
 	Short: "wait is a simple server monitoring tool",
 	Long: `wait is a simple server monitoring tool. 
 Made by Akizon77 with love.`,
-	Run: func(cmd *cobra.Command, args []string) {
+	RunE: func(cmd *cobra.Command, args []string) error {
 		cmd.SetArgs([]string{"server"})
-		cmd.Execute()
+		return cmd.Execute()
 	},
 }
 
-func Execute() {
+func Execute() error {
 	if err := RootCmd.Execute(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
+		return err
 	}
+	return nil
 }
 
 func init() {

@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"time"
 
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -21,15 +22,29 @@ func (ConfigItem) TableName() string {
 	return "configs"
 }
 
+const configCacheTTL = 5 * time.Second
+
+type cachedConfigValue struct {
+	value     any
+	expiresAt time.Time
+}
+
 var (
 	db    *gorm.DB
-	SetDb = func(gdb *gorm.DB) {
+	SetDb = func(gdb *gorm.DB) error {
 		db = gdb
-		migrateInPlace()
+		clearConfigCache()
+		if err := migrateInPlace(); err != nil {
+			return fmt.Errorf("config migration failed: %w", err)
+		}
+		return nil
 	}
+
+	configCacheMu sync.RWMutex
+	configCache   = make(map[string]cachedConfigValue)
 )
 
-func migrateInPlace() {
+func migrateInPlace() error {
 	if db.Migrator().HasTable("configs") && db.Migrator().HasColumn(&Legacy{}, "Sitename") {
 		slog.Info("[>1.1.4] Moving legacy config data...")
 
@@ -74,19 +89,63 @@ func migrateInPlace() {
 			})
 
 			if err != nil {
-				panic("failed " + err.Error())
+				return fmt.Errorf("failed to migrate legacy config items: %w", err)
 			}
-			return
+			return nil
 		}
 	}
 
 	if err := db.AutoMigrate(&ConfigItem{}); err != nil {
-		panic("failed to migrate config items: " + err.Error())
+		return fmt.Errorf("failed to migrate config items: %w", err)
 	}
+	return nil
+}
+
+func getCachedConfigValue(key string) (any, bool) {
+	configCacheMu.RLock()
+	entry, ok := configCache[key]
+	configCacheMu.RUnlock()
+	if !ok {
+		return nil, false
+	}
+	if time.Now().After(entry.expiresAt) {
+		configCacheMu.Lock()
+		if latest, still := configCache[key]; still && latest.expiresAt.Equal(entry.expiresAt) {
+			delete(configCache, key)
+		}
+		configCacheMu.Unlock()
+		return nil, false
+	}
+	return entry.value, true
+}
+
+func setCachedConfigValue(key string, value any) {
+	configCacheMu.Lock()
+	configCache[key] = cachedConfigValue{
+		value:     value,
+		expiresAt: time.Now().Add(configCacheTTL),
+	}
+	configCacheMu.Unlock()
+}
+
+func invalidateConfigCacheKey(key string) {
+	configCacheMu.Lock()
+	delete(configCache, key)
+	configCacheMu.Unlock()
+}
+
+func clearConfigCache() {
+	configCacheMu.Lock()
+	clear(configCache)
+	configCacheMu.Unlock()
 }
 
 // Get 获取原始值 (反序列化为 interface{})
 func Get(key string, defaul ...any) (any, error) {
+	if cached, ok := getCachedConfigValue(key); ok {
+		return cached, nil
+	}
+
 	var item ConfigItem
 	err := db.First(&item, "key = ?", key).Error
 	if err != nil {
@@ -102,14 +161,24 @@ func Get(key string, defaul ...any) (any, error) {
 	if err := json.Unmarshal([]byte(item.Value), &val); err != nil {
 		return nil, err
 	}
+	setCachedConfigValue(key, val)
 	return val, nil
 }
 
 // GetAs 获取并转换为指定类型 (泛型)，支持数值类型自动转换
 func GetAs[T any](key string, defaul ...any) (T, error) {
 	var t T
-	var item ConfigItem
 
+	if cached, ok := getCachedConfigValue(key); ok {
+		val := reflect.ValueOf(&t).Elem()
+		if err := convertAndSet(cached, val); err != nil {
+			invalidateConfigCacheKey(key)
+		} else {
+			return t, nil
+		}
+	}
+
+	var item ConfigItem
 	err := db.First(&item, "key = ?", key).Error
 	if err != nil {
 		if len(defaul) > 0 {
@@ -141,6 +210,7 @@ func GetAs[T any](key string, defaul ...any) (T, error) {
 			return t, err
 		}
 	}
+	setCachedConfigValue(key, t)
 	return t, nil
 }
 
@@ -476,6 +546,7 @@ func Set(key string, value any) error {
 		return err
 	}
 
+	setCachedConfigValue(key, value)
 	newVal := map[string]any{key: value}
 	publishEvent(oldVal, newVal)
 	return nil
@@ -547,6 +618,13 @@ func SetManyAs[T any](config T) error {
 		return err
 	}
 
+	for _, key := range keys {
+		if value, ok := newVal[key]; ok {
+			setCachedConfigValue(key, value)
+		} else {
+			invalidateConfigCacheKey(key)
+		}
+	}
 	publishEvent(oldVal, newVal)
 	return nil
 }
@@ -598,6 +676,13 @@ func SetMany(cst map[string]any) error {
 		return err
 	}
 
+	for _, key := range keys {
+		if value, ok := newVal[key]; ok {
+			setCachedConfigValue(key, value)
+		} else {
+			invalidateConfigCacheKey(key)
+		}
+	}
 	publishEvent(oldVal, newVal)
 	return nil
 }

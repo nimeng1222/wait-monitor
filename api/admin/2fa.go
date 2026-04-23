@@ -24,7 +24,6 @@ func Generate2FA(c *gin.Context) {
 }
 
 func Enable2FA(c *gin.Context) {
-	uuid, _ := c.Get("uuid")
 	secret, _ := c.Cookie("2fa_secret")
 	var req struct {
 		Code string `json:"code"`
@@ -34,7 +33,7 @@ func Enable2FA(c *gin.Context) {
 		return
 	}
 	code := req.Code
-	if secret == "" || uuid == nil || code == "" {
+	if secret == "" || code == "" {
 		api.RespondError(c, 400, "2FA secret or code not provided")
 		return
 	}
@@ -42,7 +41,12 @@ func Enable2FA(c *gin.Context) {
 		api.RespondError(c, 400, "Invalid 2FA code")
 		return
 	}
-	err := accounts.Enable2Fa(uuid.(string), secret)
+	requesterUUID := api.RequesterUUIDFromContext(c)
+	if requesterUUID == "" {
+		api.RespondError(c, 401, "Unauthorized")
+		return
+	}
+	err := accounts.Enable2Fa(requesterUUID, secret)
 	if err != nil {
 		api.RespondError(c, 500, "Failed to enable 2FA: "+err.Error())
 		return
@@ -53,8 +57,12 @@ func Enable2FA(c *gin.Context) {
 }
 
 func Disable2FA(c *gin.Context) {
-	uuid, _ := c.Get("uuid")
-	err := accounts.Disable2Fa(uuid.(string))
+	requesterUUID := api.RequesterUUIDFromContext(c)
+	if requesterUUID == "" {
+		api.RespondError(c, 401, "Unauthorized")
+		return
+	}
+	err := accounts.Disable2Fa(requesterUUID)
 	if err != nil {
 		api.RespondError(c, 500, "Failed to disable 2FA: "+err.Error())
 		return

@@ -140,6 +140,7 @@ func UpdateOrInsertBasicInfo(cbi common.ClientInfo) error {
 	}
 	return nil
 }
+
 var ErrInvalidClientInfoInput = errors.New("invalid client info input")
 
 func invalidClientInfoInput(format string, args ...interface{}) error {
@@ -297,6 +298,8 @@ func EditClientToken(clientUUID, token string) error {
 	if err != nil {
 		return err
 	}
+	invalidateTokenCacheByClientUUID(clientUUID)
+	invalidateTokenCache(token)
 	return nil
 }
 
@@ -318,6 +321,7 @@ func CreateClient() (clientUUID, token string, err error) {
 	if err != nil {
 		return "", "", err
 	}
+	invalidateTokenCache(token)
 	return clientUUID, token, nil
 }
 
@@ -340,6 +344,7 @@ func CreateClientWithName(name string) (clientUUID, token string, err error) {
 	if err != nil {
 		return "", "", err
 	}
+	invalidateTokenCache(token)
 	return clientUUID, token, nil
 }
 
@@ -645,6 +650,12 @@ func SaveClient(updates map[string]interface{}) error {
 	err := db.Model(&models.Client{}).Where("uuid = ?", clientUUID).Updates(updates).Error
 	if err != nil {
 		return err
+	}
+	if _, tokenChanged := updates["token"]; tokenChanged {
+		invalidateTokenCacheByClientUUID(clientUUID)
+		if token, ok := updates["token"].(string); ok {
+			invalidateTokenCache(token)
+		}
 	}
 	return nil
 }

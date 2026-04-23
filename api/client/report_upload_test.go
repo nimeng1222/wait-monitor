@@ -150,3 +150,23 @@ func TestUploadReportUsesAuthenticatedClientUUID(t *testing.T) {
 		t.Fatalf("expected latest report to be stored under authenticated UUID, got %#v", latest[authenticatedUUID])
 	}
 }
+
+func TestUploadReportRejectsMissingClientUUID(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	router := gin.New()
+	router.POST("/report", UploadReport)
+
+	body, _ := json.Marshal(common.Report{
+		UUID: "spoofed-client",
+		CPU:  common.CPUReport{Usage: 1},
+	})
+	req, _ := http.NewRequest(http.MethodPost, "/report", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 when client_uuid is missing, got %d: %s", w.Code, w.Body.String())
+	}
+}

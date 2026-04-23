@@ -25,8 +25,8 @@ type Legacy struct {
 	OAuthEnabled         bool   `json:"o_auth_enabled" default:"false"`
 	OAuthProvider        string `json:"o_auth_provider" default:"github"`
 	DisablePasswordLogin bool   `json:"disable_password_login" default:"false"`
-	AllowRemoteExec      bool   `json:"allow_remote_exec" default:"true"`
-	AllowTerminalAccess  bool   `json:"allow_terminal_access" default:"true"`
+	AllowRemoteExec      bool   `json:"allow_remote_exec" default:"false"`
+	AllowTerminalAccess  bool   `json:"allow_terminal_access" default:"false"`
 	// 自定义美化
 	CustomHead string `json:"custom_head" default:""`
 	CustomBody string `json:"custom_body" default:""`

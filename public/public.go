@@ -1,13 +1,17 @@
 package public
 
 import (
+	"crypto/subtle"
 	"embed"
+	"html"
 	"io/fs"
+	"log"
 	"mime"
 	"net/http"
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -18,6 +22,10 @@ import (
 
 //go:embed defaultTheme
 var PublicFS embed.FS
+
+var loadDefaultThemeFS = func() (fs.FS, error) {
+	return fs.Sub(PublicFS, "defaultTheme")
+}
 
 // 常量定义
 const (
@@ -30,6 +38,27 @@ const (
 	DistDir   = "dist"       // 静态资源存放目录
 	IndexFile = "index.html" // 相对于 DistDir
 )
+
+var (
+	titleTagPattern        = regexp.MustCompile(`(?is)<title>.*?</title>`)
+	metaDescriptionPattern = regexp.MustCompile(`(?is)<meta\b[^>]*\bname=["']description["'][^>]*>`)
+)
+
+func replaceOrInjectTitle(htmlStr string, escapedTitle string) string {
+	titleTag := "<title>" + escapedTitle + "</title>"
+	if titleTagPattern.MatchString(htmlStr) {
+		return titleTagPattern.ReplaceAllString(htmlStr, titleTag)
+	}
+	return strings.Replace(htmlStr, "</head>", titleTag+"</head>", 1)
+}
+
+func replaceOrInjectDescription(htmlStr string, escapedDescription string) string {
+	descriptionTag := `<meta name="description" content="` + escapedDescription + `" />`
+	if metaDescriptionPattern.MatchString(htmlStr) {
+		return metaDescriptionPattern.ReplaceAllString(htmlStr, descriptionTag)
+	}
+	return strings.Replace(htmlStr, "</head>", descriptionTag+"</head>", 1)
+}
 
 func init() {
 	_ = os.MkdirAll("./data/theme", 0755)
@@ -70,9 +99,13 @@ func isSafePath(basePath, targetPath string) bool {
 func Static(r *gin.RouterGroup, noRoute func(handlers ...gin.HandlerFunc)) {
 	// 初始化嵌入式文件系统，指向 defaultTheme 根目录
 	// 假设 defaultTheme 内部结构也是: dist/, theme.json 等
-	defaultThemeFS, err := fs.Sub(PublicFS, "defaultTheme")
+	defaultThemeFS, err := loadDefaultThemeFS()
 	if err != nil {
-		panic("you may forget to put dist of frontend to public/defaultTheme/dist")
+		log.Printf("failed to load embedded default theme assets: %v", err)
+		noRoute(func(c *gin.Context) {
+			c.String(http.StatusInternalServerError, "Embedded frontend assets are missing.")
+		})
+		return
 	}
 
 	getConfig := func() map[string]any {
@@ -162,9 +195,11 @@ func Static(r *gin.RouterGroup, noRoute func(handlers ...gin.HandlerFunc)) {
 
 		// 执行 HTML 内容替换
 		htmlStr := string(content)
+		escapedSitename := html.EscapeString(cfg[config.SitenameKey].(string))
+		escapedDescription := html.EscapeString(cfg[config.DescriptionKey].(string))
+		htmlStr = replaceOrInjectTitle(htmlStr, escapedSitename)
+		htmlStr = replaceOrInjectDescription(htmlStr, escapedDescription)
 		replacer := strings.NewReplacer(
-			"<title>wait</title>", "<title>"+cfg[config.SitenameKey].(string)+"</title>",
-			"A simple server monitor tool.", cfg[config.DescriptionKey].(string),
 			"</head>", cfg[config.CustomHeadKey].(string)+"</head>",
 			"</body>", cfg[config.CustomBodyKey].(string)+"</body>",
 		)
@@ -233,7 +268,7 @@ func Static(r *gin.RouterGroup, noRoute func(handlers ...gin.HandlerFunc)) {
 				return
 			}
 
-			if allowTempKey == "" || tempKey != allowTempKey {
+			if allowTempKey == "" || subtle.ConstantTimeCompare([]byte(tempKey), []byte(allowTempKey)) != 1 {
 				return
 			}
 			now := time.Now().Unix()

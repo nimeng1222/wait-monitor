@@ -36,6 +36,7 @@ REPO_NAME="wait-monitor"
 DEFAULT_RELEASE_REPO_URL="https://github.com/nimeng1222/wait-release/releases"
 RELEASE_REPO_URL="${WAIT_MAIN_RELEASE_REPO_URL:-$DEFAULT_RELEASE_REPO_URL}"
 RELEASE_VERSION="${WAIT_MAIN_RELEASE_VERSION:-}"
+SKIP_CHECKSUM_VERIFY="${WAIT_MAIN_SKIP_CHECKSUM:-0}"
 SERVICE_USER="wait"
 SERVICE_GROUP="wait"
 RUNTIME_USER="root"
@@ -63,6 +64,12 @@ build_download_url() {
     else
         echo "${RELEASE_REPO_URL}/latest/download/${file_name}"
     fi
+}
+
+download_release_asset() {
+    local url="$1"
+    local output_path="$2"
+    curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fL -o "$output_path" "$url"
 }
 
 # Check if running as root
@@ -152,6 +159,58 @@ sha256_file() {
     fi
     log_error "未找到 sha256 校验工具"
     exit 1
+}
+
+download_release_checksums() {
+    local checksum_url
+    local checksums_path
+    checksum_url="$(build_download_url "SHA256SUMS.txt")"
+    checksums_path="$(mktemp)"
+    if ! download_release_asset "$checksum_url" "$checksums_path"; then
+        rm -f "$checksums_path"
+        return 1
+    fi
+    printf '%s\n' "$checksums_path"
+}
+
+expected_release_checksum() {
+    local checksums_path="$1"
+    local file_name="$2"
+    awk -v bare="$file_name" -v wait_main_path="wait-main/${file_name}" '$2 == bare || $2 == wait_main_path { print $1; exit }' "$checksums_path"
+}
+
+verify_downloaded_release_file() {
+    local file_path="$1"
+    local file_name="$2"
+
+    if [ "$SKIP_CHECKSUM_VERIFY" = "1" ]; then
+        log_info "已通过 WAIT_MAIN_SKIP_CHECKSUM=1 跳过 SHA256 校验"
+        return 0
+    fi
+
+    local checksums_path
+    local expected_hash
+    local actual_hash
+
+    if ! checksums_path="$(download_release_checksums)"; then
+        log_error "无法下载 SHA256SUMS.txt，拒绝安装未校验二进制。需要时可显式设置 WAIT_MAIN_SKIP_CHECKSUM=1。"
+        return 1
+    fi
+    expected_hash="$(expected_release_checksum "$checksums_path" "$file_name")"
+    rm -f "$checksums_path"
+
+    if [ -z "$expected_hash" ]; then
+        log_error "SHA256SUMS.txt 中未找到 ${file_name} 的校验值"
+        return 1
+    fi
+
+    actual_hash="$(sha256_file "$file_path")"
+    if [ "$actual_hash" != "$expected_hash" ]; then
+        log_error "下载文件校验失败: expected ${expected_hash}, got ${actual_hash}"
+        return 1
+    fi
+
+    log_success "下载文件 SHA256 校验通过"
 }
 
 copy_backup_verified() {
@@ -328,8 +387,12 @@ install_binary() {
     log_step "下载 wait 二进制文件..."
     log_info "URL: $download_url"
 
-    if ! curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fL -o "$BINARY_PATH" "$download_url"; then
+    if ! download_release_asset "$download_url" "$BINARY_PATH"; then
         log_error "下载失败，请确认 release 产物存在且当前安装脚本有权限访问该下载地址"
+        return 1
+    fi
+    if ! verify_downloaded_release_file "$BINARY_PATH" "$file_name"; then
+        rm -f "$BINARY_PATH"
         return 1
     fi
 
@@ -491,8 +554,15 @@ upgrade_wait() {
     download_url="$(build_download_url "$file_name")"
 
     log_step "下载最新版本..."
-    if ! curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fL -o "$BINARY_PATH" "$download_url"; then
+    if ! download_release_asset "$download_url" "$BINARY_PATH"; then
         log_error "下载失败，正在从备份恢复"
+        restore_backup_verified "$backup_path" "$BINARY_PATH" "$backup_hash" || log_error "恢复备份校验失败，请手动检查 ${backup_path}"
+        configure_binary_runtime_privileges "$current_port" || true
+        systemctl start ${SERVICE_NAME}.service
+        return 1
+    fi
+    if ! verify_downloaded_release_file "$BINARY_PATH" "$file_name"; then
+        log_error "新二进制校验失败，恢复备份并终止"
         restore_backup_verified "$backup_path" "$BINARY_PATH" "$backup_hash" || log_error "恢复备份校验失败，请手动检查 ${backup_path}"
         configure_binary_runtime_privileges "$current_port" || true
         systemctl start ${SERVICE_NAME}.service

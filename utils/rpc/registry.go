@@ -34,10 +34,10 @@ func Register(method string, h Handler) error {
 	return nil
 }
 
-// MustRegister 便捷注册（panic on error）
+// MustRegister 便捷注册（记录错误并忽略重复注册）
 func MustRegister(method string, h Handler) {
 	if err := Register(method, h); err != nil {
-		panic(err)
+		fmt.Printf("[WARN] failed to register rpc method %q: %v\n", method, err)
 	}
 }
 

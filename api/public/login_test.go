@@ -19,7 +19,14 @@ import (
 func TestLogin(t *testing.T) {
 	// 设置测试模式
 	gin.SetMode(gin.TestMode)
-	accounts.CreateAccount("testuser", "correctpassword")
+	account, err := accounts.CreateAccount("testuser", "correctpassword")
+	if err != nil {
+		t.Fatalf("failed to create test account: %v", err)
+	}
+	defer func() {
+		_ = accounts.DeleteAccountByUsername(account.Username)
+		_ = accounts.DeleteAllSessions()
+	}()
 	tests := []struct {
 		name           string
 		requestBody    LoginRequest
@@ -130,9 +137,6 @@ func TestLogin(t *testing.T) {
 			}
 		})
 	}
-	// 清除测试数据
-	accounts.DeleteAccountByUsername("testuser")
-	accounts.DeleteAllSessions()
 }
 
 func TestLoginRateLimitAndFailureAudit(t *testing.T) {

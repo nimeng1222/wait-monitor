@@ -22,7 +22,11 @@ func OrderWeight(c *gin.Context) {
 			return
 		}
 	}
-	uuid, _ := c.Get("uuid")
-	auditlog.Log(c.ClientIP(), uuid.(string), "order clients", "info")
+	requesterUUID := api.RequesterUUIDFromContext(c)
+	if requesterUUID == "" {
+		api.RespondError(c, 401, "Unauthorized")
+		return
+	}
+	auditlog.Log(c.ClientIP(), requesterUUID, "order clients", "info")
 	api.RespondSuccess(c, nil)
 }

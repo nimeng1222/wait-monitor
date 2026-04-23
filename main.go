@@ -3,6 +3,7 @@ package main
 import (
 	"log"
 	"log/slog"
+	"os"
 
 	"github.com/wait/wait/cmd"
 	"github.com/wait/wait/utils"
@@ -18,5 +19,7 @@ func main() {
 
 	log.Printf("wait %s (hash: %s)", utils.CurrentVersion, utils.VersionHash)
 
-	cmd.Execute()
+	if err := cmd.Execute(); err != nil {
+		os.Exit(1)
+	}
 }

@@ -33,6 +33,24 @@ const (
 	maxClientListLimit     = 200
 )
 
+var editableClientFields = map[string]struct{}{
+	"name":               {},
+	"remark":             {},
+	"public_remark":      {},
+	"weight":             {},
+	"price":              {},
+	"billing_cycle":      {},
+	"auto_renewal":       {},
+	"currency":           {},
+	"purchase_date":      {},
+	"expired_at":         {},
+	"group":              {},
+	"tags":               {},
+	"hidden":             {},
+	"traffic_limit":      {},
+	"traffic_limit_type": {},
+}
+
 func buildAdminClientResponse(client models.Client) gin.H {
 	return gin.H{
 		"uuid":               client.UUID,
@@ -88,9 +106,26 @@ func AddClient(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": err.Error()})
 		return
 	}
-	user_uuid, _ := c.Get("uuid")
-	auditlog.Log(c.ClientIP(), user_uuid.(string), "create client:"+uuid, "info")
+	requesterUUID := api.RequesterUUIDFromContext(c)
+	if requesterUUID == "" {
+		api.RespondError(c, 401, "Unauthorized")
+		return
+	}
+	auditlog.Log(c.ClientIP(), requesterUUID, "create client:"+uuid, "info")
 	c.JSON(http.StatusOK, gin.H{"status": "success", "uuid": uuid, "token": token, "message": ""})
+}
+
+func filterEditableClientUpdates(req map[string]interface{}) (map[string]interface{}, []string) {
+	updates := make(map[string]interface{}, len(req))
+	rejected := make([]string, 0)
+	for key, value := range req {
+		if _, ok := editableClientFields[key]; !ok {
+			rejected = append(rejected, key)
+			continue
+		}
+		updates[key] = value
+	}
+	return updates, rejected
 }
 
 func EditClient(c *gin.Context) {
@@ -104,14 +139,27 @@ func EditClient(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Invalid or missing UUID"})
 		return
 	}
-	req["uuid"] = uuid
-	err := clients.SaveClient(req)
+	updates, rejected := filterEditableClientUpdates(req)
+	if len(rejected) > 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Unsupported client fields: " + strings.Join(rejected, ", ")})
+		return
+	}
+	if len(updates) == 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "No editable client fields provided"})
+		return
+	}
+	updates["uuid"] = uuid
+	err := clients.SaveClient(updates)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": err.Error()})
 		return
 	}
-	user_uuid, _ := c.Get("uuid")
-	auditlog.Log(c.ClientIP(), user_uuid.(string), "edit client:"+uuid, "info")
+	requesterUUID := api.RequesterUUIDFromContext(c)
+	if requesterUUID == "" {
+		api.RespondError(c, 401, "Unauthorized")
+		return
+	}
+	auditlog.Log(c.ClientIP(), requesterUUID, "edit client:"+uuid, "info")
 	c.JSON(http.StatusOK, gin.H{"status": "success"})
 }
 
@@ -125,8 +173,12 @@ func RemoveClient(c *gin.Context) {
 		})
 		return
 	}
-	user_uuid, _ := c.Get("uuid")
-	auditlog.Log(c.ClientIP(), user_uuid.(string), "delete client:"+uuid, "warn")
+	requesterUUID := api.RequesterUUIDFromContext(c)
+	if requesterUUID == "" {
+		api.RespondError(c, 401, "Unauthorized")
+		return
+	}
+	auditlog.Log(c.ClientIP(), requesterUUID, "delete client:"+uuid, "warn")
 	c.JSON(200, gin.H{"status": "success"})
 	ws.DeleteConnectedClients(uuid)
 	ws.DeleteLatestReport(uuid)
@@ -180,8 +232,11 @@ func ForceRemoveClient(c *gin.Context) {
 		return
 	}
 
-	requesterUUID, _ := c.Get("uuid")
-	requesterUUIDStr, _ := requesterUUID.(string)
+	requesterUUIDStr := api.RequesterUUIDFromContext(c)
+	if requesterUUIDStr == "" {
+		api.RespondError(c, 401, "Unauthorized")
+		return
+	}
 	dispatchResult, err := dispatchExecTask(execDispatchRequest{
 		Command:       buildUninstallScript(clientInfo.OS),
 		Clients:       []string{uuid},
@@ -231,8 +286,12 @@ func ClearRecord(c *gin.Context) {
 		})
 		return
 	}
-	user_uuid, _ := c.Get("uuid")
-	auditlog.Log(c.ClientIP(), user_uuid.(string), "clear records", "warn")
+	requesterUUID := api.RequesterUUIDFromContext(c)
+	if requesterUUID == "" {
+		api.RespondError(c, 401, "Unauthorized")
+		return
+	}
+	auditlog.Log(c.ClientIP(), requesterUUID, "clear records", "warn")
 	c.JSON(200, gin.H{"status": "success"})
 }
 
@@ -327,8 +386,11 @@ func GetClientToken(c *gin.Context) {
 		return
 	}
 
-	requesterUUID, _ := c.Get("uuid")
-	requesterUUIDStr, _ := requesterUUID.(string)
+	requesterUUIDStr := api.RequesterUUIDFromContext(c)
+	if requesterUUIDStr == "" {
+		api.RespondError(c, 401, "Unauthorized")
+		return
+	}
 	auditlog.Log(c.ClientIP(), requesterUUIDStr, "get client token:"+uuid, "warn")
 	c.JSON(http.StatusOK, gin.H{"status": "success", "token": token, "message:": ""})
 }

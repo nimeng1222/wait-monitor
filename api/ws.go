@@ -75,9 +75,6 @@ func sanitizeClientReport(report *common.Report) common.Report {
 	}
 
 	sanitized.UUID = ""
-	if sanitized.CPU.Usage == 0 {
-		sanitized.CPU.Usage = 0.01
-	}
 
 	return sanitized
 }

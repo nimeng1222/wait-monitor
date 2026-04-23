@@ -7,11 +7,42 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
+	"github.com/wait/wait/cmd/flags"
+	"github.com/wait/wait/database/models"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 )
+
+func TestRecordsCompositeIndexExistsAfterAutoMigrate(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("failed to open sqlite db: %v", err)
+	}
+
+	if err := db.AutoMigrate(&models.Record{}); err != nil {
+		t.Fatalf("failed to auto-migrate records table: %v", err)
+	}
+
+	indexes, err := db.Migrator().GetIndexes(&models.Record{})
+	if err != nil {
+		t.Fatalf("failed to read record indexes: %v", err)
+	}
+
+	hasComposite := false
+	for _, index := range indexes {
+		cols := index.Columns()
+		if len(cols) == 2 && cols[0] == "client" && cols[1] == "time" {
+			hasComposite = true
+			break
+		}
+	}
+	if !hasComposite {
+		t.Fatal("expected a composite (client,time) index on records table")
+	}
+}
 
 func writeZipFixture(t *testing.T, entries map[string]string) string {
 	t.Helper()
@@ -195,5 +226,31 @@ func TestNormalizeTaskResultRowsRemovesDuplicatesBeforeUniqueIndex(t *testing.T)
 
 	if err := db.Exec(`CREATE UNIQUE INDEX idx_task_results_task_client ON task_results (task_id, client)`).Error; err != nil {
 		t.Fatalf("expected unique index creation to succeed after normalization, got %v", err)
+	}
+}
+
+func TestInitializeDatabaseRejectsUnsupportedType(t *testing.T) {
+	oldType := flags.DatabaseType
+	oldFile := flags.DatabaseFile
+	oldInstance := instance
+	oldInitErr := initErr
+	oldOnce := once
+	t.Cleanup(func() {
+		flags.DatabaseType = oldType
+		flags.DatabaseFile = oldFile
+		instance = oldInstance
+		initErr = oldInitErr
+		once = oldOnce
+	})
+
+	flags.DatabaseType = "unsupported-db"
+	flags.DatabaseFile = filepath.Join(t.TempDir(), "wait.db")
+	instance = nil
+	initErr = nil
+	once = sync.Once{}
+
+	_, err := initializeDatabase()
+	if err == nil || !strings.Contains(err.Error(), "unsupported database type") {
+		t.Fatalf("expected unsupported database type error, got %v", err)
 	}
 }

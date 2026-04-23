@@ -3,10 +3,12 @@ package cmd
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"math"
 	"net"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -14,7 +16,6 @@ import (
 	apiClient "github.com/wait/wait/api/client"
 	"github.com/wait/wait/common"
 	"github.com/wait/wait/config"
-	"github.com/wait/wait/database/auditlog"
 	"github.com/wait/wait/database/dbcore"
 	"github.com/wait/wait/database/models"
 	"github.com/wait/wait/utils/geoip"
@@ -25,11 +26,48 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/metadata"
-	"gorm.io/gorm/clause"
+	"gorm.io/gorm"
 )
+
+const insecureNezhaCompatBindEnv = "WAIT_NEZHA_COMPAT_ALLOW_INSECURE_BIND"
+
+func allowInsecureNezhaCompatBind() bool {
+	value := strings.TrimSpace(os.Getenv(insecureNezhaCompatBindEnv))
+	return strings.EqualFold(value, "true") || value == "1"
+}
+
+func validateNezhaCompatListenAddr(addr string) error {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil {
+		return err
+	}
+
+	normalizedHost := strings.Trim(strings.TrimSpace(host), "[]")
+	if normalizedHost == "" || normalizedHost == "0.0.0.0" || normalizedHost == "::" {
+		if allowInsecureNezhaCompatBind() {
+			log.Printf("[DANGER] %s=true; allowing plaintext Nezha compat listener on %q", insecureNezhaCompatBindEnv, addr)
+			return nil
+		}
+		return fmt.Errorf("refusing plaintext Nezha compat listener on %q; bind to 127.0.0.1/::1 or set %s=true", addr, insecureNezhaCompatBindEnv)
+	}
+	if strings.EqualFold(normalizedHost, "localhost") {
+		return nil
+	}
+	if ip := net.ParseIP(normalizedHost); ip != nil && ip.IsLoopback() {
+		return nil
+	}
+	if allowInsecureNezhaCompatBind() {
+		log.Printf("[DANGER] %s=true; allowing plaintext Nezha compat listener on %q", insecureNezhaCompatBindEnv, addr)
+		return nil
+	}
+	return fmt.Errorf("refusing plaintext Nezha compat listener on non-loopback host %q; bind to 127.0.0.1/::1 or set %s=true", host, insecureNezhaCompatBindEnv)
+}
 
 // [Deprecated] Use StartNezhaCompat instead.
 func StartNezhaCompatServer(addr string) error {
+	if err := validateNezhaCompatListenAddr(addr); err != nil {
+		return err
+	}
 	boot := uint64(time.Now().Unix())
 	lis, err := net.Listen("tcp", addr)
 	if err != nil {
@@ -68,6 +106,9 @@ var (
 	nezhaSrv   *grpc.Server
 	nezhaLis   net.Listener
 	nezhaOnceM sync.Mutex
+	nezhaDB    = func() *gorm.DB {
+		return dbcore.GetDBInstance()
+	}
 )
 
 // StartNezhaCompat starts the Nezha compatible gRPC server asynchronously.
@@ -77,6 +118,9 @@ func StartNezhaCompat(addr string) error {
 	defer nezhaOnceM.Unlock()
 	if nezhaSrv != nil {
 		return errors.New("nezha compat server already started")
+	}
+	if err := validateNezhaCompatListenAddr(addr); err != nil {
+		return err
 	}
 	lis, err := net.Listen("tcp", addr)
 	if err != nil {
@@ -109,21 +153,46 @@ func StartNezhaCompat(addr string) error {
 	return nil
 }
 
+type grpcStopper interface {
+	GracefulStop()
+	Stop()
+}
+
+func gracefulStopServerWithTimeout(server grpcStopper, timeout time.Duration) bool {
+	done := make(chan struct{})
+	go func() {
+		server.GracefulStop()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		return true
+	case <-time.After(timeout):
+		server.Stop()
+		return false
+	}
+}
+
 // StopNezhaCompat stops the server if running.
 func StopNezhaCompat() error {
 	nezhaOnceM.Lock()
-	defer nezhaOnceM.Unlock()
 	if nezhaSrv == nil {
+		nezhaOnceM.Unlock()
 		return errors.New("nezha compat server not running")
 	}
-	// 强制立即断开所有连接与流，不等待在途 RPC 完成。
-	nezhaSrv.Stop()
-	// Listener close (Serve already returns after GracefulStop, but close to be explicit)
-	if nezhaLis != nil {
-		_ = nezhaLis.Close()
-	}
+	server := nezhaSrv
+	listener := nezhaLis
 	nezhaSrv = nil
 	nezhaLis = nil
+	nezhaOnceM.Unlock()
+
+	if listener != nil {
+		_ = listener.Close()
+	}
+	if !gracefulStopServerWithTimeout(server, 10*time.Second) {
+		log.Printf("Nezha compat gRPC graceful stop timed out, forced stop applied")
+	}
 	log.Printf("Nezha compat gRPC stopped")
 	return nil
 }
@@ -259,17 +328,27 @@ func (s *nezhaCompatServer) RequestTask(stream proto.NezhaService_RequestTaskSer
 
 // Unimplemented methods intentionally left as default (IOStream, ReportGeoIP)
 
-// upsertClientFromHost maps Host into models.Client and upserts by UUID
+// upsertClientFromHost maps Host into models.Client and updates pre-registered client by UUID
 func upsertClientFromHost(uuid, secret string, h *proto.Host) error {
-	db := dbcore.GetDBInstance()
-	now := models.FromTime(time.Now())
-	// token guard: if existing record has different token, reject
-	var exist models.Client
-	if err := db.Where("uuid = ?", uuid).First(&exist).Error; err == nil {
-		if exist.Token != "" && exist.Token != secret {
-			return errors.New("unauthorized: token mismatch")
-		}
+	db := nezhaDB()
+	if db == nil {
+		return errors.New("database not initialized")
 	}
+
+	var exist models.Client
+	if err := db.Where("uuid = ?", uuid).First(&exist).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return errors.New("unauthorized: client is not pre-registered")
+		}
+		return err
+	}
+	if strings.TrimSpace(exist.Token) == "" {
+		return errors.New("unauthorized: pre-registered client token is empty")
+	}
+	if exist.Token != secret {
+		return errors.New("unauthorized: token mismatch")
+	}
+
 	cpuName := ""
 	if len(h.Cpu) > 0 {
 		cpuName = h.Cpu[0]
@@ -279,61 +358,42 @@ func upsertClientFromHost(uuid, secret string, h *proto.Host) error {
 	if h.PlatformVersion != "" {
 		osName = h.Platform + " " + h.PlatformVersion
 	}
-	// clamp uint64 to int64 safely
 	clamp := func(v uint64) int64 {
 		if v > uint64(math.MaxInt64) {
 			return math.MaxInt64
 		}
 		return int64(v)
 	}
-	c := models.Client{
-		UUID:           uuid,
-		Token:          secret,
-		Name:           "nezha_" + uuid[0:8],
-		CpuName:        cpuName,
-		Arch:           h.Arch,
-		CpuCores:       len(h.Cpu),
-		OS:             osName,
-		KernelVersion:  h.PlatformVersion,
-		Virtualization: h.Virtualization,
-		GpuName:        gpuName,
-		MemTotal:       clamp(h.MemTotal),
-		SwapTotal:      clamp(h.SwapTotal),
-		DiskTotal:      clamp(h.DiskTotal),
-		Version:        h.Version,
-		UpdatedAt:      now,
-	}
-	// Upsert by UUID; don't override existing Token if already set
 	updates := map[string]interface{}{
-		"cpu_name":       c.CpuName,
-		"arch":           c.Arch,
-		"cpu_cores":      c.CpuCores,
-		"os":             c.OS,
-		"kernel_version": c.KernelVersion,
-		"virtualization": c.Virtualization,
-		"gpu_name":       c.GpuName,
-		"mem_total":      c.MemTotal,
-		"swap_total":     c.SwapTotal,
-		"disk_total":     c.DiskTotal,
-		"version":        c.Version,
+		"cpu_name":       cpuName,
+		"arch":           h.Arch,
+		"cpu_cores":      len(h.Cpu),
+		"os":             osName,
+		"kernel_version": h.PlatformVersion,
+		"virtualization": h.Virtualization,
+		"gpu_name":       gpuName,
+		"mem_total":      clamp(h.MemTotal),
+		"swap_total":     clamp(h.SwapTotal),
+		"disk_total":     clamp(h.DiskTotal),
+		"version":        h.Version,
 		"updated_at":     time.Now(),
 	}
-	return db.Clauses(clause.OnConflict{
-		Columns:   []clause.Column{{Name: "uuid"}},
-		DoUpdates: clause.Assignments(updates),
-	}).Create(&c).Error
+	return db.Model(&models.Client{}).Where("uuid = ?", uuid).Updates(updates).Error
 }
 
 // ingestState maps Nezha State into common.Report then saves a Record
 func ingestState(uuid string, st *proto.State) error {
 	// we may need totals from client
-	db := dbcore.GetDBInstance()
+	db := nezhaDB()
+	if db == nil {
+		return errors.New("database not initialized")
+	}
 	var client models.Client
 	if err := db.Where("uuid = ?", uuid).First(&client).Error; err != nil {
-		// If missing, create with minimal defaults to avoid failing ingestion
-		client = models.Client{UUID: uuid, Token: "", Name: "nezha_" + uuid[0:8]}
-		auditlog.EventLog("info", "auto created client "+client.Name)
-		_ = db.Create(&client).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return errors.New("unauthorized: client is not pre-registered")
+		}
+		return err
 	}
 	rep := common.Report{
 		CPU:  common.CPUReport{Usage: st.Cpu},

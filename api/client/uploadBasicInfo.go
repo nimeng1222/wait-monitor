@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/http"
 
+	"github.com/wait/wait/api"
 	"github.com/wait/wait/config"
 	"github.com/wait/wait/database/clients"
 	"github.com/wait/wait/utils/geoip"
@@ -25,14 +26,14 @@ func getClientIPType(ip net.IP) int {
 }
 
 func UploadBasicInfo(c *gin.Context) {
+	api.ApplyRequestBodyLimit(c, 1<<20)
 	var cbi = map[string]interface{}{}
 	if err := c.ShouldBindJSON(&cbi); err != nil {
 		c.JSON(400, gin.H{"status": "error", "error": "Invalid or missing data"})
 		return
 	}
 
-	clientUUID, _ := c.Get("client_uuid")
-	uuid, _ := clientUUID.(string)
+	uuid := api.ClientUUIDFromContext(c)
 	if uuid == "" {
 		c.JSON(http.StatusUnauthorized, gin.H{"status": "error", "error": "Unauthorized"})
 		return

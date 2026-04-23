@@ -2,6 +2,7 @@ package admin
 
 import (
 	"archive/zip"
+	"context"
 	"io"
 	"os"
 	"path/filepath"
@@ -136,5 +137,43 @@ func TestExtractThemeArchiveEntriesRejectsSymlinkEntries(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "符号链接") {
 		t.Fatalf("expected symlink entry error, got %v", err)
+	}
+}
+
+type zeroReader struct {
+	remaining int64
+}
+
+func (reader *zeroReader) Read(p []byte) (int, error) {
+	if reader.remaining == 0 {
+		return 0, io.EOF
+	}
+	if int64(len(p)) > reader.remaining {
+		p = p[:int(reader.remaining)]
+	}
+	for index := range p {
+		p[index] = 0
+	}
+	reader.remaining -= int64(len(p))
+	return len(p), nil
+}
+
+func TestReadThemeDataLimitedRejectsOversizedArchive(t *testing.T) {
+	_, err := readThemeDataLimited(&zeroReader{remaining: maxThemeZipBytes + 1})
+	if err == nil {
+		t.Fatal("expected oversized theme archive to be rejected")
+	}
+	if !strings.Contains(err.Error(), "不能超过") {
+		t.Fatalf("expected size limit error, got %v", err)
+	}
+}
+
+func TestResolvePublicHostRejectsLoopback(t *testing.T) {
+	_, err := resolvePublicHost(context.Background(), "127.0.0.1")
+	if err == nil {
+		t.Fatal("expected loopback address to be rejected")
+	}
+	if !strings.Contains(err.Error(), "private/internal") {
+		t.Fatalf("expected private/internal address error, got %v", err)
 	}
 }

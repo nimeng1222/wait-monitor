@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"sync"
 	"time"
 
 	"github.com/wait/wait/common"
@@ -12,6 +13,67 @@ import (
 
 	"gorm.io/gorm"
 )
+
+const clientTokenCacheTTL = 5 * time.Second
+
+type tokenCacheEntry struct {
+	clientUUID string
+	expiresAt  time.Time
+}
+
+var (
+	tokenCacheMu sync.RWMutex
+	tokenCache   = make(map[string]tokenCacheEntry)
+)
+
+func getCachedClientUUIDByToken(token string) (string, bool) {
+	tokenCacheMu.RLock()
+	entry, ok := tokenCache[token]
+	tokenCacheMu.RUnlock()
+	if !ok {
+		return "", false
+	}
+	if time.Now().After(entry.expiresAt) {
+		tokenCacheMu.Lock()
+		if latest, still := tokenCache[token]; still && latest.expiresAt.Equal(entry.expiresAt) {
+			delete(tokenCache, token)
+		}
+		tokenCacheMu.Unlock()
+		return "", false
+	}
+	return entry.clientUUID, true
+}
+
+func setCachedClientUUIDByToken(token, clientUUID string) {
+	tokenCacheMu.Lock()
+	tokenCache[token] = tokenCacheEntry{
+		clientUUID: clientUUID,
+		expiresAt:  time.Now().Add(clientTokenCacheTTL),
+	}
+	tokenCacheMu.Unlock()
+}
+
+func invalidateTokenCache(token string) {
+	if token == "" {
+		return
+	}
+	tokenCacheMu.Lock()
+	delete(tokenCache, token)
+	tokenCacheMu.Unlock()
+}
+
+func invalidateTokenCacheByClientUUID(clientUUID string) {
+	if clientUUID == "" {
+		return
+	}
+	tokenCacheMu.Lock()
+	for token, entry := range tokenCache {
+		if entry.clientUUID == clientUUID {
+			delete(tokenCache, token)
+		}
+	}
+	tokenCacheMu.Unlock()
+}
 
 // Report 表示客户端报告数据
 // SaveReport 保存报告数据
@@ -31,12 +93,17 @@ func SaveReport(uuid string, data map[string]interface{}) (err error) {
 }
 
 func GetClientUUIDByToken(token string) (clientUUID string, err error) {
+	if cachedUUID, ok := getCachedClientUUIDByToken(token); ok {
+		return cachedUUID, nil
+	}
+
 	db := dbcore.GetDBInstance()
 	var client models.Client
 	err = db.Where("token = ?", token).First(&client).Error
 	if err != nil {
 		return "", err
 	}
+	setCachedClientUUIDByToken(token, client.UUID)
 	return client.UUID, nil
 }
 

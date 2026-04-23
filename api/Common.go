@@ -3,6 +3,7 @@ package api
 import (
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -20,6 +21,48 @@ import (
 var (
 	Records = cache.New(1*time.Minute, 1*time.Minute)
 )
+
+const defaultRequestBodyLimitBytes int64 = 1 << 20
+
+func ApplyRequestBodyLimit(c *gin.Context, maxBytes int64) {
+	if c == nil || c.Request == nil || c.Request.Body == nil || c.Writer == nil {
+		return
+	}
+	if maxBytes <= 0 {
+		maxBytes = defaultRequestBodyLimitBytes
+	}
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxBytes)
+}
+
+func LimitRequestBody(maxBytes int64) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		ApplyRequestBodyLimit(c, maxBytes)
+		c.Next()
+	}
+}
+
+func ContextString(c *gin.Context, key string) string {
+	if c == nil {
+		return ""
+	}
+	raw, exists := c.Get(key)
+	if !exists {
+		return ""
+	}
+	value, ok := raw.(string)
+	if !ok {
+		return ""
+	}
+	return strings.TrimSpace(value)
+}
+
+func RequesterUUIDFromContext(c *gin.Context) string {
+	return ContextString(c, "uuid")
+}
+
+func ClientUUIDFromContext(c *gin.Context) string {
+	return ContextString(c, "client_uuid")
+}
 
 func SaveClientReportToDB() error {
 	lastMinute := time.Now().Add(-time.Minute).Unix()

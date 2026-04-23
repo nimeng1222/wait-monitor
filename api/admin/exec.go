@@ -66,7 +66,7 @@ var (
 	}
 	execAudit            = auditlog.Log
 	execNow              = time.Now
-	execAllowed          = func() (bool, error) { return config.GetAs[bool](config.AllowRemoteExecKey, true) }
+	execAllowed          = func() (bool, error) { return config.GetAs[bool](config.AllowRemoteExecKey, false) }
 	execConnectedClients = func() map[string]execMessageWriter {
 		connected := ws.GetConnectedClients()
 		writers := make(map[string]execMessageWriter, len(connected))
@@ -371,8 +371,12 @@ func Exec(c *gin.Context) {
 		api.RespondError(c, 400, "Invalid request body: "+err.Error())
 		return
 	}
-	requesterUUID, _ := c.Get("uuid")
-	requesterUUIDStr, _ := requesterUUID.(string)
+	requesterUUIDStr := api.RequesterUUIDFromContext(c)
+	if requesterUUIDStr == "" {
+		execAudit(c.ClientIP(), "", "exec request rejected: missing requester identity", "warn")
+		api.RespondError(c, 401, "Unauthorized")
+		return
+	}
 	dispatchResult, err := dispatchExecTask(execDispatchRequest{
 		Command:       req.Command,
 		Clients:       req.Clients,

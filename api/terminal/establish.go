@@ -5,13 +5,14 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
+	"github.com/wait/wait/api"
 	"github.com/wait/wait/ws"
 )
 
 func EstablishConnection(c *gin.Context) {
 	session_id := c.Query("id")
-	clientUUID, ok := c.Get("client_uuid")
-	if !ok {
+	clientUUIDStr := api.ClientUUIDFromContext(c)
+	if clientUUIDStr == "" {
 		c.JSON(http.StatusUnauthorized, gin.H{"status": "error", "error": "Unauthorized"})
 		return
 	}
@@ -24,8 +25,6 @@ func EstablishConnection(c *gin.Context) {
 		c.JSON(http.StatusForbidden, gin.H{"status": "error", "error": "Terminal access is disabled"})
 		return
 	}
-	clientUUIDStr, _ := clientUUID.(string)
-
 	session, exists := LoadTerminalSession(session_id)
 	if !exists || session == nil {
 		c.JSON(404, gin.H{"status": "error", "error": "Session not found"})

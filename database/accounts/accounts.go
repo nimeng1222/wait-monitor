@@ -16,7 +16,10 @@ import (
 	"golang.org/x/crypto/bcrypt"
 )
 
-const legacyPasswordSalt = "06Wm4Jv1Hkxx"
+const (
+	legacyPasswordSalt = "06Wm4Jv1Hkxx"
+	MinPasswordLength  = 8
+)
 
 // CheckPassword 检查密码是否正确
 //
@@ -36,10 +39,12 @@ func CheckPassword(username, passwd string) (uuid string, success bool) {
 		return "", false
 	}
 	if upgradedHash, err := hashPasswd(passwd); err == nil {
-		_ = db.Model(&models.User{}).Where("uuid = ?", user.UUID).Updates(map[string]interface{}{
+		if err := db.Model(&models.User{}).Where("uuid = ?", user.UUID).Updates(map[string]interface{}{
 			"passwd":     upgradedHash,
-			"updated_at": time.Now(),
-		}).Error
+			"updated_at": models.FromTime(time.Now()),
+		}).Error; err != nil {
+			return "", false
+		}
 	}
 	return user.UUID, true
 }
@@ -75,6 +80,9 @@ func legacyHashPasswd(passwd string) string {
 
 // hashPasswd 使用 bcrypt 生成新密码哈希。
 func hashPasswd(passwd string) (string, error) {
+	if len(passwd) < MinPasswordLength {
+		return "", fmt.Errorf("password must be at least %d characters long", MinPasswordLength)
+	}
 	hashedPassword, err := bcrypt.GenerateFromPassword([]byte(passwd), bcrypt.DefaultCost)
 	if err != nil {
 		return "", err
@@ -166,6 +174,15 @@ func GetUserBySSO(ssoID string) (user models.User, err error) {
 
 	// 如果找不到用户，返回明确的错误信息
 	return models.User{}, fmt.Errorf("用户不存在：%s", ssoID)
+}
+
+func LegacyPasswordUserCount() (int64, error) {
+	db := dbcore.GetDBInstance()
+	var count int64
+	if err := db.Model(&models.User{}).Where("passwd NOT LIKE ?", "$2%").Count(&count).Error; err != nil {
+		return 0, err
+	}
+	return count, nil
 }
 
 func BindingExternalAccount(uuid string, sso_id string) error {

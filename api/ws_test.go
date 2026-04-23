@@ -23,8 +23,8 @@ func TestSanitizeClientReportDoesNotMutateOriginal(t *testing.T) {
 	if sanitized.UUID != "" {
 		t.Fatalf("expected sanitized UUID to be redacted, got %q", sanitized.UUID)
 	}
-	if sanitized.CPU.Usage != 0.01 {
-		t.Fatalf("expected zero CPU usage to be normalized, got %v", sanitized.CPU.Usage)
+	if sanitized.CPU.Usage != 0 {
+		t.Fatalf("expected zero CPU usage to remain zero, got %v", sanitized.CPU.Usage)
 	}
 	if original.UUID != "client-1" {
 		t.Fatalf("expected original UUID to remain unchanged, got %q", original.UUID)

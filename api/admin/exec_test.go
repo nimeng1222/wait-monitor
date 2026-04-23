@@ -223,6 +223,47 @@ func TestExecSupportsPartialDispatchAndAuditsRequest(t *testing.T) {
 	}
 }
 
+func TestExecReturnsUnauthorizedWhenRequesterUUIDMissing(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	originalAllowed := execAllowed
+	originalAudit := execAudit
+	defer func() {
+		execAllowed = originalAllowed
+		execAudit = originalAudit
+	}()
+
+	execAllowed = func() (bool, error) { return true, nil }
+	auditCalled := false
+	auditMessage := ""
+	execAudit = func(_ string, _ string, message string, _ string) {
+		auditCalled = true
+		auditMessage = message
+	}
+
+	router := gin.New()
+	router.POST("/exec", Exec)
+
+	body, _ := json.Marshal(map[string]interface{}{
+		"command": "echo hello",
+		"clients": []string{"client-online"},
+	})
+	req, _ := http.NewRequest(http.MethodPost, "/exec", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 when requester uuid missing, got %d: %s", w.Code, w.Body.String())
+	}
+	if !auditCalled {
+		t.Fatal("expected unauthorized exec request to be audited")
+	}
+	if !strings.Contains(auditMessage, "missing requester identity") {
+		t.Fatalf("unexpected audit message: %q", auditMessage)
+	}
+}
+
 func TestDispatchExecTaskReturnsErrorWhenAllOnlineDispatchesFail(t *testing.T) {
 	originalCreateTask := execCreateTask
 	originalSaveResult := execSaveResult

@@ -235,6 +235,7 @@ func extractClientToken(c *gin.Context) (string, clientTokenSource) {
 	}
 
 	if c.Request.Method != http.MethodGet {
+		ApplyRequestBodyLimit(c, defaultRequestBodyLimitBytes)
 		bodyBytes, err := io.ReadAll(c.Request.Body)
 		if err != nil {
 			return "", clientTokenSourceNone

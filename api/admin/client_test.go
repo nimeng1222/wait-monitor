@@ -14,6 +14,30 @@ import (
 	"github.com/wait/wait/database/tasks"
 )
 
+func TestEditClientRejectsUnsupportedFields(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	router := gin.New()
+	router.POST("/api/admin/client/:uuid/edit", func(c *gin.Context) {
+		c.Set("uuid", "admin-1")
+		EditClient(c)
+	})
+
+	payload := map[string]any{
+		"name":  "renamed-client",
+		"token": "forbidden-token-update",
+	}
+	body, _ := json.Marshal(payload)
+	req, _ := http.NewRequest(http.MethodPost, "/api/admin/client/client-1/edit", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("expected unsupported client field to be rejected, got %d: %s", w.Code, w.Body.String())
+	}
+}
+
 func TestBuildUninstallScriptUsesWindowsShell(t *testing.T) {
 	script := buildUninstallScript("Windows Server 2022")
 	if !strings.Contains(script, "sc.exe delete wait-agent") {

@@ -2,6 +2,7 @@ package admin
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/wait/wait/api"
@@ -15,7 +16,52 @@ import (
 
 const maxCustomInjectionLength = 16 * 1024
 
+var allowedSettingsKeys = map[string]struct{}{
+	config.SitenameKey:                   {},
+	config.DescriptionKey:                {},
+	config.AllowCorsKey:                  {},
+	config.ThemeKey:                      {},
+	config.PrivateSiteKey:                {},
+	config.ApiKeyKey:                     {},
+	config.AutoDiscoveryKeyKey:           {},
+	config.ScriptDomainKey:               {},
+	config.SendIpAddrToGuestKey:          {},
+	config.EulaAcceptedKey:               {},
+	config.BaseScriptsURLKey:             {},
+	config.GeoIpEnabledKey:               {},
+	config.GeoIpProviderKey:              {},
+	config.NezhaCompatEnabledKey:         {},
+	config.NezhaCompatListenKey:          {},
+	config.OAuthEnabledKey:               {},
+	config.OAuthProviderKey:              {},
+	config.DisablePasswordLoginKey:       {},
+	config.AllowRemoteExecKey:            {},
+	config.AllowTerminalAccessKey:        {},
+	config.CustomHeadKey:                 {},
+	config.CustomBodyKey:                 {},
+	config.NotificationEnabledKey:        {},
+	config.NotificationMethodKey:         {},
+	config.NotificationTemplateKey:       {},
+	config.ExpireNotificationEnabledKey:  {},
+	config.ExpireNotificationLeadDaysKey: {},
+	config.LoginNotificationKey:          {},
+	config.TrafficLimitPercentageKey:     {},
+	config.RecordEnabledKey:              {},
+	config.RecordPreserveTimeKey:         {},
+	config.PingRecordPreserveTimeKey:     {},
+}
+
 func validateSettingsUpdate(cfg map[string]interface{}) error {
+	unknownKeys := make([]string, 0)
+	for key := range cfg {
+		if _, ok := allowedSettingsKeys[key]; !ok {
+			unknownKeys = append(unknownKeys, key)
+		}
+	}
+	if len(unknownKeys) > 0 {
+		sort.Strings(unknownKeys)
+		return fmt.Errorf("unknown settings keys: %s", strings.Join(unknownKeys, ", "))
+	}
 	for _, key := range []string{config.CustomHeadKey, config.CustomBodyKey} {
 		raw, exists := cfg[key]
 		if !exists {
@@ -74,7 +120,11 @@ func EditSettings(c *gin.Context) {
 		return
 	}
 
-	uuid, _ := c.Get("uuid")
+	requesterUUID := api.RequesterUUIDFromContext(c)
+	if requesterUUID == "" {
+		api.RespondError(c, 401, "Unauthorized")
+		return
+	}
 	message := "update settings: "
 	for key := range cfg {
 		message += key + ", "
@@ -82,14 +132,18 @@ func EditSettings(c *gin.Context) {
 	if len(message) > 2 {
 		message = message[:len(message)-2]
 	}
-	auditlog.Log(c.ClientIP(), uuid.(string), message, "info")
+	auditlog.Log(c.ClientIP(), requesterUUID, message, "info")
 	api.RespondSuccess(c, nil)
 }
 
 func ClearAllRecords(c *gin.Context) {
 	records.DeleteAll()
 	tasks.DeleteAllPingRecords()
-	uuid, _ := c.Get("uuid")
-	auditlog.Log(c.ClientIP(), uuid.(string), "clear all records", "info")
+	requesterUUID := api.RequesterUUIDFromContext(c)
+	if requesterUUID == "" {
+		api.RespondError(c, 401, "Unauthorized")
+		return
+	}
+	auditlog.Log(c.ClientIP(), requesterUUID, "clear all records", "info")
 	api.RespondSuccess(c, nil)
 }

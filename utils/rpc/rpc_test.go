@@ -1,7 +1,11 @@
 package rpc
 
 import (
+	"bytes"
 	"context"
+	"io"
+	"os"
+	"strings"
 	"testing"
 )
 
@@ -45,6 +49,37 @@ func TestInternalMethods(t *testing.T) {
 	}
 	if res != RPC_VERSION {
 		t.Fatalf("expected version %s got %v", RPC_VERSION, res)
+	}
+}
+
+func TestMustRegisterLogsWarningInsteadOfPanicking(t *testing.T) {
+	method := "must.register.once"
+	mustHandler := func(ctx context.Context, req *JsonRpcRequest) (any, *JsonRpcError) { return "ok", nil }
+
+	if err := Register(method, mustHandler); err != nil {
+		t.Fatalf("failed to register method for setup: %v", err)
+	}
+
+	originalStdout := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("failed to create pipe: %v", err)
+	}
+	os.Stdout = w
+
+	MustRegister(method, mustHandler)
+
+	_ = w.Close()
+	os.Stdout = originalStdout
+
+	var out bytes.Buffer
+	if _, err := io.Copy(&out, r); err != nil {
+		t.Fatalf("failed to read stdout: %v", err)
+	}
+	_ = r.Close()
+
+	if !strings.Contains(out.String(), "failed to register rpc method") {
+		t.Fatalf("expected warning output from MustRegister, got %q", out.String())
 	}
 }
 

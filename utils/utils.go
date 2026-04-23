@@ -28,22 +28,23 @@ func AverageReport(uuid string, time time.Time, records []common.Report, topPerc
 
 	// 定义一个辅助函数，用于排序和求和
 	sumAndSort := func(getFloat32Value func(common.Report) float32, getInt64Value func(common.Report) int64, isFloat bool) (float32, int64) {
+		sorted := append([]common.Report(nil), records...)
 		if isFloat {
-			sort.Slice(records, func(i, j int) bool {
-				return getFloat32Value(records[i]) > getFloat32Value(records[j])
+			sort.Slice(sorted, func(i, j int) bool {
+				return getFloat32Value(sorted[i]) > getFloat32Value(sorted[j])
 			})
 			var sum float32
 			for i := 0; i < recordsToAverageCount; i++ {
-				sum += getFloat32Value(records[i])
+				sum += getFloat32Value(sorted[i])
 			}
 			return sum, 0
 		} else {
-			sort.Slice(records, func(i, j int) bool {
-				return getInt64Value(records[i]) > getInt64Value(records[j])
+			sort.Slice(sorted, func(i, j int) bool {
+				return getInt64Value(sorted[i]) > getInt64Value(sorted[j])
 			})
 			var sum int64
 			for i := 0; i < recordsToAverageCount; i++ {
-				sum += getInt64Value(records[i])
+				sum += getInt64Value(sorted[i])
 			}
 			return 0, sum
 		}

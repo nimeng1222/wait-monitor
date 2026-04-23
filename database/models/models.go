@@ -72,8 +72,8 @@ type Session struct {
 
 // Record logs client metrics over time
 type Record struct {
-	Client         string    `json:"client" gorm:"type:varchar(36);index"`
-	Time           LocalTime `json:"time" gorm:"index"`
+	Client         string    `json:"client" gorm:"type:varchar(36);index;index:,composite:client_time,priority:1"`
+	Time           LocalTime `json:"time" gorm:"index;index:,composite:client_time,priority:2"`
 	Cpu            float32   `json:"cpu" gorm:"type:decimal(5,2)"` // e.g., 75.50%
 	Gpu            float32   `json:"gpu" gorm:"type:decimal(5,2)"`
 	Ram            int64     `json:"ram" gorm:"type:bigint"`

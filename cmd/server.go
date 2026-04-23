@@ -50,7 +50,32 @@ import (
 
 var DynamicCorsEnabled atomic.Bool
 
-const initialAdminCredentialsPath = "./data/initial-admin-credentials.json"
+var pingDatabase = func(ctx context.Context) error {
+	db, err := dbcore.GetDB()
+	if err != nil {
+		return err
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		return err
+	}
+	pingCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	return sqlDB.PingContext(pingCtx)
+}
+
+func pingHandler(c *gin.Context) {
+	if err := pingDatabase(c.Request.Context()); err != nil {
+		c.String(http.StatusServiceUnavailable, "unhealthy")
+		return
+	}
+	c.String(http.StatusOK, "pong")
+}
+
+const (
+	initialAdminCredentialsPath  = "./data/initial-admin-credentials.json"
+	defaultContentSecurityPolicy = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'self' ws: wss: https: http:; object-src 'none'; base-uri 'self'; frame-ancestors 'self'"
+)
 
 type initialAdminCredentials struct {
 	Username    string `json:"username"`
@@ -76,12 +101,42 @@ func writeInitialAdminCredentials(username, password string) (string, error) {
 	return initialAdminCredentialsPath, nil
 }
 
+func cleanupInitialAdminCredentials() (bool, error) {
+	if err := os.Remove(initialAdminCredentialsPath); err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
+func removeInitialAdminCredentialsAfterFirstSuccessLogin() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		c.Next()
+		if c.Request.Method != http.MethodPost || c.Request.URL.Path != "/api/login" {
+			return
+		}
+		if c.Writer.Status() != http.StatusOK {
+			return
+		}
+		removed, err := cleanupInitialAdminCredentials()
+		if err != nil {
+			log.Printf("Failed to remove initial admin credentials file after successful login: %v", err)
+			return
+		}
+		if removed {
+			log.Printf("Removed initial admin credentials file after first successful login")
+		}
+	}
+}
+
 var ServerCmd = &cobra.Command{
 	Use:   "server",
 	Short: "Start the server",
 	Long:  `Start the server`,
-	Run: func(cmd *cobra.Command, args []string) {
-		RunServer()
+	RunE: func(cmd *cobra.Command, args []string) error {
+		return RunServer()
 	},
 }
 
@@ -101,21 +156,25 @@ func initGeoIPAsync() {
 	}()
 }
 
-func RunServer() {
+func RunServer() error {
 	// #region 初始化
 	if err := os.MkdirAll("./data/theme", os.ModePerm); err != nil {
-		log.Fatalf("Failed to create theme directory: %v", err)
+		return fmt.Errorf("failed to create theme directory: %w", err)
 	}
-	InitDatabase()
+	if err := InitDatabase(); err != nil {
+		return err
+	}
 	if utils.VersionHash != "unknown" {
 		gin.SetMode(gin.ReleaseMode)
 	}
 	conf, err := config.GetManyAs[config.Legacy]()
 	if err != nil {
-		log.Fatal(err)
+		return err
 	}
 	initGeoIPAsync()
-	go DoScheduledWork()
+	stopCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	go DoScheduledWork(stopCtx)
 	go messageSender.Initialize()
 	// oidcInit
 	go oauth.Initialize()
@@ -166,8 +225,12 @@ func RunServer() {
 	if strings.ToLower(GetEnv("WAIT_ENABLE_CLOUDFLARED", "false")) == "true" {
 		err := cloudflared.RunCloudflared() // 阻塞，确保cloudflared跑起来
 		if err != nil {
-			log.Fatalf("Failed to run cloudflared: %v", err)
+			return fmt.Errorf("failed to run cloudflared: %w", err)
 		}
+	}
+
+	if ws.OriginCheckDisabled() {
+		log.Printf("[DANGER] WAIT_WS_DISABLE_ORIGIN=true; websocket Origin checks are fully disabled")
 	}
 
 	r := gin.New()
@@ -215,19 +278,18 @@ func RunServer() {
 	})
 
 	r.Use(api.IdentityMiddleware())
+	r.Use(removeInitialAdminCredentialsAfterFirstSuccessLogin())
 	r.Use(api.PrivateSiteMiddleware())
 
 	r.Use(func(c *gin.Context) {
 		if len(c.Request.URL.Path) >= 4 && c.Request.URL.Path[:4] == "/api" {
 			c.Header("Cache-Control", "no-store")
 		}
-		c.Header("Content-Security-Policy", "default-src 'self' https: http: data: blob:; script-src 'self' https: http:; style-src 'self' 'unsafe-inline' https: http:; img-src 'self' data: blob: https: http:; font-src 'self' data: https: http:; connect-src 'self' ws: wss: https: http:; object-src 'none'; base-uri 'self'; frame-ancestors 'self'")
+		c.Header("Content-Security-Policy", defaultContentSecurityPolicy)
 		c.Next()
 	})
 
-	r.Any("/ping", func(c *gin.Context) {
-		c.String(200, "pong")
-	})
+	r.Any("/ping", pingHandler)
 	// #region 公开路由
 	r.POST("/api/login", public_api.Login)
 	r.GET("/api/me", public_api.GetMe)
@@ -236,7 +298,7 @@ func RunServer() {
 	r.GET("/api/public", public_api.GetPublicSettings)
 	r.GET("/api/oauth", public_api.OAuth)
 	r.GET("/api/oauth_callback", public_api.OAuthCallback)
-	r.POST("/api/logout", public_api.Logout)
+	r.POST("/api/logout", api.RequireCSRF(), public_api.Logout)
 	r.GET("/api/version", public_api.GetVersion)
 	r.GET("/api/recent/:uuid", public_api.GetClientRecentRecords)
 
@@ -260,25 +322,26 @@ func RunServer() {
 	}
 	// #region 管理员
 	adminAuthrized := r.Group("/api/admin", api.RequireRole(api.RoleAdmin), api.RequireCSRF())
+	adminJSON := adminAuthrized.Group("", api.LimitRequestBody(1<<20))
 	{
 		adminAuthrized.GET("/download/backup", admin.DownloadBackup)
 		adminAuthrized.POST("/upload/backup", admin.UploadBackup)
 		// test
-		testGroup := adminAuthrized.Group("/test")
+		testGroup := adminJSON.Group("/test")
 		{
 			testGroup.GET("/geoip", test.TestGeoIp)
 			testGroup.POST("/sendMessage", test.TestSendMessage)
 		}
 		// update
-		updateGroup := adminAuthrized.Group("/update")
+		updateGroup := adminJSON.Group("/update")
 		{
 			updateGroup.POST("/mmdb", update.UpdateMmdbGeoIP)
 			updateGroup.POST("/user", update.UpdateUser)
-			updateGroup.PUT("/favicon", update.UploadFavicon)
 			updateGroup.POST("/favicon", update.DeleteFavicon)
 		}
+		adminAuthrized.PUT("/update/favicon", update.UploadFavicon)
 		// tasks
-		taskGroup := adminAuthrized.Group("/task")
+		taskGroup := adminJSON.Group("/task")
 		{
 			taskGroup.GET("/all", admin.GetTasks)
 			taskGroup.POST("/exec", admin.Exec)
@@ -288,7 +351,7 @@ func RunServer() {
 			taskGroup.GET("/client/:uuid", admin.GetTasksByClientId)
 		}
 		// settings
-		settingsGroup := adminAuthrized.Group("/settings")
+		settingsGroup := adminJSON.Group("/settings")
 		{
 			settingsGroup.GET("/", admin.GetSettings)
 			settingsGroup.POST("/", admin.EditSettings)
@@ -298,18 +361,18 @@ func RunServer() {
 			settingsGroup.GET("/message-sender", admin.GetMessageSenderProvider)
 		}
 		// themes
-		themeGroup := adminAuthrized.Group("/theme")
+		themeGroup := adminJSON.Group("/theme")
 		{
-			themeGroup.PUT("/upload", admin.UploadTheme)
 			themeGroup.GET("/list", admin.ListThemes)
 			themeGroup.POST("/delete", admin.DeleteTheme)
 			themeGroup.POST("/set", admin.SetTheme)
 			themeGroup.POST("/update", admin.UpdateTheme)
-			themeGroup.POST("/import", admin.ImportTheme)
 			themeGroup.POST("/settings", admin.UpdateThemeSettings)
 		}
+		adminAuthrized.PUT("/theme/upload", admin.UploadTheme)
+		adminAuthrized.POST("/theme/import", admin.ImportTheme)
 		// clients
-		clientGroup := adminAuthrized.Group("/client")
+		clientGroup := adminJSON.Group("/client")
 		{
 			clientGroup.POST("/add", admin.AddClient)
 			clientGroup.GET("/list", admin.ListClients)
@@ -324,33 +387,33 @@ func RunServer() {
 		}
 
 		// records
-		recordGroup := adminAuthrized.Group("/record")
+		recordGroup := adminJSON.Group("/record")
 		{
 			recordGroup.POST("/clear", admin.ClearRecord)
 			recordGroup.POST("/clear/all", admin.ClearAllRecords)
 		}
 		// oauth2
-		oauth2Group := adminAuthrized.Group("/oauth2")
+		oauth2Group := adminJSON.Group("/oauth2")
 		{
 			oauth2Group.POST("/bind", admin.BindingExternalAccount)
 			oauth2Group.POST("/unbind", admin.UnbindExternalAccount)
 		}
-		sessionGroup := adminAuthrized.Group("/session")
+		sessionGroup := adminJSON.Group("/session")
 		{
 			sessionGroup.GET("/get", admin.GetSessions)
 			sessionGroup.POST("/remove", admin.DeleteSession)
 			sessionGroup.POST("/remove/all", admin.DeleteAllSession)
 		}
-		two_factorGroup := adminAuthrized.Group("/2fa")
+		two_factorGroup := adminJSON.Group("/2fa")
 		{
 			two_factorGroup.GET("/generate", admin.Generate2FA)
 			two_factorGroup.POST("/enable", admin.Enable2FA)
 			two_factorGroup.POST("/disable", admin.Disable2FA)
 		}
-		adminAuthrized.GET("/logs", log_api.GetLogs)
+		adminJSON.GET("/logs", log_api.GetLogs)
 
 		// clipboard
-		clipboardGroup := adminAuthrized.Group("/clipboard")
+		clipboardGroup := adminJSON.Group("/clipboard")
 		{
 			clipboardGroup.GET("/:id", clipboard.GetClipboard)
 			clipboardGroup.GET("", clipboard.ListClipboard)
@@ -360,7 +423,7 @@ func RunServer() {
 			clipboardGroup.POST("/:id/remove", clipboard.DeleteClipboard)
 		}
 
-		notificationGroup := adminAuthrized.Group("/notification")
+		notificationGroup := adminJSON.Group("/notification")
 		{
 			// offline notifications
 			notificationGroup.GET("/offline", notification.ListOfflineNotifications)
@@ -376,7 +439,7 @@ func RunServer() {
 			}
 		}
 
-		pingTaskGroup := adminAuthrized.Group("/ping")
+		pingTaskGroup := adminJSON.Group("/ping")
 		{
 			pingTaskGroup.GET("/", admin.GetAllPingTasks)
 			pingTaskGroup.POST("/add", admin.AddPingTask)
@@ -387,7 +450,7 @@ func RunServer() {
 		}
 
 		// subscriptions
-		subscriptionGroup := adminAuthrized.Group("/subscription")
+		subscriptionGroup := adminJSON.Group("/subscription")
 		{
 			subscriptionGroup.GET("/list", admin.ListSubscriptions)
 			subscriptionGroup.POST("/add", admin.AddSubscription)
@@ -407,25 +470,32 @@ func RunServer() {
 		Handler: r,
 	}
 	log.Printf("Starting server on %s ...", flags.Listen)
+	serverErrCh := make(chan error, 1)
 	go func() {
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			OnFatal(err)
-			log.Fatalf("listen: %s\n", err)
+			serverErrCh <- err
 		}
 	}()
-	quit := make(chan os.Signal, 1)
-	signal.Notify(quit, os.Interrupt, syscall.SIGTERM)
-	<-quit
-	OnShutdown()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if err := srv.Shutdown(ctx); err != nil {
-		log.Fatalf("Server forced to shutdown: %v", err)
+
+	select {
+	case err := <-serverErrCh:
+		stop()
+		return fmt.Errorf("listen: %w", err)
+	case <-stopCtx.Done():
 	}
 
+	stop()
+	OnShutdown()
+	ctx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer shutdownCancel()
+	if err := srv.Shutdown(ctx); err != nil {
+		return fmt.Errorf("server forced to shutdown: %w", err)
+	}
+	return nil
 }
 
-func InitDatabase() {
+func InitDatabase() error {
 	// // 打印数据库类型和连接信息
 	// if flags.DatabaseType == "mysql" {
 	// 	log.Printf("使用 MySQL 数据库连接: %s@%s:%s/%s",
@@ -439,26 +509,39 @@ func InitDatabase() {
 	// 		os.Getenv("WAIT_DB_TYPE"), os.Getenv("WAIT_DB_FILE"))
 	// }
 	var count int64 = 0
-	if dbcore.GetDBInstance().Model(&models.User{}).Count(&count); count == 0 {
+	db, err := dbcore.GetDB()
+	if err != nil {
+		return fmt.Errorf("failed to initialize database: %w", err)
+	}
+	if db.Model(&models.User{}).Count(&count); count == 0 {
 		user, passwd, err := accounts.CreateDefaultAdminAccount()
 		if err != nil {
-			panic(err)
+			return fmt.Errorf("failed to create default admin account: %w", err)
 		}
 		credentialPath, credErr := writeInitialAdminCredentials(user, passwd)
 		if credErr != nil {
 			log.Printf("Default admin account created for %s, but failed to persist initial credentials: %v", user, credErr)
-			return
+			return nil
 		}
 		log.Printf("Default admin account created for %s. Initial credentials written to %s", user, credentialPath)
 	} else {
-		if err := os.Remove(initialAdminCredentialsPath); err == nil {
+		if removed, err := cleanupInitialAdminCredentials(); err == nil && removed {
 			log.Printf("Removed stale initial admin credentials file")
 		}
 	}
+	legacyCount, err := accounts.LegacyPasswordUserCount()
+	if err != nil {
+		log.Printf("Failed to scan legacy password users: %v", err)
+		return nil
+	}
+	if legacyCount > 0 {
+		log.Printf("Detected %d account(s) still using legacy password hash; hashes will be upgraded on successful login", legacyCount)
+	}
+	return nil
 }
 
 // #region 定时任务
-func DoScheduledWork() {
+func DoScheduledWork(ctx context.Context) {
 	tasks.ReloadPingSchedule()
 	d_notification.ReloadLoadNotificationSchedule()
 	ticker := time.NewTicker(time.Minute * 30)
@@ -469,6 +552,8 @@ func DoScheduledWork() {
 	for {
 		cfg, _ := config.GetManyAs[config.Legacy]()
 		select {
+		case <-ctx.Done():
+			return
 		case <-ticker.C:
 			records.DeleteRecordBefore(time.Now().Add(-time.Hour * time.Duration(cfg.RecordPreserveTime)))
 			records.CompactRecord()
@@ -490,6 +575,9 @@ func DoScheduledWork() {
 
 func OnShutdown() {
 	auditlog.Log("", "", "server is shutting down", "info")
+	if err := api.SaveClientReportToDB(); err != nil {
+		log.Printf("Failed to flush client reports during shutdown: %v", err)
+	}
 	cloudflared.Kill()
 }
 

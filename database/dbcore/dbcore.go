@@ -501,183 +501,203 @@ func MergeDatabase(db *gorm.DB) {
 
 var (
 	instance *gorm.DB
+	initErr  error
 	once     sync.Once
 )
 
 func GetDBInstance() *gorm.DB {
 	once.Do(func() {
-
-		var err error
-
-		// 在数据库初始化前执行：如果存在 ./data/backup.zip，则进行恢复逻辑
-		// 使用原子交换：先解压到临时目录，验证成功后再替换，避免解压失败导致数据丢失
-		func() {
-			backupZipPath := filepath.Join(".", "data", "backup.zip")
-			if _, statErr := os.Stat(backupZipPath); statErr == nil {
-				restoreTmpDir := "./data.restore.tmp"
-
-				// 清理可能残留的上次失败的临时目录
-				os.RemoveAll(restoreTmpDir)
-
-				if validateErr := ValidateBackupArchive(backupZipPath); validateErr != nil {
-					log.Printf("[restore] invalid backup.zip: %v, aborting restore", validateErr)
-					return
-				}
-
-				// 1. 先将 backup.zip 解压到临时目录进行验证
-				if unzipErr := unzipToDir(backupZipPath, restoreTmpDir); unzipErr != nil {
-					log.Printf("[restore] failed to unzip backup to temp dir: %v, aborting restore", unzipErr)
-					os.RemoveAll(restoreTmpDir)
-					return
-				}
-				log.Printf("[restore] backup.zip extracted to temp dir %s", restoreTmpDir)
-
-				// 3. 备份当前 ./data 到 ./backup/{time}.zip（排除 backup.zip 本身）
-				if mkErr := os.MkdirAll("./backup", 0755); mkErr != nil {
-					log.Printf("[restore] failed to create backup dir: %v", mkErr)
-				} else {
-					tsName := time.Now().Format("20060102-150405")
-					bakPath := filepath.Join("./backup", fmt.Sprintf("%s.zip", tsName))
-					if zipErr := zipDirectoryExcluding("./data", bakPath, map[string]struct{}{backupZipPath: {}}); zipErr != nil {
-						log.Printf("[restore] failed to zip current data: %v", zipErr)
-					} else {
-						log.Printf("[restore] current data zipped to %s", bakPath)
-					}
-				}
-
-				// 4. 原子交换：重命名 ./data -> ./data.old.tmp，然后 ./data.restore.tmp -> ./data
-				dataOldDir := "./data.old.tmp"
-				os.RemoveAll(dataOldDir)
-
-				if renameErr := os.Rename("./data", dataOldDir); renameErr != nil {
-					log.Printf("[restore] failed to rename ./data to ./data.old.tmp: %v, aborting restore", renameErr)
-					os.RemoveAll(restoreTmpDir)
-					return
-				}
-
-				if renameErr := os.Rename(restoreTmpDir, "./data"); renameErr != nil {
-					// 回滚：恢复原始 ./data
-					log.Printf("[restore] failed to rename temp dir to ./data: %v, rolling back", renameErr)
-					if rbErr := os.Rename(dataOldDir, "./data"); rbErr != nil {
-						log.Printf("[restore] CRITICAL: rollback also failed: %v, manual intervention required", rbErr)
-					}
-					return
-				}
-
-				log.Printf("[restore] backup restored successfully via atomic swap")
-
-				// 5. 清理：删除旧数据和标记文件
-				os.RemoveAll(dataOldDir)
-				os.Remove(filepath.Join("./data", "backup.zip"))
-				os.Remove(filepath.Join("./data", backupMarkupFileName))
-			}
-		}()
-
-		logConfig := &gorm.Config{
-			Logger: logutil.NewGormLogger(),
-		}
-
-		// 根据数据库类型选择不同的连接方式
-		switch flags.DatabaseType {
-		case "sqlite", "":
-			// SQLite 连接
-			instance, err = gorm.Open(sqlite.Open(flags.DatabaseFile), logConfig)
-			if err != nil {
-				log.Fatalf("Failed to connect to SQLite3 database: %v", err)
-			}
-			log.Printf("Using SQLite database file: %s", flags.DatabaseFile)
-			instance.Exec("PRAGMA wal = ON;")
-			if err := instance.Exec("PRAGMA journal_mode = WAL;").Error; err != nil {
-				log.Printf("Failed to enable WAL mode for SQLite: %v", err)
-			}
-			sqlDB, dbErr := instance.DB()
-			if dbErr != nil {
-				log.Fatalf("Failed to access SQLite connection pool: %v", dbErr)
-			}
-			sqlDB.SetMaxOpenConns(1)
-			sqlDB.SetMaxIdleConns(1)
-			sqlDB.SetConnMaxLifetime(5 * time.Minute)
-			sqlDB.SetConnMaxIdleTime(5 * time.Minute)
-			instance.Exec("PRAGMA wal_checkpoint(TRUNCATE);")
-		// case "mysql":
-		// 	// MySQL 连接
-		// 	dsn := fmt.Sprintf("%s:%s@tcp(%s:%s)/%s?charset=utf8mb4&collation=utf8mb4_unicode_ci&parseTime=True&loc=Local",
-		// 		flags.DatabaseUser,
-		// 		flags.DatabasePass,
-		// 		flags.DatabaseHost,
-		// 		flags.DatabasePort,
-		// 		flags.DatabaseName)
-		// 	instance, err = gorm.Open(mysql.Open(dsn), logConfig)
-		// 	if err != nil {
-		// 		log.Fatalf("Failed to connect to MySQL database: %v", err)
-		// 	}
-		// 	log.Printf("Using MySQL database: %s@%s:%s/%s", flags.DatabaseUser, flags.DatabaseHost, flags.DatabasePort, flags.DatabaseName)
-		default:
-			log.Fatalf("Unsupported database type: %s", flags.DatabaseType)
-		}
-		config.SetDb(instance)
-		MergeDatabase(instance)
-		// 自动迁移模型
-		err = instance.AutoMigrate(
-			&models.User{},
-			&models.Client{},
-			&models.Record{},
-			&models.GPURecord{},
-			// &models.Config{},
-			&models.Log{},
-			&models.Clipboard{},
-			&models.LoadNotification{},
-			&models.OfflineNotification{},
-			&models.PingRecord{},
-			&models.PingTask{},
-			&models.OidcProvider{},
-			&models.MessageSenderProvider{},
-			&models.ThemeConfiguration{},
-		)
-		if err != nil {
-			log.Fatalf("Failed to create tables: %v", err)
-		}
-		err = instance.Table("records_long_term").AutoMigrate(
-			&models.Record{},
-		)
-		if err != nil {
-			log.Printf("Failed to create records_long_term table, it may already exist: %v", err)
-		}
-		instance.Exec("CREATE INDEX IF NOT EXISTS idx_records_client_time ON records (client, time)")
-		instance.Exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_records_lt_client_time ON records_long_term (client, time)")
-
-		err = instance.Table("gpu_records_long_term").AutoMigrate(
-			&models.GPURecord{},
-		)
-		if err != nil {
-			log.Printf("Failed to create gpu_records_long_term table, it may already exist: %v", err)
-		}
-		instance.Exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_gpu_records_lt_client_device_time ON gpu_records_long_term (client, device_index, device_name, time)")
-		err = instance.AutoMigrate(
-			&models.Session{},
-		)
-		if err != nil {
-			log.Printf("Failed to create Session table, it may already exist: %v", err)
-		}
-		if err := normalizeTaskResultRows(instance); err != nil {
-			log.Printf("Failed to normalize TaskResult rows before migration: %v", err)
-		}
-		err = instance.AutoMigrate(
-			&models.Task{},
-			&models.TaskResult{},
-		)
-		if err != nil {
-			log.Printf("Failed to create Task and TaskResult table, it may already exist: %v", err)
-		}
-
-		err = instance.AutoMigrate(
-			&models.Subscription{},
-		)
-		if err != nil {
-			log.Printf("Failed to create Subscription table, it may already exist: %v", err)
-		}
-
+		instance, initErr = initializeDatabase()
 	})
 
 	return instance
+}
+
+func GetDB() (*gorm.DB, error) {
+	db := GetDBInstance()
+	if initErr != nil {
+		return nil, initErr
+	}
+	if db == nil {
+		return nil, errors.New("database not initialized")
+	}
+	return db, nil
+}
+
+func initializeDatabase() (*gorm.DB, error) {
+	var err error
+
+	// 在数据库初始化前执行：如果存在 ./data/backup.zip，则进行恢复逻辑
+	// 使用原子交换：先解压到临时目录，验证成功后再替换，避免解压失败导致数据丢失
+	func() {
+		backupZipPath := filepath.Join(".", "data", "backup.zip")
+		if _, statErr := os.Stat(backupZipPath); statErr == nil {
+			restoreTmpDir := "./data.restore.tmp"
+
+			// 清理可能残留的上次失败的临时目录
+			os.RemoveAll(restoreTmpDir)
+
+			if validateErr := ValidateBackupArchive(backupZipPath); validateErr != nil {
+				log.Printf("[restore] invalid backup.zip: %v, aborting restore", validateErr)
+				return
+			}
+
+			// 1. 先将 backup.zip 解压到临时目录进行验证
+			if unzipErr := unzipToDir(backupZipPath, restoreTmpDir); unzipErr != nil {
+				log.Printf("[restore] failed to unzip backup to temp dir: %v, aborting restore", unzipErr)
+				os.RemoveAll(restoreTmpDir)
+				return
+			}
+			log.Printf("[restore] backup.zip extracted to temp dir %s", restoreTmpDir)
+
+			// 3. 备份当前 ./data 到 ./backup/{time}.zip（排除 backup.zip 本身）
+			if mkErr := os.MkdirAll("./backup", 0755); mkErr != nil {
+				log.Printf("[restore] failed to create backup dir: %v", mkErr)
+			} else {
+				tsName := time.Now().Format("20060102-150405")
+				bakPath := filepath.Join("./backup", fmt.Sprintf("%s.zip", tsName))
+				if zipErr := zipDirectoryExcluding("./data", bakPath, map[string]struct{}{backupZipPath: {}}); zipErr != nil {
+					log.Printf("[restore] failed to zip current data: %v", zipErr)
+				} else {
+					log.Printf("[restore] current data zipped to %s", bakPath)
+				}
+			}
+
+			// 4. 原子交换：重命名 ./data -> ./data.old.tmp，然后 ./data.restore.tmp -> ./data
+			dataOldDir := "./data.old.tmp"
+			os.RemoveAll(dataOldDir)
+
+			if renameErr := os.Rename("./data", dataOldDir); renameErr != nil {
+				log.Printf("[restore] failed to rename ./data to ./data.old.tmp: %v, aborting restore", renameErr)
+				os.RemoveAll(restoreTmpDir)
+				return
+			}
+
+			if renameErr := os.Rename(restoreTmpDir, "./data"); renameErr != nil {
+				// 回滚：恢复原始 ./data
+				log.Printf("[restore] failed to rename temp dir to ./data: %v, rolling back", renameErr)
+				if rbErr := os.Rename(dataOldDir, "./data"); rbErr != nil {
+					log.Printf("[restore] CRITICAL: rollback also failed: %v, manual intervention required", rbErr)
+				}
+				return
+			}
+
+			log.Printf("[restore] backup restored successfully via atomic swap")
+
+			// 5. 清理：删除旧数据和标记文件
+			os.RemoveAll(dataOldDir)
+			os.Remove(filepath.Join("./data", "backup.zip"))
+			os.Remove(filepath.Join("./data", backupMarkupFileName))
+		}
+	}()
+
+	logConfig := &gorm.Config{
+		Logger: logutil.NewGormLogger(),
+	}
+
+	var db *gorm.DB
+
+	// 根据数据库类型选择不同的连接方式
+	switch flags.DatabaseType {
+	case "sqlite", "":
+		// SQLite 连接
+		db, err = gorm.Open(sqlite.Open(flags.DatabaseFile), logConfig)
+		if err != nil {
+			return nil, fmt.Errorf("failed to connect to SQLite3 database: %w", err)
+		}
+		log.Printf("Using SQLite database file: %s", flags.DatabaseFile)
+		db.Exec("PRAGMA wal = ON;")
+		if err := db.Exec("PRAGMA journal_mode = WAL;").Error; err != nil {
+			log.Printf("Failed to enable WAL mode for SQLite: %v", err)
+		}
+		sqlDB, dbErr := db.DB()
+		if dbErr != nil {
+			return nil, fmt.Errorf("failed to access SQLite connection pool: %w", dbErr)
+		}
+		sqlDB.SetMaxOpenConns(1)
+		sqlDB.SetMaxIdleConns(1)
+		sqlDB.SetConnMaxLifetime(5 * time.Minute)
+		sqlDB.SetConnMaxIdleTime(5 * time.Minute)
+		db.Exec("PRAGMA wal_checkpoint(TRUNCATE);")
+	// case "mysql":
+	// 	// MySQL 连接
+	// 	dsn := fmt.Sprintf("%s:%s@tcp(%s:%s)/%s?charset=utf8mb4&collation=utf8mb4_unicode_ci&parseTime=True&loc=Local",
+	// 		flags.DatabaseUser,
+	// 		flags.DatabasePass,
+	// 		flags.DatabaseHost,
+	// 		flags.DatabasePort,
+	// 		flags.DatabaseName)
+	// 	db, err = gorm.Open(mysql.Open(dsn), logConfig)
+	// 	if err != nil {
+	// 		return nil, fmt.Errorf("failed to connect to MySQL database: %w", err)
+	// 	}
+	// 	log.Printf("Using MySQL database: %s@%s:%s/%s", flags.DatabaseUser, flags.DatabaseHost, flags.DatabasePort, flags.DatabaseName)
+	default:
+		return nil, fmt.Errorf("unsupported database type: %s", flags.DatabaseType)
+	}
+	if err := config.SetDb(db); err != nil {
+		return nil, err
+	}
+	MergeDatabase(db)
+	// 自动迁移模型
+	err = db.AutoMigrate(
+		&models.User{},
+		&models.Client{},
+		&models.Record{},
+		&models.GPURecord{},
+		// &models.Config{},
+		&models.Log{},
+		&models.Clipboard{},
+		&models.LoadNotification{},
+		&models.OfflineNotification{},
+		&models.PingRecord{},
+		&models.PingTask{},
+		&models.OidcProvider{},
+		&models.MessageSenderProvider{},
+		&models.ThemeConfiguration{},
+	)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create tables: %w", err)
+	}
+	err = db.Table("records_long_term").AutoMigrate(
+		&models.Record{},
+	)
+	if err != nil {
+		log.Printf("Failed to create records_long_term table, it may already exist: %v", err)
+	}
+	db.Exec("CREATE INDEX IF NOT EXISTS idx_records_client_time ON records (client, time)")
+	db.Exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_records_lt_client_time ON records_long_term (client, time)")
+
+	err = db.Table("gpu_records_long_term").AutoMigrate(
+		&models.GPURecord{},
+	)
+	if err != nil {
+		log.Printf("Failed to create gpu_records_long_term table, it may already exist: %v", err)
+	}
+	db.Exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_gpu_records_lt_client_device_time ON gpu_records_long_term (client, device_index, device_name, time)")
+	err = db.AutoMigrate(
+		&models.Session{},
+	)
+	if err != nil {
+		log.Printf("Failed to create Session table, it may already exist: %v", err)
+	}
+	if err := normalizeTaskResultRows(db); err != nil {
+		log.Printf("Failed to normalize TaskResult rows before migration: %v", err)
+	}
+	err = db.AutoMigrate(
+		&models.Task{},
+		&models.TaskResult{},
+	)
+	if err != nil {
+		log.Printf("Failed to create Task and TaskResult table, it may already exist: %v", err)
+	}
+
+	err = db.AutoMigrate(
+		&models.Subscription{},
+	)
+	if err != nil {
+		log.Printf("Failed to create Subscription table, it may already exist: %v", err)
+	}
+
+	return db, nil
 }

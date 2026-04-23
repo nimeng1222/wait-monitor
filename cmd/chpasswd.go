@@ -3,11 +3,11 @@ package cmd
 import (
 	"os"
 
+	"github.com/spf13/cobra"
 	"github.com/wait/wait/cmd/flags"
 	"github.com/wait/wait/database/accounts"
 	"github.com/wait/wait/database/dbcore"
 	"github.com/wait/wait/database/models"
-	"github.com/spf13/cobra"
 )
 
 var (
@@ -29,8 +29,13 @@ var ChpasswdCmd = &cobra.Command{
 			cmd.Println("Database file does not exist.")
 			return
 		}
+		db, err := dbcore.GetDB()
+		if err != nil {
+			cmd.Println("Error:", err)
+			return
+		}
 		user := &models.User{}
-		dbcore.GetDBInstance().Model(&models.User{}).First(user)
+		db.Model(&models.User{}).First(user)
 		cmd.Println("Changing password for user:", user.Username)
 		if err := accounts.ForceResetPassword(user.Username, NewPassword); err != nil {
 			cmd.Println("Error:", err)

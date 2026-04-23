@@ -1,6 +1,7 @@
 package public
 
 import (
+	"crypto/subtle"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -31,7 +32,7 @@ func GetPublicSettings(c *gin.Context) {
 			return false
 		}
 
-		if allowTempKey == "" || tempKey != allowTempKey {
+		if allowTempKey == "" || subtle.ConstantTimeCompare([]byte(tempKey), []byte(allowTempKey)) != 1 {
 			return false
 		}
 		now := time.Now().Unix()

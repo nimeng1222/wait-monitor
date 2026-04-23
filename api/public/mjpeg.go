@@ -286,15 +286,14 @@ func downloadFont() {
 	downloadMutex.Lock()
 	if downloading {
 		downloadMutex.Unlock()
-		// 等待下载完成
 		for {
+			time.Sleep(100 * time.Millisecond)
 			downloadMutex.Lock()
 			if !downloading {
 				downloadMutex.Unlock()
 				break
 			}
 			downloadMutex.Unlock()
-			time.Sleep(100 * time.Millisecond)
 		}
 		return
 	}

@@ -2,6 +2,7 @@ package admin
 
 import (
 	"archive/zip"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,6 +22,19 @@ import (
 	"github.com/wait/wait/database/models"
 	"github.com/wait/wait/public"
 )
+
+const maxThemeZipBytes int64 = 100 << 20
+
+func readThemeDataLimited(reader io.Reader) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(reader, maxThemeZipBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxThemeZipBytes {
+		return nil, fmt.Errorf("主题文件不能超过 %dMB", maxThemeZipBytes>>20)
+	}
+	return data, nil
+}
 
 func createUploadedThemeTempZip(data []byte) (string, error) {
 	file, err := os.CreateTemp("", "uploaded_theme-*.zip")
@@ -45,21 +59,22 @@ func UploadTheme(c *gin.Context) {
 	// 支持 multipart/form-data（字段名 "file"）和 raw body 两种上传方式
 	var data []byte
 	if strings.HasPrefix(c.GetHeader("Content-Type"), "multipart/") {
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxThemeZipBytes)
 		file, _, err := c.Request.FormFile("file")
 		if err != nil {
 			api.RespondError(c, http.StatusBadRequest, "请选择要上传的主题文件")
 			return
 		}
 		defer file.Close()
-		data, err = io.ReadAll(file)
+		data, err = readThemeDataLimited(file)
 		if err != nil || len(data) == 0 {
 			api.RespondError(c, http.StatusBadRequest, "请选择要上传的主题文件")
 			return
 		}
 	} else {
-		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 100<<20) // 100MB
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxThemeZipBytes)
 		var err error
-		data, err = io.ReadAll(c.Request.Body)
+		data, err = readThemeDataLimited(c.Request.Body)
 		if err != nil || len(data) == 0 {
 			api.RespondError(c, http.StatusBadRequest, "请选择要上传的主题文件")
 			return
@@ -449,27 +464,64 @@ func isValidThemeShort(short string) bool {
 	return true
 }
 
-// downloadThemeFromURL 从URL下载主题文件
-// isPrivateIP checks if the resolved IP addresses are private/internal
-func isPrivateIP(host string) bool {
-	ips, err := net.LookupHost(host)
-	if err != nil {
-		return true // fail closed
-	}
-	for _, ipStr := range ips {
-		ip := net.ParseIP(ipStr)
-		if ip == nil {
-			continue
-		}
-		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
-			return true
-		}
-	}
-	return false
+func isForbiddenRemoteIP(ip net.IP) bool {
+	return ip == nil ||
+		ip.IsUnspecified() ||
+		ip.IsLoopback() ||
+		ip.IsPrivate() ||
+		ip.IsLinkLocalUnicast() ||
+		ip.IsLinkLocalMulticast() ||
+		ip.IsInterfaceLocalMulticast() ||
+		ip.IsMulticast()
 }
 
+func resolvePublicHost(ctx context.Context, host string) ([]net.IP, error) {
+	if ip := net.ParseIP(host); ip != nil {
+		if isForbiddenRemoteIP(ip) {
+			return nil, fmt.Errorf("requests to private/internal addresses are not allowed")
+		}
+		return []net.IP{ip}, nil
+	}
+
+	ips, err := net.DefaultResolver.LookupIP(ctx, "ip", host)
+	if err != nil {
+		return nil, err
+	}
+	if len(ips) == 0 {
+		return nil, fmt.Errorf("host resolved to no addresses")
+	}
+
+	for _, ip := range ips {
+		if isForbiddenRemoteIP(ip) {
+			return nil, fmt.Errorf("requests to private/internal addresses are not allowed")
+		}
+	}
+	return ips, nil
+}
+
+func publicOnlyDialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, err
+	}
+
+	ips, err := resolvePublicHost(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+
+	dialer := &net.Dialer{}
+	for _, ip := range ips {
+		conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+		if err == nil {
+			return conn, nil
+		}
+	}
+	return nil, fmt.Errorf("failed to connect to %s", address)
+}
+
+// downloadThemeFromURL 从 URL 下载主题文件，并禁止访问内网/本机地址。
 func downloadThemeFromURL(rawURL string) ([]byte, error) {
-	// SSRF protection: block requests to private/internal IPs
 	parsedURL, err := url.Parse(rawURL)
 	if err != nil {
 		return nil, fmt.Errorf("invalid URL: %v", err)
@@ -477,22 +529,18 @@ func downloadThemeFromURL(rawURL string) ([]byte, error) {
 	if parsedURL.Scheme != "http" && parsedURL.Scheme != "https" {
 		return nil, fmt.Errorf("only http and https schemes are allowed")
 	}
-	if isPrivateIP(parsedURL.Hostname()) {
-		return nil, fmt.Errorf("requests to private/internal addresses are not allowed")
-	}
 
-	// 使用自定义 Client，在每次重定向时检查目标 IP 是否为内网地址，防止 SSRF 重定向绕过
 	client := &http.Client{
 		Timeout: 60 * time.Second,
+		Transport: &http.Transport{
+			DialContext: publicOnlyDialContext,
+		},
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 10 {
 				return fmt.Errorf("too many redirects")
 			}
 			if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
 				return fmt.Errorf("redirect to non-http(s) scheme is not allowed")
-			}
-			if isPrivateIP(req.URL.Hostname()) {
-				return fmt.Errorf("redirect to private/internal address is not allowed")
 			}
 			return nil
 		},
@@ -508,9 +556,12 @@ func downloadThemeFromURL(rawURL string) ([]byte, error) {
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("下载主题文件失败，HTTP状态码: %d", resp.StatusCode)
 	}
+	if resp.ContentLength > maxThemeZipBytes {
+		return nil, fmt.Errorf("主题文件不能超过 %dMB", maxThemeZipBytes>>20)
+	}
 
 	// 读取响应内容
-	data, err := io.ReadAll(resp.Body)
+	data, err := readThemeDataLimited(resp.Body)
 	if err != nil {
 		return nil, fmt.Errorf("读取主题文件内容失败: %v", err)
 	}

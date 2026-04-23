@@ -124,7 +124,6 @@ func InitGeoIp() error {
 		CurrentProvider = &EmptyProvider{}
 		return fmt.Errorf("unsupported GeoIP provider %q", conf[config.GeoIpProviderKey].(string))
 	}
-	return nil
 }
 
 func GetGeoInfo(ip net.IP) (*GeoInfo, error) {

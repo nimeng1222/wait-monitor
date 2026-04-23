@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -133,6 +134,27 @@ func TestTaskResultReturnsNotFoundWhenTaskResultRowMissing(t *testing.T) {
 
 	if w.Code != http.StatusNotFound {
 		t.Fatalf("expected 404 when task result row is missing, got %d: %s", w.Code, w.Body.String())
+	}
+}
+
+func TestTaskResultRejectsOversizedBody(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	router := gin.New()
+	router.Use(func(c *gin.Context) {
+		c.Set("client_uuid", "client-oversize")
+		c.Next()
+	})
+	router.POST("/api/clients/task/result", TaskResult)
+
+	oversized := `{"task_id":"task-oversize","result":"ok","exit_code":0,"finished_at":"` + time.Now().Format(time.RFC3339) + `","padding":"` + strings.Repeat("x", 1<<20) + `"}`
+	req, _ := http.NewRequest(http.MethodPost, "/api/clients/task/result", bytes.NewBufferString(oversized))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for oversized task result body, got %d: %s", w.Code, w.Body.String())
 	}
 }
 

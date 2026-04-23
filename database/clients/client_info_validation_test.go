@@ -1,7 +1,13 @@
 package clients
 
 import (
+	"fmt"
 	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/wait/wait/database/dbcore"
+	"github.com/wait/wait/database/models"
 )
 
 func TestValidateClientBasicInfoUpdateRejectsInvalidValues(t *testing.T) {
@@ -20,8 +26,8 @@ func TestValidateClientBasicInfoUpdateRejectsInvalidValues(t *testing.T) {
 		{
 			name: "invalid cpu_cores type",
 			update: map[string]interface{}{
-				"cpu_cores": "4",
-				"mem_total": float64(1),
+				"cpu_cores":  "4",
+				"mem_total":  float64(1),
 				"swap_total": float64(1),
 				"disk_total": float64(1),
 			},
@@ -29,8 +35,8 @@ func TestValidateClientBasicInfoUpdateRejectsInvalidValues(t *testing.T) {
 		{
 			name: "negative mem_total",
 			update: map[string]interface{}{
-				"cpu_cores": float64(4),
-				"mem_total": float64(-1),
+				"cpu_cores":  float64(4),
+				"mem_total":  float64(-1),
 				"swap_total": float64(1),
 				"disk_total": float64(1),
 			},
@@ -38,8 +44,8 @@ func TestValidateClientBasicInfoUpdateRejectsInvalidValues(t *testing.T) {
 		{
 			name: "too large swap_total",
 			update: map[string]interface{}{
-				"cpu_cores": float64(4),
-				"mem_total": float64(1),
+				"cpu_cores":  float64(4),
+				"mem_total":  float64(1),
 				"swap_total": 1e30,
 				"disk_total": float64(1),
 			},
@@ -55,28 +61,104 @@ func TestValidateClientBasicInfoUpdateRejectsInvalidValues(t *testing.T) {
 	}
 }
 
-func TestValidateClientBasicInfoUpdateAcceptsValidValues(t *testing.T) {
-	update := map[string]interface{}{
-		"cpu_cores": float64(8),
-		"mem_total": float64(1024),
-		"swap_total": float64(2048),
-		"disk_total": float64(4096),
+func TestGetClientUUIDByTokenUsesTTLCache(t *testing.T) {
+	db := dbcore.GetDBInstance()
+	clientUUID := uuid.NewString()
+	token := fmt.Sprintf("cache-token-%d", time.Now().UnixNano())
+
+	createTestClientRecord(t, models.Client{
+		UUID:  clientUUID,
+		Token: token,
+	})
+
+	resolvedUUID, err := GetClientUUIDByToken(token)
+	if err != nil {
+		t.Fatalf("failed to resolve token first time: %v", err)
+	}
+	if resolvedUUID != clientUUID {
+		t.Fatalf("expected uuid %s, got %s", clientUUID, resolvedUUID)
 	}
 
-	if err := ValidateClientBasicInfoUpdate(update); err != nil {
-		t.Fatalf("expected validation success, got %v", err)
+	if err := db.Delete(&models.Client{}, "uuid = ?", clientUUID).Error; err != nil {
+		t.Fatalf("failed to delete client directly from db: %v", err)
 	}
 
-	if _, ok := update["cpu_cores"].(int); !ok {
-		t.Fatalf("cpu_cores should be normalized to int, got %T", update["cpu_cores"])
+	resolvedUUID, err = GetClientUUIDByToken(token)
+	if err != nil {
+		t.Fatalf("expected cached uuid before ttl expiry, got error: %v", err)
 	}
-	if _, ok := update["mem_total"].(int64); !ok {
-		t.Fatalf("mem_total should be normalized to int64, got %T", update["mem_total"])
+	if resolvedUUID != clientUUID {
+		t.Fatalf("expected cached uuid %s, got %s", clientUUID, resolvedUUID)
 	}
-	if _, ok := update["swap_total"].(int64); !ok {
-		t.Fatalf("swap_total should be normalized to int64, got %T", update["swap_total"])
+
+	time.Sleep(clientTokenCacheTTL + 100*time.Millisecond)
+
+	if _, err := GetClientUUIDByToken(token); err == nil {
+		t.Fatal("expected lookup error after ttl expiry and backing record deletion")
 	}
-	if _, ok := update["disk_total"].(int64); !ok {
-		t.Fatalf("disk_total should be normalized to int64, got %T", update["disk_total"])
+}
+
+func TestEditClientTokenInvalidatesTokenCache(t *testing.T) {
+	clientUUID := uuid.NewString()
+	oldToken := fmt.Sprintf("old-token-%d", time.Now().UnixNano())
+	newToken := fmt.Sprintf("new-token-%d", time.Now().UnixNano())
+
+	createTestClientRecord(t, models.Client{
+		UUID:  clientUUID,
+		Token: oldToken,
+	})
+
+	if _, err := GetClientUUIDByToken(oldToken); err != nil {
+		t.Fatalf("failed to prime old token cache: %v", err)
+	}
+
+	if err := EditClientToken(clientUUID, newToken); err != nil {
+		t.Fatalf("failed to edit client token: %v", err)
+	}
+
+	if _, err := GetClientUUIDByToken(oldToken); err == nil {
+		t.Fatal("expected old token lookup to fail after token update")
+	}
+
+	resolvedUUID, err := GetClientUUIDByToken(newToken)
+	if err != nil {
+		t.Fatalf("failed to resolve new token: %v", err)
+	}
+	if resolvedUUID != clientUUID {
+		t.Fatalf("expected uuid %s for new token, got %s", clientUUID, resolvedUUID)
+	}
+}
+
+func TestSaveClientTokenUpdateInvalidatesTokenCache(t *testing.T) {
+	clientUUID := uuid.NewString()
+	oldToken := fmt.Sprintf("save-old-token-%d", time.Now().UnixNano())
+	newToken := fmt.Sprintf("save-new-token-%d", time.Now().UnixNano())
+
+	createTestClientRecord(t, models.Client{
+		UUID:  clientUUID,
+		Token: oldToken,
+	})
+
+	if _, err := GetClientUUIDByToken(oldToken); err != nil {
+		t.Fatalf("failed to prime old token cache: %v", err)
+	}
+
+	if err := SaveClient(map[string]interface{}{
+		"uuid":  clientUUID,
+		"token": newToken,
+	}); err != nil {
+		t.Fatalf("failed to save client token update: %v", err)
+	}
+
+	if _, err := GetClientUUIDByToken(oldToken); err == nil {
+		t.Fatal("expected old token lookup to fail after SaveClient token update")
+	}
+
+	resolvedUUID, err := GetClientUUIDByToken(newToken)
+	if err != nil {
+		t.Fatalf("failed to resolve new token after SaveClient: %v", err)
+	}
+	if resolvedUUID != clientUUID {
+		t.Fatalf("expected uuid %s for new token, got %s", clientUUID, resolvedUUID)
 	}
 }

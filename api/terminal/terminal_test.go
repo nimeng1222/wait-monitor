@@ -115,6 +115,28 @@ func TestBuildTerminalAuditMessagesIncludeClientUUID(t *testing.T) {
 	}
 }
 
+func TestRequestTerminalReturnsUnauthorizedWhenRequesterUUIDMissing(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	originalAllowed := terminalAccessAllowed
+	defer func() {
+		terminalAccessAllowed = originalAllowed
+	}()
+
+	terminalAccessAllowed = func() (bool, error) { return true, nil }
+
+	router := gin.New()
+	router.GET("/terminal/:uuid", RequestTerminal)
+
+	req, _ := http.NewRequest(http.MethodGet, "/terminal/client-1", nil)
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 response when requester uuid missing, got %d: %s", w.Code, w.Body.String())
+	}
+}
+
 func TestRequestTerminalReturnsForbiddenWhenDisabled(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
@@ -214,6 +236,21 @@ func TestRequestTerminalRejectsUnlistedCrossOrigin(t *testing.T) {
 
 	if w.Code == http.StatusSwitchingProtocols {
 		t.Fatalf("expected unlisted cross-origin terminal request to be rejected, got 101")
+	}
+}
+
+func TestEstablishConnectionReturnsUnauthorizedWhenClientUUIDMissing(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	router := gin.New()
+	router.GET("/api/clients/terminal", EstablishConnection)
+
+	req, _ := http.NewRequest(http.MethodGet, "/api/clients/terminal?id=session-1", nil)
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 when client_uuid is missing, got %d: %s", w.Code, w.Body.String())
 	}
 }
 

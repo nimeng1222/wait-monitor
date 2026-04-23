@@ -3,6 +3,7 @@ package terminal
 import (
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -21,7 +22,7 @@ var getAllowCors = func() bool {
 }
 
 var terminalAccessAllowed = func() (bool, error) {
-	return config.GetAs[bool](config.AllowTerminalAccessKey, true)
+	return config.GetAs[bool](config.AllowTerminalAccessKey, false)
 }
 
 func RequestTerminal(c *gin.Context) {
@@ -36,7 +37,12 @@ func RequestTerminal(c *gin.Context) {
 	}
 
 	uuid := c.Param("uuid")
-	user_uuid, _ := c.Get("uuid")
+	userUUIDValue, exists := c.Get("uuid")
+	userUUID, ok := userUUIDValue.(string)
+	if !exists || !ok || strings.TrimSpace(userUUID) == "" {
+		c.JSON(http.StatusUnauthorized, gin.H{"status": "error", "message": "Unauthorized"})
+		return
+	}
 	_, err = clients.GetClientByUUID(uuid)
 	if err != nil {
 		c.JSON(400, gin.H{
@@ -63,7 +69,7 @@ func RequestTerminal(c *gin.Context) {
 	// 新建一个终端连接
 	id := utils.GenerateRandomString(32)
 	session := &TerminalSession{
-		UserUUID:    user_uuid.(string),
+		UserUUID:    userUUID,
 		UUID:        uuid,
 		Browser:     conn,
 		Agent:       nil,
@@ -71,7 +77,7 @@ func RequestTerminal(c *gin.Context) {
 	}
 
 	StoreTerminalSession(id, session)
-	auditlog.Log(c.ClientIP(), user_uuid.(string), buildTerminalRequestAuditMessage(id, session.UUID), "terminal")
+	auditlog.Log(c.ClientIP(), userUUID, buildTerminalRequestAuditMessage(id, session.UUID), "terminal")
 	conn.SetCloseHandler(func(code int, text string) error {
 		logutil.Info("TERMINAL", "browser terminal connection closed",
 			slog.String("terminal_id", id),

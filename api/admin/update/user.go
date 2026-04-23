@@ -30,13 +30,16 @@ func UpdateUser(c *gin.Context) {
 		api.RespondError(c, 400, "Username must be at least 3 characters long")
 		return
 	}
-	if req.Password != nil && len(*req.Password) < 6 {
-		api.RespondError(c, 400, "Password must be at least 6 characters long")
+	if req.Password != nil && len(*req.Password) < accounts.MinPasswordLength {
+		api.RespondError(c, 400, "Password must be at least 8 characters long")
 		return
 	}
 	if req.Password != nil {
-		actorUUID, _ := c.Get("uuid")
-		actor, _ := actorUUID.(string)
+		actor := api.RequesterUUIDFromContext(c)
+		if actor == "" {
+			api.RespondError(c, http.StatusUnauthorized, "Unauthorized")
+			return
+		}
 		if actor == req.Uuid {
 			user, err := accounts.GetUserByUUID(req.Uuid)
 			if err != nil {
@@ -57,7 +60,11 @@ func UpdateUser(c *gin.Context) {
 		api.RespondError(c, 500, "Failed to update user: "+err.Error())
 		return
 	}
-	uuid, _ := c.Get("uuid")
-	auditlog.Log(c.ClientIP(), uuid.(string), "User updated", "warn")
+	requesterUUID := api.RequesterUUIDFromContext(c)
+	if requesterUUID == "" {
+		api.RespondError(c, http.StatusUnauthorized, "Unauthorized")
+		return
+	}
+	auditlog.Log(c.ClientIP(), requesterUUID, "User updated", "warn")
 	api.RespondSuccess(c, gin.H{"uuid": req.Uuid})
 }

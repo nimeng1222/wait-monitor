@@ -6,19 +6,14 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/wait/wait/api"
 	"github.com/wait/wait/database/models"
 	"github.com/wait/wait/database/tasks"
 )
 
 func TaskResult(c *gin.Context) {
-	// 使用 IdentityMiddleware 已注入的 client_uuid，不再读取 query token
-	clientUUID, exists := c.Get("client_uuid")
-	if !exists {
-		c.JSON(http.StatusUnauthorized, gin.H{"status": "error", "message": "Unauthorized: missing client identity"})
-		return
-	}
-	clientId, ok := clientUUID.(string)
-	if !ok || clientId == "" {
+	clientId := api.ClientUUIDFromContext(c)
+	if clientId == "" {
 		c.JSON(http.StatusUnauthorized, gin.H{"status": "error", "message": "Unauthorized: invalid client identity"})
 		return
 	}
@@ -29,6 +24,7 @@ func TaskResult(c *gin.Context) {
 		ExitCode   int       `json:"exit_code"`
 		FinishedAt time.Time `json:"finished_at" binding:"required"`
 	}
+	api.ApplyRequestBodyLimit(c, 1<<20)
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(400, gin.H{"status": "error", "message": "Invalid request"})
 		return

@@ -38,8 +38,12 @@ func AddSubscription(c *gin.Context) {
 		return
 	}
 
-	userUUID, _ := c.Get("uuid")
-	auditlog.Log(c.ClientIP(), userUUID.(string), "create subscription:"+req.SubscriptionName, "info")
+	requesterUUID := api.RequesterUUIDFromContext(c)
+	if requesterUUID == "" {
+		api.RespondError(c, http.StatusUnauthorized, "Unauthorized")
+		return
+	}
+	auditlog.Log(c.ClientIP(), requesterUUID, "create subscription:"+req.SubscriptionName, "info")
 	api.RespondSuccess(c, gin.H{"id": id})
 }
 
@@ -77,8 +81,12 @@ func EditSubscription(c *gin.Context) {
 		return
 	}
 
-	userUUID, _ := c.Get("uuid")
-	auditlog.Log(c.ClientIP(), userUUID.(string), "edit subscription id:"+idStr, "info")
+	requesterUUID := api.RequesterUUIDFromContext(c)
+	if requesterUUID == "" {
+		api.RespondError(c, http.StatusUnauthorized, "Unauthorized")
+		return
+	}
+	auditlog.Log(c.ClientIP(), requesterUUID, "edit subscription id:"+idStr, "info")
 	api.RespondSuccess(c, nil)
 }
 
@@ -96,8 +104,12 @@ func RemoveSubscription(c *gin.Context) {
 		return
 	}
 
-	userUUID, _ := c.Get("uuid")
-	auditlog.Log(c.ClientIP(), userUUID.(string), "delete subscription id:"+idStr, "warn")
+	requesterUUID := api.RequesterUUIDFromContext(c)
+	if requesterUUID == "" {
+		api.RespondError(c, http.StatusUnauthorized, "Unauthorized")
+		return
+	}
+	auditlog.Log(c.ClientIP(), requesterUUID, "delete subscription id:"+idStr, "warn")
 	api.RespondSuccess(c, nil)
 }
 

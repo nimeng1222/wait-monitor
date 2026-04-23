@@ -14,10 +14,11 @@ var (
 
 func RegisterMessageSender(constructor MessageSenderConstructor) {
 	sender := constructor()
-	senderConstructor[sender.GetName()] = constructor
 	if sender == nil {
-		panic("Message sender constructor returned nil")
+		log.Println("Message sender constructor returned nil, skipping registration")
+		return
 	}
+	senderConstructor[sender.GetName()] = constructor
 	if _, exists := senders[sender.GetName()]; exists {
 		log.Println("Message sender already registered: " + sender.GetName())
 	}

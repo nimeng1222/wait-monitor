@@ -14,10 +14,11 @@ var (
 
 func RegisterOidcProvider(constructor OidcConstructor) {
 	provider := constructor()
-	providerConstructor[provider.GetName()] = constructor
 	if provider == nil {
-		panic("OIDC provider constructor returned nil")
+		log.Println("OIDC provider constructor returned nil, skipping registration")
+		return
 	}
+	providerConstructor[provider.GetName()] = constructor
 	if _, exists := providers[provider.GetName()]; exists {
 		log.Println("OIDC provider already registered: " + provider.GetName())
 	}

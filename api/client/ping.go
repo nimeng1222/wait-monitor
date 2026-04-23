@@ -5,15 +5,15 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/wait/wait/api"
 	"github.com/wait/wait/database/models"
 	"github.com/wait/wait/database/tasks"
 )
 
 func GetPingTasks(c *gin.Context) {
-	uuid, _ := c.Get("client_uuid")
-	clientUUID, _ := uuid.(string)
+	clientUUID := api.ClientUUIDFromContext(c)
 	if clientUUID == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "client_uuid not found"})
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "Unauthorized"})
 		return
 	}
 
@@ -22,10 +22,9 @@ func GetPingTasks(c *gin.Context) {
 }
 
 func UploadPingResult(c *gin.Context) {
-	uuid, _ := c.Get("client_uuid")
-	clientUUID, _ := uuid.(string)
+	clientUUID := api.ClientUUIDFromContext(c)
 	if clientUUID == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "client_uuid not found"})
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "Unauthorized"})
 		return
 	}
 
@@ -35,6 +34,7 @@ func UploadPingResult(c *gin.Context) {
 		PingType   string    `json:"ping_type"`
 		FinishedAt time.Time `json:"finished_at" binding:"required"`
 	}
+	api.ApplyRequestBodyLimit(c, 1<<20)
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request: " + err.Error()})
 		return

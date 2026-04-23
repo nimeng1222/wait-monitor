@@ -1,8 +1,11 @@
 package clipboard
 
 import (
+	"fmt"
 	"net/http"
+	"sort"
 	"strconv"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/wait/wait/api"
@@ -10,6 +13,27 @@ import (
 	clipboardDB "github.com/wait/wait/database/clipboard"
 	"github.com/wait/wait/database/models"
 )
+
+var editableClipboardFields = map[string]struct{}{
+	"text":   {},
+	"name":   {},
+	"weight": {},
+	"remark": {},
+}
+
+func filterEditableClipboardFields(fields map[string]interface{}) (map[string]interface{}, []string) {
+	updates := make(map[string]interface{}, len(fields))
+	unsupported := make([]string, 0)
+	for key, value := range fields {
+		if _, ok := editableClipboardFields[key]; !ok {
+			unsupported = append(unsupported, key)
+			continue
+		}
+		updates[key] = value
+	}
+	sort.Strings(unsupported)
+	return updates, unsupported
+}
 
 // GetClipboard retrieves a clipboard entry by ID
 func GetClipboard(c *gin.Context) {
@@ -48,8 +72,12 @@ func CreateClipboard(c *gin.Context) {
 		api.RespondError(c, http.StatusInternalServerError, "Failed to create clipboard: "+err.Error())
 		return
 	}
-	userUUID, _ := c.Get("uuid")
-	auditlog.Log(c.ClientIP(), userUUID.(string), "create clipboard:"+strconv.Itoa(req.Id), "info")
+	requesterUUID := api.RequesterUUIDFromContext(c)
+	if requesterUUID == "" {
+		api.RespondError(c, http.StatusUnauthorized, "Unauthorized")
+		return
+	}
+	auditlog.Log(c.ClientIP(), requesterUUID, "create clipboard:"+strconv.Itoa(req.Id), "info")
 	api.RespondSuccess(c, req)
 }
 
@@ -66,12 +94,25 @@ func UpdateClipboard(c *gin.Context) {
 		api.RespondError(c, http.StatusBadRequest, "Invalid request: "+err.Error())
 		return
 	}
-	if err := clipboardDB.UpdateClipboardFields(id, fields); err != nil {
+	updates, unsupported := filterEditableClipboardFields(fields)
+	if len(unsupported) > 0 {
+		api.RespondError(c, http.StatusBadRequest, fmt.Sprintf("Unsupported clipboard fields: %s", strings.Join(unsupported, ", ")))
+		return
+	}
+	if len(updates) == 0 {
+		api.RespondError(c, http.StatusBadRequest, "No editable clipboard fields provided")
+		return
+	}
+	if err := clipboardDB.UpdateClipboardFields(id, updates); err != nil {
 		api.RespondError(c, http.StatusInternalServerError, "Failed to update clipboard: "+err.Error())
 		return
 	}
-	userUUID, _ := c.Get("uuid")
-	auditlog.Log(c.ClientIP(), userUUID.(string), "update clipboard:"+strconv.Itoa(id), "info")
+	requesterUUID := api.RequesterUUIDFromContext(c)
+	if requesterUUID == "" {
+		api.RespondError(c, http.StatusUnauthorized, "Unauthorized")
+		return
+	}
+	auditlog.Log(c.ClientIP(), requesterUUID, "update clipboard:"+strconv.Itoa(id), "info")
 	api.RespondSuccess(c, nil)
 }
 
@@ -87,8 +128,12 @@ func DeleteClipboard(c *gin.Context) {
 		api.RespondError(c, http.StatusInternalServerError, "Failed to delete clipboard: "+err.Error())
 		return
 	}
-	userUUID, _ := c.Get("uuid")
-	auditlog.Log(c.ClientIP(), userUUID.(string), "delete clipboard:"+strconv.Itoa(id), "warn")
+	requesterUUID := api.RequesterUUIDFromContext(c)
+	if requesterUUID == "" {
+		api.RespondError(c, http.StatusUnauthorized, "Unauthorized")
+		return
+	}
+	auditlog.Log(c.ClientIP(), requesterUUID, "delete clipboard:"+strconv.Itoa(id), "warn")
 	api.RespondSuccess(c, nil)
 }
 
@@ -109,7 +154,11 @@ func BatchDeleteClipboard(c *gin.Context) {
 		api.RespondError(c, http.StatusInternalServerError, "Failed to batch delete clipboard: "+err.Error())
 		return
 	}
-	userUUID, _ := c.Get("uuid")
-	auditlog.Log(c.ClientIP(), userUUID.(string), "batch delete clipboard: "+strconv.Itoa(len(req.IDs))+" items", "warn")
+	requesterUUID := api.RequesterUUIDFromContext(c)
+	if requesterUUID == "" {
+		api.RespondError(c, http.StatusUnauthorized, "Unauthorized")
+		return
+	}
+	auditlog.Log(c.ClientIP(), requesterUUID, "batch delete clipboard: "+strconv.Itoa(len(req.IDs))+" items", "warn")
 	api.RespondSuccess(c, nil)
 }
