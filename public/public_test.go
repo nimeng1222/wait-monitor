@@ -162,6 +162,49 @@ func TestStaticEscapesTitleAndDescription(t *testing.T) {
 	}
 }
 
+func TestStaticDropsUnsafeCustomInjection(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	if _, err := dbcore.GetDB(); err != nil {
+		t.Fatalf("failed to initialize test db: %v", err)
+	}
+
+	restoreKeys := map[string]any{}
+	for _, key := range []string{config.CustomHeadKey, config.CustomBodyKey} {
+		value, _ := config.GetAs[string](key, "")
+		restoreKeys[key] = value
+	}
+	defer func() {
+		_ = config.SetMany(restoreKeys)
+	}()
+
+	if err := config.SetMany(map[string]any{
+		config.CustomHeadKey: `<script>alert(1)</script>`,
+		config.CustomBodyKey: `<img src="https://example.com/x.png" />`,
+	}); err != nil {
+		t.Fatalf("failed to seed custom injection config: %v", err)
+	}
+
+	router := gin.New()
+	group := router.Group("/")
+	Static(group, router.NoRoute)
+
+	req, _ := http.NewRequest(http.MethodGet, "/", nil)
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected spa index response, got %d", w.Code)
+	}
+
+	body := w.Body.String()
+	if strings.Contains(body, `<script>alert(1)</script>`) {
+		t.Fatalf("expected unsafe custom_head to be dropped, got %q", body)
+	}
+	if strings.Contains(body, `https://example.com/x.png`) {
+		t.Fatalf("expected unsafe custom_body to be dropped, got %q", body)
+	}
+}
+
 func TestStaticReturnsServerErrorWhenEmbeddedAssetsMissing(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 

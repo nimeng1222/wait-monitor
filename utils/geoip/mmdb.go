@@ -10,8 +10,8 @@ import (
 	"path/filepath" // 新增导入，用于处理文件路径
 	"sync"
 
-	"github.com/wait/wait/database/auditlog"
 	"github.com/oschwald/maxminddb-golang"
+	"github.com/wait/wait/database/auditlog"
 )
 
 // GeoIpUrl 是 MaxMind 数据库的下载地址。
@@ -54,7 +54,7 @@ func NewMaxMindGeoIPService() (*MaxMindGeoIPService, error) {
 	}
 
 	// 确保数据目录存在
-	if err := os.MkdirAll(filepath.Dir(dbFilePath), os.ModePerm); err != nil {
+	if err := os.MkdirAll(filepath.Dir(dbFilePath), 0o700); err != nil {
 		auditlog.Log("", "", "Failed to create data directory for MaxMind database: "+err.Error(), "error")
 		return nil, fmt.Errorf("failed to create data directory for MaxMind database: %w", err)
 	}
@@ -145,11 +145,11 @@ func (s *MaxMindGeoIPService) UpdateDatabase() error {
 	}
 
 	// 确保数据目录存在（NewMaxMindGeoIPService 已处理，但这里再次确保以防直接调用）
-	if err := os.MkdirAll(filepath.Dir(s.dbFilePath), os.ModePerm); err != nil {
+	if err := os.MkdirAll(filepath.Dir(s.dbFilePath), 0o700); err != nil {
 		return fmt.Errorf("failed to create data directory for MaxMind database update: %w", err)
 	}
 
-	out, err := os.Create(s.dbFilePath) // 创建或覆盖本地数据库文件
+	out, err := os.OpenFile(s.dbFilePath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600) // 创建或覆盖本地数据库文件
 	if err != nil {
 		return fmt.Errorf("failed to create MaxMind database file at %s: %w", s.dbFilePath, err)
 	}

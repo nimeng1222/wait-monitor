@@ -38,20 +38,6 @@ func TestEditClientRejectsUnsupportedFields(t *testing.T) {
 	}
 }
 
-func TestBuildUninstallScriptUsesWindowsShell(t *testing.T) {
-	script := buildUninstallScript("Windows Server 2022")
-	if !strings.Contains(script, "sc.exe delete wait-agent") {
-		t.Fatalf("expected windows uninstall script, got %q", script)
-	}
-}
-
-func TestBuildUninstallScriptUsesShellScript(t *testing.T) {
-	script := buildUninstallScript("Ubuntu 24.04")
-	if !strings.Contains(script, "systemctl stop wait-agent") {
-		t.Fatalf("expected shell uninstall script, got %q", script)
-	}
-}
-
 func TestListClientsOmitsTokenFromResponse(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
@@ -262,8 +248,8 @@ func TestForceRemoveCreatesExecTaskAfterHighRiskConfirmation(t *testing.T) {
 	if len(okWriter.writes) != 1 {
 		t.Fatalf("expected uninstall payload to be dispatched once, got %d", len(okWriter.writes))
 	}
-	if !strings.Contains(createdTask.command, "wait-agent") {
-		t.Fatalf("expected uninstall script to be dispatched, got %q", createdTask.command)
+	if createdTask.command != execActionUninstallAgent {
+		t.Fatalf("expected uninstall action to be dispatched, got %q", createdTask.command)
 	}
 	if !strings.Contains(auditMessage, "task_id=task-uninstall-1") {
 		t.Fatalf("expected uninstall to emit exec audit message, got %q", auditMessage)

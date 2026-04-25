@@ -74,6 +74,9 @@ func validateSettingsUpdate(cfg map[string]interface{}) error {
 		if len(value) > maxCustomInjectionLength {
 			return fmt.Errorf("%s exceeds %d bytes", key, maxCustomInjectionLength)
 		}
+		if err := config.ValidateCustomHTML(value); err != nil {
+			return fmt.Errorf("%s %w", key, err)
+		}
 	}
 	return nil
 }

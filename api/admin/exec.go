@@ -20,7 +20,7 @@ import (
 )
 
 const (
-	maxExecCommandBytes        = 64 * 1024
+	maxExecActionBytes         = 128
 	maxExecReasonBytes         = 512
 	maxExecConfirmPhraseBytes  = 128
 	execCommandPreviewLimit    = 96
@@ -30,6 +30,10 @@ const (
 	execRiskLevelNormal        = "normal"
 	execRiskLevelHigh          = "high"
 	execHighRiskConfirmPhrase  = "EXECUTE HIGH RISK"
+	execActionSystemInfo       = "system_info"
+	execActionProcessList      = "process_list"
+	execActionNetworkStatus    = "network_status"
+	execActionUninstallAgent   = "uninstall_wait_agent"
 )
 
 var (
@@ -41,8 +45,19 @@ type execMessageWriter interface {
 	WriteMessage(messageType int, data []byte) error
 }
 
+type execTaskPayload struct {
+	Action string   `json:"action"`
+	Args   []string `json:"args,omitempty"`
+}
+
+type execActionSpec struct {
+	Action    string
+	RiskLevel string
+}
+
 type execDispatchRequest struct {
 	Command       string
+	Payload       execTaskPayload
 	Clients       []string
 	Reason        string
 	RiskLevel     string
@@ -75,36 +90,37 @@ var (
 		}
 		return writers
 	}
+	execSupportedActions = map[string]execActionSpec{
+		execActionSystemInfo: {
+			Action:    execActionSystemInfo,
+			RiskLevel: execRiskLevelNormal,
+		},
+		execActionProcessList: {
+			Action:    execActionProcessList,
+			RiskLevel: execRiskLevelNormal,
+		},
+		execActionNetworkStatus: {
+			Action:    execActionNetworkStatus,
+			RiskLevel: execRiskLevelNormal,
+		},
+		execActionUninstallAgent: {
+			Action:    execActionUninstallAgent,
+			RiskLevel: execRiskLevelHigh,
+		},
+	}
 )
 
-var execHighRiskPatterns = []string{
-	"rm -rf",
-	"rm -fr",
-	"rm -rf /",
-	"rm -fr /",
-	"mkfs",
-	"fdisk ",
-	"parted ",
-	"wipefs",
-	"dd if=",
-	"shutdown",
-	"reboot",
-	"poweroff",
-	"halt",
-	"init 0",
-	"init 6",
-	"systemctl reboot",
-	"systemctl poweroff",
-	":(){",
-}
-
-func normalizeExecRequest(command string, clients []string) (string, []string, error) {
-	normalizedCommand := strings.TrimSpace(command)
-	if normalizedCommand == "" {
-		return "", nil, fmt.Errorf("command is required")
+func normalizeExecRequest(action string, clients []string) (execActionSpec, []string, error) {
+	normalizedAction := strings.ToLower(strings.TrimSpace(action))
+	if normalizedAction == "" {
+		return execActionSpec{}, nil, fmt.Errorf("action is required")
 	}
-	if len([]byte(normalizedCommand)) > maxExecCommandBytes {
-		return "", nil, fmt.Errorf("command exceeds %d bytes", maxExecCommandBytes)
+	if len([]byte(normalizedAction)) > maxExecActionBytes {
+		return execActionSpec{}, nil, fmt.Errorf("action exceeds %d bytes", maxExecActionBytes)
+	}
+	actionSpec, ok := execSupportedActions[normalizedAction]
+	if !ok || actionSpec.Action == execActionUninstallAgent {
+		return execActionSpec{}, nil, fmt.Errorf("unsupported exec action %q", normalizedAction)
 	}
 
 	seen := make(map[string]struct{}, len(clients))
@@ -121,10 +137,10 @@ func normalizeExecRequest(command string, clients []string) (string, []string, e
 		normalizedClients = append(normalizedClients, client)
 	}
 	if len(normalizedClients) == 0 {
-		return "", nil, fmt.Errorf("at least one client is required")
+		return execActionSpec{}, nil, fmt.Errorf("at least one client is required")
 	}
 
-	return normalizedCommand, normalizedClients, nil
+	return actionSpec, normalizedClients, nil
 }
 
 func normalizeExecReason(reason string) (string, error) {
@@ -141,27 +157,6 @@ func normalizeExecConfirmPhrase(confirmPhrase string) (string, error) {
 		return "", fmt.Errorf("confirm phrase exceeds %d bytes", maxExecConfirmPhraseBytes)
 	}
 	return normalizedConfirmPhrase, nil
-}
-
-func normalizeExecCommandForMatching(command string) string {
-	return strings.ToLower(strings.Join(strings.Fields(strings.TrimSpace(command)), " "))
-}
-
-func classifyExecCommand(command string) string {
-	normalizedCommand := normalizeExecCommandForMatching(command)
-	if normalizedCommand == "" {
-		return execRiskLevelNormal
-	}
-	if (strings.Contains(normalizedCommand, "curl ") || strings.Contains(normalizedCommand, "wget ")) &&
-		(strings.Contains(normalizedCommand, "| sh") || strings.Contains(normalizedCommand, "| bash")) {
-		return execRiskLevelHigh
-	}
-	for _, pattern := range execHighRiskPatterns {
-		if strings.Contains(normalizedCommand, pattern) {
-			return execRiskLevelHigh
-		}
-	}
-	return execRiskLevelNormal
 }
 
 func buildExecConfirmPhrase(clientCount int) string {
@@ -186,14 +181,6 @@ func validateExecApprovalForRisk(riskLevel, reason string, confirmHighRisk bool,
 		return fmt.Errorf("high-risk command requires confirmation phrase %q", requiredPhrase)
 	}
 	return nil
-}
-
-func validateExecApproval(command, reason string, confirmHighRisk bool, confirmPhrase string, clientCount int) (string, error) {
-	riskLevel := classifyExecCommand(command)
-	if err := validateExecApprovalForRisk(riskLevel, reason, confirmHighRisk, confirmPhrase, clientCount); err != nil {
-		return "", err
-	}
-	return riskLevel, nil
 }
 
 func summarizeExecCommand(command string) string {
@@ -279,12 +266,14 @@ func dispatchExecTask(req execDispatchRequest) (*execDispatchResult, error) {
 	failedClients := make([]string, 0)
 	for _, uuid := range onlineClients {
 		var send struct {
-			Message string `json:"message"`
-			Command string `json:"command"`
-			TaskId  string `json:"task_id"`
+			Message string   `json:"message"`
+			Action  string   `json:"action"`
+			Args    []string `json:"args,omitempty"`
+			TaskId  string   `json:"task_id"`
 		}
 		send.Message = "exec"
-		send.Command = req.Command
+		send.Action = req.Payload.Action
+		send.Args = req.Payload.Args
 		send.TaskId = taskID
 
 		payload, _ := json.Marshal(send)
@@ -322,9 +311,6 @@ func dispatchExecTask(req execDispatchRequest) (*execDispatchResult, error) {
 	}, nil
 }
 
-// 接受数据类型：
-// - command: string
-// - clients: []string (客户端 UUID 列表)
 func Exec(c *gin.Context) {
 	allowed, err := execAllowed()
 	if err != nil {
@@ -337,40 +323,27 @@ func Exec(c *gin.Context) {
 	}
 
 	var req struct {
-		Command         string   `json:"command" binding:"required"`
-		Clients         []string `json:"clients" binding:"required"`
-		Reason          string   `json:"reason"`
-		ConfirmHighRisk bool     `json:"confirm_high_risk"`
-		ConfirmPhrase   string   `json:"confirm_phrase"`
+		Action  string   `json:"action" binding:"required"`
+		Clients []string `json:"clients" binding:"required"`
+		Reason  string   `json:"reason"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		api.RespondError(c, 400, "Invalid or missing request body: "+err.Error())
 		return
 	}
-	normalizedCommand, normalizedClients, err := normalizeExecRequest(req.Command, req.Clients)
+	actionSpec, normalizedClients, err := normalizeExecRequest(req.Action, req.Clients)
 	if err != nil {
 		api.RespondError(c, 400, "Invalid request body: "+err.Error())
 		return
 	}
-	req.Command = normalizedCommand
 	req.Clients = normalizedClients
+
 	normalizedReason, err := normalizeExecReason(req.Reason)
 	if err != nil {
 		api.RespondError(c, 400, "Invalid request body: "+err.Error())
 		return
 	}
 	req.Reason = normalizedReason
-	normalizedConfirmPhrase, err := normalizeExecConfirmPhrase(req.ConfirmPhrase)
-	if err != nil {
-		api.RespondError(c, 400, "Invalid request body: "+err.Error())
-		return
-	}
-	req.ConfirmPhrase = normalizedConfirmPhrase
-	riskLevel, err := validateExecApproval(req.Command, req.Reason, req.ConfirmHighRisk, req.ConfirmPhrase, len(req.Clients))
-	if err != nil {
-		api.RespondError(c, 400, "Invalid request body: "+err.Error())
-		return
-	}
 	requesterUUIDStr := api.RequesterUUIDFromContext(c)
 	if requesterUUIDStr == "" {
 		execAudit(c.ClientIP(), "", "exec request rejected: missing requester identity", "warn")
@@ -378,10 +351,11 @@ func Exec(c *gin.Context) {
 		return
 	}
 	dispatchResult, err := dispatchExecTask(execDispatchRequest{
-		Command:       req.Command,
+		Command:       actionSpec.Action,
+		Payload:       execTaskPayload{Action: actionSpec.Action},
 		Clients:       req.Clients,
 		Reason:        req.Reason,
-		RiskLevel:     riskLevel,
+		RiskLevel:     actionSpec.RiskLevel,
 		RequesterUUID: requesterUUIDStr,
 		RequestIP:     c.ClientIP(),
 	})
@@ -396,6 +370,7 @@ func Exec(c *gin.Context) {
 
 	response := gin.H{
 		"task_id":         dispatchResult.TaskID,
+		"action":          actionSpec.Action,
 		"clients":         dispatchResult.DispatchedClients,
 		"offline_clients": dispatchResult.OfflineClients,
 		"risk_level":      dispatchResult.RiskLevel,
@@ -411,12 +386,3 @@ func Exec(c *gin.Context) {
 	}
 	api.RespondSuccess(c, response)
 }
-
-// func contain(clients []string, uuid string) bool {
-// 	for _, client := range clients {
-// 		if client == uuid {
-// 			return true
-// 		}
-// 	}
-// 	return false
-// }

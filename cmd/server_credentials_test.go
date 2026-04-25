@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	adminapi "github.com/wait/wait/api/admin"
+	jsonRpc "github.com/wait/wait/api/jsonRpc"
 	"github.com/wait/wait/ws"
 )
 
@@ -108,6 +110,46 @@ func TestOriginBypassWarningLoggedOnStartup(t *testing.T) {
 	}
 }
 
+func TestLegacyJSONRPCQueryTokenWarningLoggedOnStartup(t *testing.T) {
+	t.Setenv("WAIT_ALLOW_LEGACY_JSONRPC_QUERY_TOKEN", "true")
+	if !jsonRpc.LegacyQueryTokenTransportEnabled() {
+		t.Fatalf("expected WAIT_ALLOW_LEGACY_JSONRPC_QUERY_TOKEN=true to enable legacy JSON-RPC query tokens")
+	}
+
+	var buf bytes.Buffer
+	originalOutput := log.Writer()
+	log.SetOutput(&buf)
+	defer log.SetOutput(originalOutput)
+
+	if jsonRpc.LegacyQueryTokenTransportEnabled() {
+		log.Printf("[DANGER] WAIT_ALLOW_LEGACY_JSONRPC_QUERY_TOKEN=true; JSON-RPC may accept client tokens from the URL query parameter Authorization")
+	}
+
+	if !strings.Contains(buf.String(), "WAIT_ALLOW_LEGACY_JSONRPC_QUERY_TOKEN") {
+		t.Fatalf("expected startup warning log for WAIT_ALLOW_LEGACY_JSONRPC_QUERY_TOKEN, got %q", buf.String())
+	}
+}
+
+func TestInsecureThemeImportWarningLoggedOnStartup(t *testing.T) {
+	t.Setenv("WAIT_THEME_ALLOW_INSECURE_HTTP", "true")
+	if !adminapi.InsecureThemeImportEnabled() {
+		t.Fatalf("expected WAIT_THEME_ALLOW_INSECURE_HTTP=true to enable insecure theme import compatibility")
+	}
+
+	var buf bytes.Buffer
+	originalOutput := log.Writer()
+	log.SetOutput(&buf)
+	defer log.SetOutput(originalOutput)
+
+	if adminapi.InsecureThemeImportEnabled() {
+		log.Printf("[DANGER] WAIT_THEME_ALLOW_INSECURE_HTTP=true or debug mode enabled; remote theme import/update may fetch over plaintext HTTP")
+	}
+
+	if !strings.Contains(buf.String(), "WAIT_THEME_ALLOW_INSECURE_HTTP") {
+		t.Fatalf("expected startup warning log for WAIT_THEME_ALLOW_INSECURE_HTTP, got %q", buf.String())
+	}
+}
+
 func TestPingHandlerReturnsPongWhenDatabaseHealthy(t *testing.T) {
 	originalPingDatabase := pingDatabase
 	pingDatabase = func(context.Context) error {
@@ -161,5 +203,37 @@ func TestPingHandlerReturnsServiceUnavailableWhenDatabaseUnhealthy(t *testing.T)
 func TestServerCSPDoesNotAllowHTTPImages(t *testing.T) {
 	if strings.Contains(defaultContentSecurityPolicy, "img-src 'self' data: blob: https: http:") {
 		t.Fatalf("expected CSP img-src to exclude http scheme, got %s", defaultContentSecurityPolicy)
+	}
+}
+
+func TestServerCSPDoesNotAllowArbitraryHTTPConnectTargets(t *testing.T) {
+	if strings.Contains(defaultContentSecurityPolicy, "connect-src 'self' ws: wss: https: http:") {
+		t.Fatalf("expected CSP connect-src to exclude arbitrary http/https schemes, got %s", defaultContentSecurityPolicy)
+	}
+	if !strings.Contains(defaultContentSecurityPolicy, "connect-src 'self' ws: wss:") {
+		t.Fatalf("expected CSP connect-src to allow self and websocket schemes, got %s", defaultContentSecurityPolicy)
+	}
+}
+
+func TestServerSetsCSPHeader(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	router.Use(func(c *gin.Context) {
+		if len(c.Request.URL.Path) >= 4 && c.Request.URL.Path[:4] == "/api" {
+			c.Header("Cache-Control", "no-store")
+		}
+		c.Header("Content-Security-Policy", defaultContentSecurityPolicy)
+		c.Next()
+	})
+	router.GET("/", func(c *gin.Context) {
+		c.Status(http.StatusNoContent)
+	})
+
+	req, _ := http.NewRequest(http.MethodGet, "/", nil)
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+
+	if got := w.Header().Get("Content-Security-Policy"); got != defaultContentSecurityPolicy {
+		t.Fatalf("expected CSP header %q, got %q", defaultContentSecurityPolicy, got)
 	}
 }

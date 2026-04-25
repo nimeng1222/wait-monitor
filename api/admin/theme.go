@@ -23,7 +23,18 @@ import (
 	"github.com/wait/wait/public"
 )
 
-const maxThemeZipBytes int64 = 100 << 20
+const (
+	maxThemeZipBytes       int64 = 100 << 20
+	insecureThemeImportEnv       = "WAIT_THEME_ALLOW_INSECURE_HTTP"
+)
+
+var allowInsecureThemeImport = func() bool {
+	return strings.EqualFold(os.Getenv(insecureThemeImportEnv), "true") || gin.Mode() == gin.DebugMode
+}
+
+func InsecureThemeImportEnabled() bool {
+	return allowInsecureThemeImport()
+}
 
 func readThemeDataLimited(reader io.Reader) ([]byte, error) {
 	data, err := io.ReadAll(io.LimitReader(reader, maxThemeZipBytes+1))
@@ -464,6 +475,34 @@ func isValidThemeShort(short string) bool {
 	return true
 }
 
+func validateThemeRemoteURL(rawURL string) (*url.URL, error) {
+	parsedURL, err := url.Parse(rawURL)
+	if err != nil {
+		return nil, fmt.Errorf("invalid URL: %v", err)
+	}
+	switch parsedURL.Scheme {
+	case "https":
+		return parsedURL, nil
+	case "http":
+		if allowInsecureThemeImport() {
+			return parsedURL, nil
+		}
+		return nil, fmt.Errorf("only https theme URLs are allowed; set %s=true only for local development", insecureThemeImportEnv)
+	default:
+		return nil, fmt.Errorf("only https theme URLs are allowed")
+	}
+}
+
+func resolveThemeDownloadURL(rawURL string) (string, error) {
+	if _, err := validateThemeRemoteURL(rawURL); err != nil {
+		return "", err
+	}
+	if isGitHub, owner, repo := isGitHubRepoURL(rawURL); isGitHub {
+		return getGitHubReleaseDownloadURL(owner, repo)
+	}
+	return rawURL, nil
+}
+
 func isForbiddenRemoteIP(ip net.IP) bool {
 	return ip == nil ||
 		ip.IsUnspecified() ||
@@ -522,12 +561,9 @@ func publicOnlyDialContext(ctx context.Context, network, address string) (net.Co
 
 // downloadThemeFromURL 从 URL 下载主题文件，并禁止访问内网/本机地址。
 func downloadThemeFromURL(rawURL string) ([]byte, error) {
-	parsedURL, err := url.Parse(rawURL)
+	parsedURL, err := validateThemeRemoteURL(rawURL)
 	if err != nil {
-		return nil, fmt.Errorf("invalid URL: %v", err)
-	}
-	if parsedURL.Scheme != "http" && parsedURL.Scheme != "https" {
-		return nil, fmt.Errorf("only http and https schemes are allowed")
+		return nil, err
 	}
 
 	client := &http.Client{
@@ -539,14 +575,14 @@ func downloadThemeFromURL(rawURL string) ([]byte, error) {
 			if len(via) >= 10 {
 				return fmt.Errorf("too many redirects")
 			}
-			if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
-				return fmt.Errorf("redirect to non-http(s) scheme is not allowed")
+			if _, err := validateThemeRemoteURL(req.URL.String()); err != nil {
+				return err
 			}
 			return nil
 		},
 	}
 
-	resp, err := client.Get(rawURL)
+	resp, err := client.Get(parsedURL.String())
 	if err != nil {
 		return nil, fmt.Errorf("下载主题文件失败: %v", err)
 	}
@@ -723,27 +759,20 @@ func UpdateTheme(c *gin.Context) {
 	if themeInfo.URL != "" {
 		// 检查原始URL是否是GitHub仓库地址
 		// 例如: https://github.com/owner/repo
-		isGitHub, owner, repo := isGitHubRepoURL(themeInfo.URL)
+		isGitHub, _, _ := isGitHubRepoURL(themeInfo.URL)
 		if isGitHub {
 			// 方式4: 如果原始URL是GitHub仓库地址，自动获取最新release
 			// 这是本次需求的核心功能：当主题文件中现有的url地址如果是github仓库的路径，则直接引用该url地址去下载最新的release
-			gitHubURL, err := getGitHubReleaseDownloadURL(owner, repo)
+			resolvedURL, err := resolveThemeDownloadURL(themeInfo.URL)
 			if err == nil {
-				// 使用获取到的GitHub release下载链接下载主题
-				themeData, _ = downloadThemeFromURL(gitHubURL)
-				//if err2 == nil {
-				// 注意：这里我们保存的是release的下载链接，而不是GitHub仓库地址
-				// 这样做是为了在下载成功后，将这个具体的release下载链接保存到主题配置中
-				// 但在下次更新时，我们仍然会检测到这是一个GitHub仓库，并获取最新的release
-				// downloadURL = gitHubURL
-				//}
+				themeData, _ = downloadThemeFromURL(resolvedURL)
 			}
 		} else {
 			// 原始URL不是GitHub仓库地址，直接尝试下载（方式1）
-			themeData, _ = downloadThemeFromURL(themeInfo.URL)
-			//if err2 == nil {
-			// downloadURL = themeInfo.URL
-			//}
+			resolvedURL, err := resolveThemeDownloadURL(themeInfo.URL)
+			if err == nil {
+				themeData, _ = downloadThemeFromURL(resolvedURL)
+			}
 		}
 	}
 
@@ -770,35 +799,15 @@ func UpdateTheme(c *gin.Context) {
 			// downloadURL = gitHubURL
 		} else if req.URL != "" {
 			// 方式2: 如果提供了新URL，尝试从新URL下载
-			// 检查新URL是否是GitHub仓库地址
-			isGitHub, owner, repo := isGitHubRepoURL(req.URL)
-			if isGitHub {
-				// 如果新URL是GitHub仓库地址，获取最新release
-				// 这里也应用了自动检测GitHub仓库并下载最新release的功能
-				gitHubURL, err := getGitHubReleaseDownloadURL(owner, repo)
-				if err != nil {
-					api.RespondError(c, http.StatusBadRequest, "从GitHub获取下载链接失败: "+err.Error())
-					return
-				}
-
-				// 使用获取到的链接下载主题
-				themeData, err = downloadThemeFromURL(gitHubURL)
-				if err != nil {
-					api.RespondError(c, http.StatusBadRequest, "从GitHub下载主题失败: "+err.Error())
-					return
-				}
-				// 保存GitHub仓库URL，而不是release下载链接，以便将来可以获取最新版本
-				// 这是一个重要的设计决策：我们保存的是GitHub仓库URL，而不是具体的release下载链接
-				// 这样在下次更新时，系统会再次检测到这是GitHub仓库，并自动获取最新的release
-				// downloadURL = req.URL
-			} else {
-				// 新URL不是GitHub仓库地址，直接尝试下载
-				themeData, err = downloadThemeFromURL(req.URL)
-				if err != nil {
-					api.RespondError(c, http.StatusBadRequest, "从新URL下载主题失败: "+err.Error())
-					return
-				}
-				// downloadURL = req.URL
+			resolvedURL, err := resolveThemeDownloadURL(req.URL)
+			if err != nil {
+				api.RespondError(c, http.StatusBadRequest, "从新URL下载主题失败: "+err.Error())
+				return
+			}
+			themeData, err = downloadThemeFromURL(resolvedURL)
+			if err != nil {
+				api.RespondError(c, http.StatusBadRequest, "从新URL下载主题失败: "+err.Error())
+				return
 			}
 		}
 	}
@@ -925,15 +934,10 @@ func ImportTheme(c *gin.Context) {
 	}
 
 	// 解析下载链接
-	downloadURL := req.URL
-	isGitHub, owner, repo := isGitHubRepoURL(req.URL)
-	if isGitHub {
-		gitHubURL, err := getGitHubReleaseDownloadURL(owner, repo)
-		if err != nil {
-			api.RespondError(c, http.StatusBadRequest, "从GitHub获取下载链接失败: "+err.Error())
-			return
-		}
-		downloadURL = gitHubURL
+	downloadURL, err := resolveThemeDownloadURL(req.URL)
+	if err != nil {
+		api.RespondError(c, http.StatusBadRequest, "下载主题失败: "+err.Error())
+		return
 	}
 
 	// 下载主题ZIP

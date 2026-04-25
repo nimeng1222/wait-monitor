@@ -74,7 +74,7 @@ func pingHandler(c *gin.Context) {
 
 const (
 	initialAdminCredentialsPath  = "./data/initial-admin-credentials.json"
-	defaultContentSecurityPolicy = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'self' ws: wss: https: http:; object-src 'none'; base-uri 'self'; frame-ancestors 'self'"
+	defaultContentSecurityPolicy = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'self' ws: wss:; object-src 'none'; base-uri 'self'; frame-ancestors 'self'"
 )
 
 type initialAdminCredentials struct {
@@ -158,7 +158,7 @@ func initGeoIPAsync() {
 
 func RunServer() error {
 	// #region 初始化
-	if err := os.MkdirAll("./data/theme", os.ModePerm); err != nil {
+	if err := os.MkdirAll("./data/theme", 0o700); err != nil {
 		return fmt.Errorf("failed to create theme directory: %w", err)
 	}
 	if err := InitDatabase(); err != nil {
@@ -231,6 +231,12 @@ func RunServer() error {
 
 	if ws.OriginCheckDisabled() {
 		log.Printf("[DANGER] WAIT_WS_DISABLE_ORIGIN=true; websocket Origin checks are fully disabled")
+	}
+	if jsonRpc.LegacyQueryTokenTransportEnabled() {
+		log.Printf("[DANGER] WAIT_ALLOW_LEGACY_JSONRPC_QUERY_TOKEN=true; JSON-RPC may accept client tokens from the URL query parameter Authorization")
+	}
+	if admin.InsecureThemeImportEnabled() {
+		log.Printf("[DANGER] WAIT_THEME_ALLOW_INSECURE_HTTP=true or debug mode enabled; remote theme import/update may fetch over plaintext HTTP")
 	}
 
 	r := gin.New()

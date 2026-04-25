@@ -1,6 +1,38 @@
 package config
 
-import "time"
+import (
+	"errors"
+	"regexp"
+	"strings"
+	"time"
+)
+
+var (
+	unsafeCustomHTMLScriptPattern           = regexp.MustCompile(`(?is)<\s*/?\s*script\b`)
+	unsafeCustomHTMLEventAttributePattern   = regexp.MustCompile(`(?i)\bon[a-z0-9_-]+\s*=`)
+	unsafeCustomHTMLJavascriptURLPattern    = regexp.MustCompile(`(?i)javascript\s*:`)
+	unsafeCustomHTMLExternalResourcePattern = regexp.MustCompile(`(?i)\b(?:src|href)\s*=\s*['"]?\s*(?:https?:)?//`)
+)
+
+func ValidateCustomHTML(value string) error {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return nil
+	}
+	if unsafeCustomHTMLScriptPattern.MatchString(trimmed) {
+		return errors.New("custom HTML must not contain script tags")
+	}
+	if unsafeCustomHTMLEventAttributePattern.MatchString(trimmed) {
+		return errors.New("custom HTML must not contain inline event handlers")
+	}
+	if unsafeCustomHTMLJavascriptURLPattern.MatchString(trimmed) {
+		return errors.New("custom HTML must not contain javascript: URLs")
+	}
+	if unsafeCustomHTMLExternalResourcePattern.MatchString(trimmed) {
+		return errors.New("custom HTML must not load external http(s) resources")
+	}
+	return nil
+}
 
 type Legacy struct {
 	ID                uint   `json:"id,omitempty"`                                        // 1

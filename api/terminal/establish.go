@@ -6,13 +6,14 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
 	"github.com/wait/wait/api"
+	"github.com/wait/wait/database/auditlog"
 	"github.com/wait/wait/ws"
 )
 
 func EstablishConnection(c *gin.Context) {
 	session_id := c.Query("id")
 	clientUUIDStr := api.ClientUUIDFromContext(c)
-	if clientUUIDStr == "" {
+	if api.GetRole(c) != api.RoleClient || clientUUIDStr == "" {
 		c.JSON(http.StatusUnauthorized, gin.H{"status": "error", "error": "Unauthorized"})
 		return
 	}
@@ -27,24 +28,29 @@ func EstablishConnection(c *gin.Context) {
 	}
 	session, exists := LoadTerminalSession(session_id)
 	if !exists || session == nil {
+		auditlog.Log(c.ClientIP(), clientUUIDStr, buildTerminalRejectedAuditMessage(clientUUIDStr, "session_not_found"), "terminal")
 		c.JSON(404, gin.H{"status": "error", "error": "Session not found"})
 		return
 	}
 	if session.UUID != clientUUIDStr {
+		auditlog.Log(c.ClientIP(), clientUUIDStr, buildTerminalRejectedAuditMessage(clientUUIDStr, "client_mismatch"), "terminal")
 		c.JSON(http.StatusForbidden, gin.H{"status": "error", "error": "Session does not belong to this client"})
 		return
 	}
 	browser, agent := session.SnapshotConns()
 	if browser == nil {
+		auditlog.Log(c.ClientIP(), clientUUIDStr, buildTerminalRejectedAuditMessage(clientUUIDStr, "browser_session_missing"), "terminal")
 		c.JSON(404, gin.H{"status": "error", "error": "Session not found"})
 		return
 	}
 	if agent != nil {
+		auditlog.Log(c.ClientIP(), clientUUIDStr, buildTerminalRejectedAuditMessage(clientUUIDStr, "already_bound"), "terminal")
 		c.JSON(http.StatusConflict, gin.H{"status": "error", "error": "Session already established"})
 		return
 	}
 	// Upgrade the connection to WebSocket
 	if !websocket.IsWebSocketUpgrade(c.Request) {
+		auditlog.Log(c.ClientIP(), clientUUIDStr, buildTerminalRejectedAuditMessage(clientUUIDStr, "agent_upgrade_required"), "terminal")
 		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "error": "Require WebSocket upgrade"})
 		return
 	}
@@ -55,6 +61,7 @@ func EstablishConnection(c *gin.Context) {
 	}
 	conn, err := upgrader.Upgrade(c.Writer, c.Request, nil)
 	if err != nil {
+		auditlog.Log(c.ClientIP(), clientUUIDStr, buildTerminalRejectedAuditMessage(clientUUIDStr, "agent_upgrade_failed"), "terminal")
 		if browser != nil {
 			browser.Close()
 		}
@@ -63,6 +70,16 @@ func EstablishConnection(c *gin.Context) {
 	}
 	session, err = BindTerminalAgent(session_id, clientUUIDStr, conn)
 	if err != nil {
+		reason := "bind_failed"
+		switch err {
+		case ErrTerminalSessionNotFound:
+			reason = "session_not_found"
+		case ErrTerminalAgentMismatch:
+			reason = "client_mismatch"
+		case ErrTerminalAgentAlreadyBound:
+			reason = "already_bound"
+		}
+		auditlog.Log(c.ClientIP(), clientUUIDStr, buildTerminalRejectedAuditMessage(clientUUIDStr, reason), "terminal")
 		conn.Close()
 		return
 	}

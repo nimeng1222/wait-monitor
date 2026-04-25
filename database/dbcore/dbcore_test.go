@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 
 	"github.com/wait/wait/cmd/flags"
@@ -104,6 +103,33 @@ func TestUnzipToDirWithLimitsRejectsOversizedTotal(t *testing.T) {
 	err := unzipToDirWithLimits(zipPath, t.TempDir(), 10, 16, 12)
 	if err == nil || !strings.Contains(err.Error(), "total decompressed size") {
 		t.Fatalf("expected total size error, got %v", err)
+	}
+}
+
+func TestUnzipToDirWithLimitsCreatesOwnerOnlyPermissions(t *testing.T) {
+	zipPath := writeZipFixture(t, map[string]string{
+		"nested/file.txt": "payload",
+	})
+	dstDir := filepath.Join(t.TempDir(), "restore")
+
+	if err := unzipToDirWithLimits(zipPath, dstDir, 10, 1024, 4096); err != nil {
+		t.Fatalf("expected unzip success, got %v", err)
+	}
+
+	dirInfo, err := os.Stat(filepath.Join(dstDir, "nested"))
+	if err != nil {
+		t.Fatalf("expected extracted directory to exist, got %v", err)
+	}
+	if perms := dirInfo.Mode().Perm(); perms != 0o700 {
+		t.Fatalf("expected extracted directory permissions 0700, got %#o", perms)
+	}
+
+	fileInfo, err := os.Stat(filepath.Join(dstDir, "nested", "file.txt"))
+	if err != nil {
+		t.Fatalf("expected extracted file to exist, got %v", err)
+	}
+	if perms := fileInfo.Mode().Perm(); perms != 0o600 {
+		t.Fatalf("expected extracted file permissions 0600, got %#o", perms)
 	}
 }
 
@@ -234,20 +260,17 @@ func TestInitializeDatabaseRejectsUnsupportedType(t *testing.T) {
 	oldFile := flags.DatabaseFile
 	oldInstance := instance
 	oldInitErr := initErr
-	oldOnce := once
 	t.Cleanup(func() {
 		flags.DatabaseType = oldType
 		flags.DatabaseFile = oldFile
 		instance = oldInstance
 		initErr = oldInitErr
-		once = oldOnce
 	})
 
 	flags.DatabaseType = "unsupported-db"
 	flags.DatabaseFile = filepath.Join(t.TempDir(), "wait.db")
 	instance = nil
 	initErr = nil
-	once = sync.Once{}
 
 	_, err := initializeDatabase()
 	if err == nil || !strings.Contains(err.Error(), "unsupported database type") {

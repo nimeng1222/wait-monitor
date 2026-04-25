@@ -51,7 +51,11 @@ func RequestTerminal(c *gin.Context) {
 		})
 		return
 	}
-	// 建立ws
+	if HasActiveTerminalSessionForClient(uuid) {
+		auditlog.Log(c.ClientIP(), userUUID, buildTerminalRejectedAuditMessage(uuid, "client_session_limit_reached"), "terminal")
+		c.JSON(http.StatusConflict, gin.H{"status": "error", "message": "Terminal session already active for this client"})
+		return
+	}
 	if !websocket.IsWebSocketUpgrade(c.Request) {
 		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Require WebSocket upgrade"})
 		return
@@ -64,19 +68,37 @@ func RequestTerminal(c *gin.Context) {
 	}
 	conn, err := upgrader.Upgrade(c.Writer, c.Request, nil)
 	if err != nil {
+		auditlog.Log(c.ClientIP(), userUUID, buildTerminalRejectedAuditMessage(uuid, "browser_upgrade_failed"), "terminal")
 		return
 	}
-	// 新建一个终端连接
 	id := utils.GenerateRandomString(32)
+	now := time.Now()
 	session := &TerminalSession{
-		UserUUID:    userUUID,
-		UUID:        uuid,
-		Browser:     conn,
-		Agent:       nil,
-		RequesterIp: c.ClientIP(),
+		UserUUID:       userUUID,
+		UUID:           uuid,
+		Browser:        conn,
+		Agent:          nil,
+		RequesterIp:    c.ClientIP(),
+		CreatedAt:      now,
+		LastActivityAt: now,
 	}
 
-	StoreTerminalSession(id, session)
+	if err := CreateTerminalSession(id, session); err != nil {
+		reason := "session_limit_reached"
+		switch err {
+		case ErrTerminalClientSessionLimit:
+			reason = "client_session_limit_reached"
+		case ErrTerminalUserSessionLimit:
+			reason = "user_session_limit_reached"
+		case ErrTerminalGlobalSessionLimit:
+			reason = "global_session_limit_reached"
+		}
+		auditlog.Log(c.ClientIP(), userUUID, buildTerminalRejectedAuditMessage(uuid, reason), "terminal")
+		conn.WriteMessage(websocket.TextMessage, []byte("Terminal session limit reached\n"))
+		conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(terminalCloseCodeSessionLimit, reason), time.Now().Add(time.Second))
+		conn.Close()
+		return
+	}
 	auditlog.Log(c.ClientIP(), userUUID, buildTerminalRequestAuditMessage(id, session.UUID), "terminal")
 	conn.SetCloseHandler(func(code int, text string) error {
 		logutil.Info("TERMINAL", "browser terminal connection closed",
@@ -86,7 +108,6 @@ func RequestTerminal(c *gin.Context) {
 			slog.String("close_text", text),
 		)
 		DeleteTerminalSession(id)
-		// 通知 Agent 关闭终端连接
 		if agent := session.AgentConn(); agent != nil {
 			agent.Close()
 		}
@@ -95,7 +116,8 @@ func RequestTerminal(c *gin.Context) {
 
 	clientConn := ws.GetConnectedClients()[uuid]
 	if clientConn == nil {
-		conn.WriteMessage(1, []byte("Client offline!\n被控端离线!\n"))
+		auditlog.Log(c.ClientIP(), userUUID, buildTerminalRejectedAuditMessage(uuid, "client_offline"), "terminal")
+		conn.WriteMessage(websocket.TextMessage, []byte("Client offline!\n被控端离线!\n"))
 		conn.Close()
 		DeleteTerminalSession(id)
 		return
@@ -105,22 +127,24 @@ func RequestTerminal(c *gin.Context) {
 		"request_id": id,
 	})
 	if err != nil {
+		auditlog.Log(c.ClientIP(), userUUID, buildTerminalRejectedAuditMessage(uuid, "notify_agent_failed"), "terminal")
 		conn.Close()
 		DeleteTerminalSession(id)
 		return
 	}
 	conn.WriteMessage(1, []byte("等待被控端连接 waiting for agent...\n"))
-	// 如果没有连接上，则关闭连接
-	time.AfterFunc(30*time.Second, func() {
+	time.AfterFunc(terminalAgentConnectTimeout, func() {
 		current, exists := LoadTerminalSession(id)
 		if !exists || current != session || session.AgentConn() != nil {
 			return
 		}
 
 		DeleteTerminalSession(id)
+		auditlog.Log(session.RequesterIp, session.UserUUID, buildTerminalRejectedAuditMessage(session.UUID, "agent_connect_timeout"), "terminal")
 
 		browser, _ := session.SnapshotConns()
 		if browser != nil {
+			browser.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(terminalCloseCodeConnectTimeout, "agent connect timeout"), time.Now().Add(time.Second))
 			browser.WriteMessage(1, []byte("被控端连接超时 timeout\n"))
 			browser.Close()
 		}

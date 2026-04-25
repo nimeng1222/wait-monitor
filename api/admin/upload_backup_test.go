@@ -163,6 +163,22 @@ func TestUploadBackupAcceptsBothMarkupAndDB(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("expected 200 for valid zip with markup+db, got %d: %s", w.Code, w.Body.String())
 	}
+
+	dataInfo, err := os.Stat("./data")
+	if err != nil {
+		t.Fatalf("expected data directory to exist, got %v", err)
+	}
+	if perms := dataInfo.Mode().Perm(); perms != 0o700 {
+		t.Fatalf("expected data directory permissions 0700, got %#o", perms)
+	}
+
+	backupInfo, err := os.Stat("./data/backup.zip")
+	if err != nil {
+		t.Fatalf("expected backup.zip to exist, got %v", err)
+	}
+	if perms := backupInfo.Mode().Perm(); perms != 0o600 {
+		t.Fatalf("expected backup.zip permissions 0600, got %#o", perms)
+	}
 }
 
 func TestUploadBackupRejectsNonZipFile(t *testing.T) {

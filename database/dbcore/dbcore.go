@@ -228,7 +228,7 @@ func unzipToDirWithLimits(zipPath, dstDir string, maxEntries int, maxFileSize, m
 	}
 	defer zr.Close()
 
-	if err := os.MkdirAll(dstDir, 0755); err != nil {
+	if err := os.MkdirAll(dstDir, 0o700); err != nil {
 		return err
 	}
 	absDst, _ := filepath.Abs(dstDir)
@@ -247,7 +247,7 @@ func unzipToDirWithLimits(zipPath, dstDir string, maxEntries int, maxFileSize, m
 			return fmt.Errorf("illegal file path in zip: %s", f.Name)
 		}
 		if f.FileInfo().IsDir() {
-			if err := os.MkdirAll(targetPath, 0755); err != nil {
+			if err := os.MkdirAll(targetPath, 0o700); err != nil {
 				return err
 			}
 			continue
@@ -258,14 +258,14 @@ func unzipToDirWithLimits(zipPath, dstDir string, maxEntries int, maxFileSize, m
 		if maxTotalSize > 0 && totalExtracted >= maxTotalSize {
 			return fmt.Errorf("zip exceeds total decompressed size limit")
 		}
-		if err := os.MkdirAll(filepath.Dir(targetPath), 0755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(targetPath), 0o700); err != nil {
 			return err
 		}
 		rc, err := f.Open()
 		if err != nil {
 			return err
 		}
-		out, err := os.Create(targetPath)
+		out, err := os.OpenFile(targetPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 		if err != nil {
 			rc.Close()
 			return err
@@ -551,7 +551,7 @@ func initializeDatabase() (*gorm.DB, error) {
 			log.Printf("[restore] backup.zip extracted to temp dir %s", restoreTmpDir)
 
 			// 3. 备份当前 ./data 到 ./backup/{time}.zip（排除 backup.zip 本身）
-			if mkErr := os.MkdirAll("./backup", 0755); mkErr != nil {
+			if mkErr := os.MkdirAll("./backup", 0o700); mkErr != nil {
 				log.Printf("[restore] failed to create backup dir: %v", mkErr)
 			} else {
 				tsName := time.Now().Format("20060102-150405")

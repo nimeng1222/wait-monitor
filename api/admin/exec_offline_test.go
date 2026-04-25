@@ -40,7 +40,7 @@ func TestExecReturns400WhenNoClientsConnected(t *testing.T) {
 	router.POST("/exec", Exec)
 
 	body, _ := json.Marshal(map[string]interface{}{
-		"command": "echo hello",
+		"action":  "system_info",
 		"clients": []string{"client-offline"},
 	})
 	req, _ := http.NewRequest(http.MethodPost, "/exec", bytes.NewReader(body))
@@ -76,7 +76,7 @@ func TestExecReturns400WhenAllClientsOffline(t *testing.T) {
 	router.POST("/exec", Exec)
 
 	body, _ := json.Marshal(map[string]interface{}{
-		"command": "echo hello",
+		"action":  "system_info",
 		"clients": []string{"client-a", "client-b"},
 	})
 	req, _ := http.NewRequest(http.MethodPost, "/exec", bytes.NewReader(body))
@@ -119,7 +119,7 @@ func TestExecReturns500ForUnexpectedErrors(t *testing.T) {
 	router.POST("/exec", Exec)
 
 	body, _ := json.Marshal(map[string]interface{}{
-		"command": "echo hello",
+		"action":  "system_info",
 		"clients": []string{"client-online"},
 	})
 	req, _ := http.NewRequest(http.MethodPost, "/exec", bytes.NewReader(body))

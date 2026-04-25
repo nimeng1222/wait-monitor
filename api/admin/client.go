@@ -238,7 +238,8 @@ func ForceRemoveClient(c *gin.Context) {
 		return
 	}
 	dispatchResult, err := dispatchExecTask(execDispatchRequest{
-		Command:       buildUninstallScript(clientInfo.OS),
+		Command:       execActionUninstallAgent,
+		Payload:       execTaskPayload{Action: execActionUninstallAgent, Args: []string{clientInfo.OS}},
 		Clients:       []string{uuid},
 		Reason:        normalizedReason,
 		RiskLevel:     execRiskLevelHigh,
@@ -263,15 +264,6 @@ func ForceRemoveClient(c *gin.Context) {
 		"failed_clients":  dispatchResult.FailedClients,
 		"offline_clients": dispatchResult.OfflineClients,
 	})
-}
-
-func buildUninstallScript(targetOS string) string {
-	if usesWindowsShell(targetOS) {
-		// Windows uninstall script (PowerShell)
-		return `stop-service wait-agent -ErrorAction SilentlyContinue; sc.exe delete wait-agent; Remove-Item -Path "C:\wait" -Recurse -Force -ErrorAction SilentlyContinue`
-	}
-	// Linux/Unix uninstall script (shell)
-	return `systemctl stop wait-agent 2>/dev/null; systemctl disable wait-agent 2>/dev/null; rm -f /etc/systemd/system/wait-agent.service; systemctl daemon-reload 2>/dev/null; rc-service wait-agent stop 2>/dev/null; rc-update del wait-agent default 2>/dev/null; rm -f /etc/init.d/wait-agent; /etc/init.d/wait-agent stop 2>/dev/null; /etc/init.d/wait-agent disable 2>/dev/null; launchctl bootout system /Library/LaunchDaemons/com.wait.wait-agent.plist 2>/dev/null; rm -f /Library/LaunchDaemons/com.wait.wait-agent.plist; rm -rf /opt/wait`
 }
 
 func usesWindowsShell(targetOS string) bool {

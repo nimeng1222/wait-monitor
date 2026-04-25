@@ -56,7 +56,7 @@ func UploadBackup(c *gin.Context) {
 	}
 
 	// 确保data目录存在
-	if err := os.MkdirAll("./data", 0755); err != nil {
+	if err := os.MkdirAll("./data", 0o700); err != nil {
 		api.RespondError(c, http.StatusInternalServerError, fmt.Sprintf("Error creating data directory: %v", err))
 		return
 	}
@@ -96,7 +96,7 @@ func UploadBackup(c *gin.Context) {
 			return
 		}
 		defer in.Close()
-		out, err2 := os.Create(finalPath)
+		out, err2 := os.OpenFile(finalPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 		if err2 != nil {
 			api.RespondError(c, http.StatusInternalServerError, fmt.Sprintf("Error creating target backup file: %v", err2))
 			return

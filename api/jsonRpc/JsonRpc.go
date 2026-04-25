@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"os"
 	"reflect"
 	"strings"
 	"sync"
@@ -14,15 +15,23 @@ import (
 	"github.com/wait/wait/api"
 	"github.com/wait/wait/config"
 	"github.com/wait/wait/database/accounts"
-	"github.com/wait/wait/database/clients"
 	"github.com/wait/wait/utils/rpc"
 	"github.com/wait/wait/ws"
 )
 
 const (
-	rpcResponseQueueSize = 128
-	rpcMaxInFlightCalls  = 64
+	rpcResponseQueueSize             = 128
+	rpcMaxInFlightCalls              = 64
+	legacyJSONRPCQueryTokenTransport = "WAIT_ALLOW_LEGACY_JSONRPC_QUERY_TOKEN"
 )
+
+var allowLegacyJSONRPCQueryToken = func() bool {
+	return strings.EqualFold(os.Getenv(legacyJSONRPCQueryTokenTransport), "true")
+}
+
+func LegacyQueryTokenTransportEnabled() bool {
+	return allowLegacyJSONRPCQueryToken()
+}
 
 type queuedRPCWriter struct {
 	conn *ws.SafeConn
@@ -240,17 +249,19 @@ func detectPermissionGroup(c *gin.Context) string {
 // buildContextMeta 从 gin.Context 构建 *rpc.ContextMeta
 func buildContextMeta(c *gin.Context, permissionGroup string) *rpc.ContextMeta {
 	meta := &rpc.ContextMeta{Permission: permissionGroup}
-	// 提取客户端 token (query Authorization / Header Authorization Bearer token)
-	token := c.Query("Authorization")
-	if token == "" {
-		// 兼容 header Bearer <token>
-		hAuth := c.GetHeader("Authorization")
-		if strings.HasPrefix(hAuth, "Bearer ") {
-			token = strings.TrimPrefix(hAuth, "Bearer ")
-		}
+	// 提取客户端 token，优先使用 Authorization 头；URL query 仅在显式兼容开关下保留。
+	hAuth := strings.TrimSpace(c.GetHeader("Authorization"))
+	token := ""
+	if strings.HasPrefix(hAuth, "Token ") {
+		token = strings.TrimSpace(strings.TrimPrefix(hAuth, "Token "))
+	} else if strings.HasPrefix(hAuth, "Bearer ") {
+		token = strings.TrimSpace(strings.TrimPrefix(hAuth, "Bearer "))
+	}
+	if token == "" && allowLegacyJSONRPCQueryToken() {
+		token = strings.TrimSpace(c.Query("Authorization"))
 	}
 	if token != "" {
-		if uuid, err := clients.GetClientUUIDByToken(token); err == nil {
+		if uuid, err := resolveClientUUIDByToken(token); err == nil {
 			meta.ClientToken = token
 			meta.ClientUUID = uuid
 		}

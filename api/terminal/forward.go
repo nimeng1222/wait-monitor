@@ -17,6 +17,24 @@ func reportTerminalForwardError(errChan chan error, err error) {
 	}
 }
 
+type terminalForwardResult struct {
+	reason string
+}
+
+func terminalCloseBrowser(conn *websocket.Conn, code int, reason string) {
+	if conn == nil {
+		return
+	}
+	_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(code, reason), time.Now().Add(time.Second))
+}
+
+func terminalCloseAgent(conn *websocket.Conn, reason string) {
+	if conn == nil {
+		return
+	}
+	_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, reason), time.Now().Add(time.Second))
+}
+
 func ForwardTerminal(id string) {
 	session, exists := LoadTerminalSession(id)
 	if !exists || session == nil {
@@ -28,8 +46,41 @@ func ForwardTerminal(id string) {
 		return
 	}
 	auditlog.Log(session.RequesterIp, session.UserUUID, buildTerminalEstablishedAuditMessage(id, session.UUID), "terminal")
-	established_time := time.Now()
+	establishedAt := time.Now()
 	errChan := make(chan error, 1)
+	resultChan := make(chan terminalForwardResult, 1)
+	done := make(chan struct{})
+
+	browser.SetReadLimit(1 << 20)
+	agent.SetReadLimit(1 << 20)
+
+	go func() {
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ticker.C:
+				stats := session.SnapshotStats()
+				now := time.Now()
+				if !stats.LastActivityAt.IsZero() && now.Sub(stats.LastActivityAt) >= terminalIdleTimeout {
+					select {
+					case resultChan <- terminalForwardResult{reason: "idle_timeout"}:
+					default:
+					}
+					return
+				}
+				if !stats.CreatedAt.IsZero() && now.Sub(stats.CreatedAt) >= terminalMaxSessionDuration {
+					select {
+					case resultChan <- terminalForwardResult{reason: "max_duration_exceeded"}:
+					default:
+					}
+					return
+				}
+			}
+		}
+	}()
 
 	go func() {
 		for {
@@ -38,6 +89,7 @@ func ForwardTerminal(id string) {
 				reportTerminalForwardError(errChan, err)
 				return
 			}
+			session.RecordBrowserActivity(len(data), time.Now())
 
 			if messageType == websocket.TextMessage {
 				if len(data) > 0 && data[0] == '{' {
@@ -46,7 +98,6 @@ func ForwardTerminal(id string) {
 					err = agent.WriteMessage(websocket.BinaryMessage, data)
 				}
 			} else {
-				// 二进制消息，原样传递
 				err = agent.WriteMessage(websocket.BinaryMessage, data)
 			}
 
@@ -64,6 +115,7 @@ func ForwardTerminal(id string) {
 				reportTerminalForwardError(errChan, err)
 				return
 			}
+			session.RecordAgentActivity(len(data), time.Now())
 			err = browser.WriteMessage(websocket.BinaryMessage, data)
 			if err != nil {
 				reportTerminalForwardError(errChan, err)
@@ -72,12 +124,32 @@ func ForwardTerminal(id string) {
 		}
 	}()
 
-	// 等待错误或主动关闭
-	<-errChan
-	// 关闭连接
+	disconnectReason := "connection_error"
+	select {
+	case result := <-resultChan:
+		disconnectReason = result.reason
+		switch result.reason {
+		case "idle_timeout":
+			terminalCloseBrowser(browser, terminalCloseCodeIdleTimeout, "terminal idle timeout")
+			terminalCloseAgent(agent, "terminal idle timeout")
+		case "max_duration_exceeded":
+			terminalCloseBrowser(browser, terminalCloseCodeMaxDuration, "terminal max duration exceeded")
+			terminalCloseAgent(agent, "terminal max duration exceeded")
+		default:
+			terminalCloseBrowser(browser, websocket.CloseNormalClosure, result.reason)
+			terminalCloseAgent(agent, result.reason)
+		}
+	case <-errChan:
+	}
+	close(done)
 	agent.Close()
 	browser.Close()
-	disconnect_time := time.Now()
-	auditlog.Log(session.RequesterIp, session.UserUUID, buildTerminalDisconnectedAuditMessage(id, session.UUID, disconnect_time.Sub(established_time)), "terminal")
+	disconnectAt := time.Now()
+	stats := session.SnapshotStats()
+	duration := disconnectAt.Sub(establishedAt)
+	if !stats.EstablishedAt.IsZero() {
+		duration = disconnectAt.Sub(stats.EstablishedAt)
+	}
+	auditlog.Log(session.RequesterIp, session.UserUUID, buildTerminalDisconnectedAuditMessage(id, session.UUID, duration, stats, disconnectReason), "terminal")
 	DeleteTerminalSession(id)
 }

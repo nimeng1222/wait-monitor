@@ -177,3 +177,51 @@ func TestResolvePublicHostRejectsLoopback(t *testing.T) {
 		t.Fatalf("expected private/internal address error, got %v", err)
 	}
 }
+
+func TestValidateThemeRemoteURLRejectsHTTPByDefault(t *testing.T) {
+	prev := allowInsecureThemeImport
+	allowInsecureThemeImport = func() bool { return false }
+	t.Cleanup(func() {
+		allowInsecureThemeImport = prev
+	})
+
+	_, err := validateThemeRemoteURL("http://example.com/theme.zip")
+	if err == nil {
+		t.Fatal("expected http theme URL to be rejected by default")
+	}
+	if !strings.Contains(err.Error(), "only https theme URLs are allowed") {
+		t.Fatalf("expected https-only error, got %v", err)
+	}
+}
+
+func TestValidateThemeRemoteURLAllowsHTTPWhenCompatEnabled(t *testing.T) {
+	prev := allowInsecureThemeImport
+	allowInsecureThemeImport = func() bool { return true }
+	t.Cleanup(func() {
+		allowInsecureThemeImport = prev
+	})
+
+	parsedURL, err := validateThemeRemoteURL("http://example.com/theme.zip")
+	if err != nil {
+		t.Fatalf("expected http theme URL to be allowed when compat is enabled, got %v", err)
+	}
+	if parsedURL.Scheme != "http" {
+		t.Fatalf("expected http scheme, got %q", parsedURL.Scheme)
+	}
+}
+
+func TestResolveThemeDownloadURLRejectsHTTPGitHubRepoByDefault(t *testing.T) {
+	prev := allowInsecureThemeImport
+	allowInsecureThemeImport = func() bool { return false }
+	t.Cleanup(func() {
+		allowInsecureThemeImport = prev
+	})
+
+	_, err := resolveThemeDownloadURL("http://github.com/example/theme")
+	if err == nil {
+		t.Fatal("expected http GitHub repo URL to be rejected by default")
+	}
+	if !strings.Contains(err.Error(), "only https theme URLs are allowed") {
+		t.Fatalf("expected https-only error, got %v", err)
+	}
+}

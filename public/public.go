@@ -61,7 +61,7 @@ func replaceOrInjectDescription(htmlStr string, escapedDescription string) strin
 }
 
 func init() {
-	_ = os.MkdirAll("./data/theme", 0755)
+	_ = os.MkdirAll("./data/theme", 0o700)
 }
 
 // isSafePath 验证路径是否在指定的基础目录内，防止路径穿透攻击
@@ -197,11 +197,19 @@ func Static(r *gin.RouterGroup, noRoute func(handlers ...gin.HandlerFunc)) {
 		htmlStr := string(content)
 		escapedSitename := html.EscapeString(cfg[config.SitenameKey].(string))
 		escapedDescription := html.EscapeString(cfg[config.DescriptionKey].(string))
+		customHead, _ := cfg[config.CustomHeadKey].(string)
+		if config.ValidateCustomHTML(customHead) != nil {
+			customHead = ""
+		}
+		customBody, _ := cfg[config.CustomBodyKey].(string)
+		if config.ValidateCustomHTML(customBody) != nil {
+			customBody = ""
+		}
 		htmlStr = replaceOrInjectTitle(htmlStr, escapedSitename)
 		htmlStr = replaceOrInjectDescription(htmlStr, escapedDescription)
 		replacer := strings.NewReplacer(
-			"</head>", cfg[config.CustomHeadKey].(string)+"</head>",
-			"</body>", cfg[config.CustomBodyKey].(string)+"</body>",
+			"</head>", customHead+"</head>",
+			"</body>", customBody+"</body>",
 		)
 
 		c.Data(http.StatusOK, "text/html; charset=utf-8", []byte(replacer.Replace(htmlStr)))

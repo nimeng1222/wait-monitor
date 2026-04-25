@@ -22,7 +22,11 @@ func UploadFavicon(c *gin.Context) {
 		}
 		return
 	}
-	if err := os.WriteFile("./data/favicon.ico", data, 0644); err != nil {
+	if err := os.MkdirAll("./data", 0o700); err != nil {
+		api.RespondError(c, http.StatusInternalServerError, "Failed to prepare favicon directory: "+err.Error())
+		return
+	}
+	if err := os.WriteFile("./data/favicon.ico", data, 0o600); err != nil {
 		api.RespondError(c, http.StatusInternalServerError, "Failed to save favicon: "+err.Error())
 		return
 	}
