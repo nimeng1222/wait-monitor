@@ -172,6 +172,39 @@ func TestGetTasksAppliesFiltersLimitAndSummary(t *testing.T) {
 	}
 }
 
+func TestGetTasksReturnsEmptyArrayWhenNoTasksMatch(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	router := gin.New()
+	router.GET("/tasks", GetTasks)
+
+	req, _ := http.NewRequest(http.MethodGet, "/tasks?risk_level=no-such-risk-level", nil)
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200 response, got %d: %s", w.Code, w.Body.String())
+	}
+
+	var response struct {
+		Status string            `json:"status"`
+		Data   []json.RawMessage `json:"data"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
+		t.Fatalf("failed to decode response: %v", err)
+	}
+
+	if response.Status != "success" {
+		t.Fatalf("expected success response, got %#v", response)
+	}
+	if response.Data == nil {
+		t.Fatalf("expected empty task list to be encoded as [], got %s", w.Body.String())
+	}
+	if len(response.Data) != 0 {
+		t.Fatalf("expected no matching tasks, got %#v", response.Data)
+	}
+}
+
 func intPointer(value int) *int {
 	return &value
 }

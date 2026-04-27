@@ -22,7 +22,7 @@ func GetTasks(c *gin.Context) {
 		api.RespondError(c, 500, "Failed to retrieve tasks: "+err.Error())
 		return
 	}
-	var responseTasks []gin.H
+	responseTasks := make([]gin.H, 0, len(dbTasks))
 	for _, t := range dbTasks {
 		results, err := tasks.GetTaskResultsByTaskId(t.TaskId)
 		if err != nil {
@@ -131,6 +131,10 @@ func parseTaskListLimit(value string) int {
 
 func buildTaskResponse(task models.Task, results []models.TaskResult) gin.H {
 	filteredResults := make([]gin.H, 0, len(results))
+	clients := []string(task.Clients)
+	if clients == nil {
+		clients = []string{}
+	}
 	successCount := 0
 	failedCount := 0
 	pendingCount := 0
@@ -172,7 +176,7 @@ func buildTaskResponse(task models.Task, results []models.TaskResult) gin.H {
 
 	return gin.H{
 		"task_id":         task.TaskId,
-		"clients":         task.Clients,
+		"clients":         clients,
 		"command":         task.Command,
 		"reason":          task.Reason,
 		"risk_level":      task.RiskLevel,
