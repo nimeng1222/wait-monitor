@@ -27,6 +27,9 @@ func RegisterMessageSender(constructor MessageSenderConstructor) {
 	// 使用反射来提取提供程序的配置字段
 	config := sender.GetConfiguration()
 	items := item.Parse(config)
+	if items == nil {
+		items = []item.Item{}
+	}
 
 	sendersAdditionalItems[sender.GetName()] = items
 }
