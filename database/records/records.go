@@ -374,22 +374,16 @@ func migrateOldRecords(db *gorm.DB) error {
 		currentSlot   time.Time
 		currentGroup  recordGroupData
 		hasCurrent    bool
-		batch         []models.Record
+		compacted     []models.Record
 	)
 
 	flushCurrent := func() error {
 		if !hasCurrent {
 			return nil
 		}
-		batch = append(batch, currentGroup.Build(currentClient, currentSlot))
+		compacted = append(compacted, currentGroup.Build(currentClient, currentSlot))
 		currentGroup = recordGroupData{}
 		hasCurrent = false
-		if len(batch) >= recordCompactionWriteBatchSize {
-			if err := flushRecordCompactionBatch(db, batch); err != nil {
-				return err
-			}
-			batch = batch[:0]
-		}
 		return nil
 	}
 
@@ -419,8 +413,19 @@ func migrateOldRecords(db *gorm.DB) error {
 	if err := flushCurrent(); err != nil {
 		return err
 	}
-	if err := flushRecordCompactionBatch(db, batch); err != nil {
+
+	if err := rows.Close(); err != nil {
 		return err
+	}
+
+	for start := 0; start < len(compacted); start += recordCompactionWriteBatchSize {
+		end := start + recordCompactionWriteBatchSize
+		if end > len(compacted) {
+			end = len(compacted)
+		}
+		if err := flushRecordCompactionBatch(db, compacted[start:end]); err != nil {
+			return err
+		}
 	}
 	return db.Table("records").Where("time < ?", deleteBefore).Delete(&models.Record{}).Error
 }
@@ -449,22 +454,16 @@ func migrateGPURecords(db *gorm.DB) error {
 		currentSlot        time.Time
 		currentGroup       gpuGroupData
 		hasCurrent         bool
-		batch              []models.GPURecord
+		compacted          []models.GPURecord
 	)
 
 	flushCurrent := func() error {
 		if !hasCurrent {
 			return nil
 		}
-		batch = append(batch, currentGroup.Build(currentClient, currentDeviceIndex, currentDeviceName, currentSlot))
+		compacted = append(compacted, currentGroup.Build(currentClient, currentDeviceIndex, currentDeviceName, currentSlot))
 		currentGroup = gpuGroupData{}
 		hasCurrent = false
-		if len(batch) >= recordCompactionWriteBatchSize {
-			if err := flushGPUCompactionBatch(db, batch); err != nil {
-				return err
-			}
-			batch = batch[:0]
-		}
 		return nil
 	}
 
@@ -498,8 +497,19 @@ func migrateGPURecords(db *gorm.DB) error {
 	if err := flushCurrent(); err != nil {
 		return err
 	}
-	if err := flushGPUCompactionBatch(db, batch); err != nil {
+
+	if err := rows.Close(); err != nil {
 		return err
+	}
+
+	for start := 0; start < len(compacted); start += recordCompactionWriteBatchSize {
+		end := start + recordCompactionWriteBatchSize
+		if end > len(compacted) {
+			end = len(compacted)
+		}
+		if err := flushGPUCompactionBatch(db, compacted[start:end]); err != nil {
+			return err
+		}
 	}
 	return db.Where("time < ?", deleteBefore).Delete(&models.GPURecord{}).Error
 }

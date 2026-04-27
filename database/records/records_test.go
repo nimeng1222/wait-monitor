@@ -131,3 +131,35 @@ func TestCompactRecord(t *testing.T) {
 		})
 	}
 }
+
+func TestMigrateOldRecordsDoesNotDeadlockWithSingleSQLiteConnection(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	assert.NoError(t, err)
+	sqlDB, err := db.DB()
+	assert.NoError(t, err)
+	sqlDB.SetMaxOpenConns(1)
+	sqlDB.SetMaxIdleConns(1)
+
+	assert.NoError(t, db.AutoMigrate(&models.Record{}))
+	assert.NoError(t, db.Table("records_long_term").AutoMigrate(&models.Record{}))
+	assert.NoError(t, db.Exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_records_lt_client_time ON records_long_term (client, time)").Error)
+
+	rec := models.Record{
+		Client: uuid,
+		Time:   models.FromTime(time.Now().Add(-6 * time.Hour)),
+		Cpu:    42,
+	}
+	assert.NoError(t, db.Create(&rec).Error)
+
+	done := make(chan error, 1)
+	go func() {
+		done <- migrateOldRecords(db)
+	}()
+
+	select {
+	case err := <-done:
+		assert.NoError(t, err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("migrateOldRecords deadlocked with a single SQLite connection")
+	}
+}
