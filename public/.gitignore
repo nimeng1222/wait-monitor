@@ -5,3 +5,5 @@ defaultTheme/*
 !defaultTheme/dist/
 !defaultTheme/dist/**
 !defaultTheme/manifest.json
+!defaultTheme/wait-theme.json
+!defaultTheme/preview.svg

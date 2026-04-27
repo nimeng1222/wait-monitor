@@ -1,0 +1,81 @@
+<svg width="1200" height="800" viewBox="0 0 1200 800" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="title desc">
+  <title id="title">wait default theme preview</title>
+  <desc id="desc">A clean infrastructure monitor dashboard preview for the wait default theme.</desc>
+  <defs>
+    <linearGradient id="page" x1="0" y1="0" x2="1200" y2="800" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#F8FAFC"/>
+      <stop offset="0.54" stop-color="#EEF6F3"/>
+      <stop offset="1" stop-color="#F6F1EA"/>
+    </linearGradient>
+    <linearGradient id="primary" x1="250" y1="152" x2="950" y2="648" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#2563EB"/>
+      <stop offset="0.52" stop-color="#14B8A6"/>
+      <stop offset="1" stop-color="#F59E0B"/>
+    </linearGradient>
+    <filter id="shadow" x="150" y="86" width="900" height="650" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="24" stdDeviation="34" flood-color="#0F172A" flood-opacity="0.12"/>
+    </filter>
+    <clipPath id="cardClip">
+      <rect x="192" y="122" width="816" height="554" rx="34"/>
+    </clipPath>
+  </defs>
+
+  <rect width="1200" height="800" fill="url(#page)"/>
+  <path d="M112 660C237 580 345 650 486 590C638 526 644 399 801 356C924 322 1016 367 1088 284" stroke="url(#primary)" stroke-width="3" stroke-linecap="round" opacity="0.35"/>
+  <path d="M91 219C202 271 314 228 407 173C538 96 689 83 816 155C925 217 990 299 1115 263" stroke="#94A3B8" stroke-width="2" stroke-linecap="round" opacity="0.22"/>
+
+  <g filter="url(#shadow)">
+    <rect x="192" y="122" width="816" height="554" rx="34" fill="#FFFFFF"/>
+    <rect x="192.5" y="122.5" width="815" height="553" rx="33.5" stroke="#E2E8F0"/>
+    <g clip-path="url(#cardClip)">
+      <rect x="192" y="122" width="816" height="80" fill="#F8FAFC"/>
+      <circle cx="240" cy="162" r="18" fill="#EF4444"/>
+      <path d="M231 158.5H249V168.5H231V158.5Z" fill="#FFFFFF"/>
+      <path d="M236 154.5H244L249 158.5H231L236 154.5Z" fill="#FFFFFF" opacity="0.86"/>
+      <text x="274" y="169" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="24" font-weight="700" fill="#0F172A">wait</text>
+      <rect x="767" y="145" width="46" height="34" rx="17" fill="#EFF6FF"/>
+      <rect x="827" y="145" width="46" height="34" rx="17" fill="#F1F5F9"/>
+      <circle cx="917" cy="162" r="8" fill="#10B981"/>
+      <circle cx="948" cy="162" r="8" fill="#F97316"/>
+
+      <rect x="232" y="238" width="292" height="142" rx="24" fill="#F8FAFC" stroke="#E2E8F0"/>
+      <rect x="556" y="238" width="412" height="142" rx="24" fill="#F8FAFC" stroke="#E2E8F0"/>
+      <text x="264" y="284" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="18" font-weight="700" fill="#0F172A">wawo</text>
+      <text x="264" y="318" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="13" font-weight="500" fill="#64748B">Shanghai VPS</text>
+      <rect x="264" y="340" width="128" height="10" rx="5" fill="#E2E8F0"/>
+      <rect x="264" y="340" width="88" height="10" rx="5" fill="#10B981"/>
+      <text x="424" y="349" text-anchor="end" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="13" font-weight="700" fill="#10B981">online</text>
+      <text x="588" y="285" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="13" font-weight="700" fill="#64748B">ACCOUNT</text>
+      <text x="904" y="286" text-anchor="end" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="27" font-weight="800" fill="#0F172A">¥199/year</text>
+      <text x="588" y="329" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="13" font-weight="700" fill="#64748B">REMAINING</text>
+      <text x="904" y="330" text-anchor="end" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="24" font-weight="800" fill="#F97316">40 days</text>
+
+      <g>
+        <rect x="232" y="416" width="160" height="104" rx="20" fill="#F8FAFC" stroke="#E2E8F0"/>
+        <text x="260" y="453" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="13" font-weight="700" fill="#64748B">CPU</text>
+        <text x="360" y="453" text-anchor="end" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="21" font-weight="800" fill="#0F172A">0.8%</text>
+        <rect x="260" y="477" width="100" height="8" rx="4" fill="#E2E8F0"/>
+        <rect x="260" y="477" width="28" height="8" rx="4" fill="#3B82F6"/>
+      </g>
+      <g>
+        <rect x="416" y="416" width="236" height="104" rx="20" fill="#F8FAFC" stroke="#E2E8F0"/>
+        <text x="444" y="453" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="13" font-weight="700" fill="#64748B">MEM</text>
+        <text x="620" y="453" text-anchor="end" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="21" font-weight="800" fill="#0F172A">16.3%</text>
+        <rect x="444" y="477" width="176" height="8" rx="4" fill="#E2E8F0"/>
+        <rect x="444" y="477" width="48" height="8" rx="4" fill="#8B5CF6"/>
+      </g>
+      <g>
+        <rect x="676" y="416" width="292" height="104" rx="20" fill="#F8FAFC" stroke="#E2E8F0"/>
+        <text x="704" y="453" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="13" font-weight="700" fill="#64748B">TRAFFIC</text>
+        <text x="928" y="453" text-anchor="end" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="21" font-weight="800" fill="#0F172A">2.18 GB</text>
+        <rect x="704" y="477" width="224" height="8" rx="4" fill="#E2E8F0"/>
+        <rect x="704" y="477" width="78" height="8" rx="4" fill="#F59E0B"/>
+      </g>
+
+      <rect x="232" y="552" width="736" height="72" rx="20" fill="#0F172A"/>
+      <text x="264" y="594" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="14" font-weight="700" fill="#CBD5E1">NETWORK</text>
+      <text x="560" y="594" text-anchor="middle" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="17" font-weight="800" fill="#10B981">up 0 B/s</text>
+      <text x="850" y="594" text-anchor="middle" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="17" font-weight="800" fill="#60A5FA">down 2.19 KB/s</text>
+    </g>
+  </g>
+</svg>
