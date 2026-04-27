@@ -457,6 +457,7 @@ Type=simple
 ExecStart=${BINARY_PATH} server -l 0.0.0.0:${port}
 WorkingDirectory=${DATA_DIR}
 Restart=always
+TimeoutStopSec=15s
 User=${RUNTIME_USER}
 Group=${RUNTIME_GROUP}
 UMask=0077
@@ -506,6 +507,44 @@ show_access_info() {
     log_info "  日志:    journalctl -u $SERVICE_NAME -f"
 }
 
+stop_service_quickly() {
+    local service_unit="${SERVICE_NAME}.service"
+    local timeout_seconds="${WAIT_SERVICE_STOP_TIMEOUT:-15}"
+
+    if ! systemctl is-active --quiet "$service_unit"; then
+        log_success "wait 服务未运行"
+        return 0
+    fi
+
+    log_step "停止 wait 服务..."
+    systemctl stop --no-block "$service_unit" >/dev/null 2>&1 || true
+
+    local i
+    for ((i = 0; i < timeout_seconds; i++)); do
+        if ! systemctl is-active --quiet "$service_unit"; then
+            systemctl reset-failed "$service_unit" >/dev/null 2>&1 || true
+            log_success "wait 服务已停止"
+            return 0
+        fi
+        sleep 1
+    done
+
+    log_info "wait 服务停止超过 ${timeout_seconds}s，强制结束旧进程..."
+    systemctl kill -s SIGKILL "$service_unit" >/dev/null 2>&1 || true
+
+    for ((i = 0; i < 5; i++)); do
+        if ! systemctl is-active --quiet "$service_unit"; then
+            systemctl reset-failed "$service_unit" >/dev/null 2>&1 || true
+            log_success "wait 服务已强制停止"
+            return 0
+        fi
+        sleep 1
+    done
+
+    log_error "wait 服务未能停止，请手动检查: systemctl status ${service_unit}"
+    return 1
+}
+
 # Upgrade function
 upgrade_wait() {
     log_step "升级 wait..."
@@ -520,8 +559,9 @@ upgrade_wait() {
         return 1
     fi
 
-    log_step "停止 wait 服务..."
-    systemctl stop ${SERVICE_NAME}.service
+    if ! stop_service_quickly; then
+        return 1
+    fi
 
     log_step "备份当前二进制文件..."
     local backup_path="${BINARY_PATH}.backup"
