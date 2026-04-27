@@ -108,3 +108,33 @@ func TestSaveClientRecalculatesExpiryWhenBillingCycleChanges(t *testing.T) {
 		t.Fatalf("expected recalculated expiry %s, got %s", expectedExpiry, stored.ExpiredAt.ToTime())
 	}
 }
+
+func TestSaveClientValidatesTrafficResetType(t *testing.T) {
+	clientUUID := uuid.NewString()
+	createTestClientRecord(t, models.Client{
+		UUID:  clientUUID,
+		Token: fmt.Sprintf("token-%s", clientUUID),
+	})
+
+	if err := SaveClient(map[string]interface{}{
+		"uuid":               clientUUID,
+		"traffic_reset_type": "weekly",
+	}); err == nil {
+		t.Fatal("expected invalid traffic_reset_type to fail")
+	}
+
+	if err := SaveClient(map[string]interface{}{
+		"uuid":               clientUUID,
+		"traffic_reset_type": "purchase_day",
+	}); err != nil {
+		t.Fatalf("expected valid traffic_reset_type to save: %v", err)
+	}
+
+	var stored models.Client
+	if err := dbcore.GetDBInstance().Where("uuid = ?", clientUUID).First(&stored).Error; err != nil {
+		t.Fatalf("failed to reload client: %v", err)
+	}
+	if stored.TrafficResetType != "purchase_day" {
+		t.Fatalf("expected purchase_day, got %q", stored.TrafficResetType)
+	}
+}

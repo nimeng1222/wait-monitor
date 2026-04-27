@@ -34,21 +34,22 @@ const (
 )
 
 var editableClientFields = map[string]struct{}{
-	"name":               {},
-	"remark":             {},
-	"public_remark":      {},
-	"weight":             {},
-	"price":              {},
-	"billing_cycle":      {},
-	"auto_renewal":       {},
-	"currency":           {},
-	"purchase_date":      {},
-	"expired_at":         {},
-	"group":              {},
-	"tags":               {},
-	"hidden":             {},
-	"traffic_limit":      {},
-	"traffic_limit_type": {},
+	"name":                {},
+	"remark":              {},
+	"public_remark":       {},
+	"weight":              {},
+	"price":               {},
+	"billing_cycle":       {},
+	"auto_renewal":        {},
+	"currency":            {},
+	"purchase_date":       {},
+	"expired_at":          {},
+	"group":               {},
+	"tags":                {},
+	"hidden":              {},
+	"traffic_limit":       {},
+	"traffic_limit_type":  {},
+	"traffic_reset_type": {},
 }
 
 func buildAdminClientResponse(client models.Client) gin.H {
@@ -83,6 +84,7 @@ func buildAdminClientResponse(client models.Client) gin.H {
 		"hidden":             client.Hidden,
 		"traffic_limit":      client.TrafficLimit,
 		"traffic_limit_type": client.TrafficLimitType,
+		"traffic_reset_type": client.TrafficResetType,
 		"created_at":         client.CreatedAt,
 		"updated_at":         client.UpdatedAt,
 	}

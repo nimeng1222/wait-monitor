@@ -79,6 +79,45 @@ func GetLatestRecord(uuid string) (Record []models.Record, err error) {
 	return
 }
 
+func GetFirstRecordAtOrAfter(uuid string, start, end time.Time) (models.Record, bool, error) {
+	db := dbcore.GetDBInstance()
+	var candidates []models.Record
+
+	queryFirst := func(table string) error {
+		var record models.Record
+		query := db.Where("client = ? AND time >= ? AND time <= ?", uuid, start, end).Order("time ASC").Limit(1)
+		if table != "" {
+			query = query.Table(table)
+		}
+		result := query.Find(&record)
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected > 0 {
+			candidates = append(candidates, record)
+		}
+		return nil
+	}
+
+	if err := queryFirst(""); err != nil {
+		return models.Record{}, false, err
+	}
+	if err := queryFirst("records_long_term"); err != nil {
+		return models.Record{}, false, err
+	}
+	if len(candidates) == 0 {
+		return models.Record{}, false, nil
+	}
+
+	first := candidates[0]
+	for _, candidate := range candidates[1:] {
+		if candidate.Time.ToTime().Before(first.Time.ToTime()) {
+			first = candidate
+		}
+	}
+	return first, true, nil
+}
+
 func DeleteRecordBefore(before time.Time) error {
 	db := dbcore.GetDBInstance()
 	db.Table("records_long_term").Where("time < ?", before).Delete(&models.Record{})

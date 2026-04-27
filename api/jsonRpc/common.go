@@ -14,6 +14,7 @@ import (
 	"github.com/wait/wait/database"
 	"github.com/wait/wait/database/clients"
 	"github.com/wait/wait/database/models"
+	recordsdb "github.com/wait/wait/database/records"
 	"github.com/wait/wait/database/tasks"
 	"github.com/wait/wait/utils"
 	"github.com/wait/wait/utils/rpc"
@@ -40,6 +41,79 @@ type pingStat struct {
 	Loss   float64 `json:"loss"` // 丢包率 %
 	Min    int     `json:"min"`
 	Max    int     `json:"max"`
+}
+
+func daysInMonth(year int, month time.Month) int {
+	return time.Date(year, month+1, 0, 0, 0, 0, 0, models.GetAppLocation()).Day()
+}
+
+func monthlyAnchor(year int, month time.Month, day int) time.Time {
+	if day < 1 {
+		day = 1
+	}
+	maxDay := daysInMonth(year, month)
+	if day > maxDay {
+		day = maxDay
+	}
+	return time.Date(year, month, day, 0, 0, 0, 0, models.GetAppLocation())
+}
+
+func trafficResetWindow(client models.Client, now time.Time) (time.Time, time.Time, bool) {
+	now = now.In(models.GetAppLocation())
+	switch client.TrafficResetType {
+	case "month_start":
+		start := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, models.GetAppLocation())
+		return start, start.AddDate(0, 1, 0), true
+	case "purchase_day":
+		purchaseDate := client.PurchaseDate.ToTime()
+		if purchaseDate.IsZero() {
+			return time.Time{}, time.Time{}, false
+		}
+		day := purchaseDate.In(models.GetAppLocation()).Day()
+		start := monthlyAnchor(now.Year(), now.Month(), day)
+		if start.After(now) {
+			start = monthlyAnchor(now.AddDate(0, -1, 0).Year(), now.AddDate(0, -1, 0).Month(), day)
+		}
+		end := monthlyAnchor(start.AddDate(0, 1, 0).Year(), start.AddDate(0, 1, 0).Month(), day)
+		return start, end, true
+	default:
+		return time.Time{}, time.Time{}, false
+	}
+}
+
+func subtractCounter(current, baseline int64) int64 {
+	if current < 0 {
+		return 0
+	}
+	if baseline < 0 || current < baseline {
+		return current
+	}
+	return current - baseline
+}
+
+func cycleTrafficTotals(uuid string, client models.Client, rep *common.Report) (int64, int64) {
+	if rep == nil {
+		return 0, 0
+	}
+	currentUp := rep.Network.TotalUp
+	currentDown := rep.Network.TotalDown
+	start, _, ok := trafficResetWindow(client, rep.UpdatedAt)
+	if !ok {
+		return currentUp, currentDown
+	}
+	baseline, found, err := recordsdb.GetFirstRecordAtOrAfter(uuid, start, rep.UpdatedAt)
+	if err != nil || !found {
+		return currentUp, currentDown
+	}
+	return subtractCounter(currentUp, baseline.NetTotalUp), subtractCounter(currentDown, baseline.NetTotalDown)
+}
+
+func mapKeys[T any](input map[string]T) []string {
+	keys := make([]string, 0, len(input))
+	for key := range input {
+		keys = append(keys, key)
+	}
+	return keys
 }
 
 // getPingStatsForNode 计算并缓存节点最近 1 小时 ping 统计
@@ -346,6 +420,8 @@ func getNodesLatestStatus(ctx context.Context, req *rpc.JsonRpcRequest) (any, *r
 		NetOut         int64               `json:"net_out"`
 		NetTotalUp     int64               `json:"net_total_up"`
 		NetTotalDown   int64               `json:"net_total_down"`
+		NetCycleUp     int64               `json:"net_cycle_up"`
+		NetCycleDown   int64               `json:"net_cycle_down"`
 		Process        int                 `json:"process"`
 		Connections    int                 `json:"connections"`
 		ConnectionsUdp int                 `json:"connections_udp"`
@@ -355,6 +431,14 @@ func getNodesLatestStatus(ctx context.Context, req *rpc.JsonRpcRequest) (any, *r
 	}
 
 	respMap := make(map[string]recordLike, len(latest))
+	clientList, err := clients.GetClientsByUUIDs(mapKeys(latest))
+	if err != nil {
+		return nil, rpc.MakeError(rpc.InternalError, "Failed to get client settings", err.Error())
+	}
+	clientByUUID := make(map[string]models.Client, len(clientList))
+	for _, client := range clientList {
+		clientByUUID[client.UUID] = client
+	}
 
 	// 预取所有 ping 任务
 	pingTasks, _ := tasks.GetAllPingTasks()
@@ -364,6 +448,7 @@ func getNodesLatestStatus(ctx context.Context, req *rpc.JsonRpcRequest) (any, *r
 			return
 		}
 		stats := getPingStatsForNode(uuid, pingTasks)
+		cycleUp, cycleDown := cycleTrafficTotals(uuid, clientByUUID[uuid], rep)
 		rl := recordLike{
 			Client:         uuid,
 			Time:           models.FromTime(rep.UpdatedAt),
@@ -383,6 +468,8 @@ func getNodesLatestStatus(ctx context.Context, req *rpc.JsonRpcRequest) (any, *r
 			NetOut:         rep.Network.Up,
 			NetTotalUp:     rep.Network.TotalUp,
 			NetTotalDown:   rep.Network.TotalDown,
+			NetCycleUp:     cycleUp,
+			NetCycleDown:   cycleDown,
 			Process:        rep.Process,
 			Connections:    rep.Connections.TCP + rep.Connections.UDP,
 			ConnectionsUdp: rep.Connections.UDP,

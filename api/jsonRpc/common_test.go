@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"testing"
+	"time"
 
+	"github.com/wait/wait/database/models"
 	"github.com/wait/wait/utils/rpc"
 )
 
@@ -77,6 +79,27 @@ func TestGetNodeRecentStatusFailsWhenHiddenLookupFails(t *testing.T) {
 	}
 	if jerr.Code != rpc.InternalError {
 		t.Fatalf("expected internal error code %d, got %d", rpc.InternalError, jerr.Code)
+	}
+}
+
+func TestTrafficResetWindowUsesMonthlyPurchaseDay(t *testing.T) {
+	loc := models.GetAppLocation()
+	purchaseDate := time.Date(2026, time.January, 16, 0, 0, 0, 0, loc)
+	now := time.Date(2026, time.April, 27, 12, 0, 0, 0, loc)
+
+	start, end, ok := trafficResetWindow(models.Client{
+		TrafficResetType: "purchase_day",
+		PurchaseDate:     models.FromTime(purchaseDate),
+		BillingCycle:     90,
+	}, now)
+	if !ok {
+		t.Fatal("expected purchase-day reset window")
+	}
+
+	expectedStart := time.Date(2026, time.April, 16, 0, 0, 0, 0, loc)
+	expectedEnd := time.Date(2026, time.May, 16, 0, 0, 0, 0, loc)
+	if !start.Equal(expectedStart) || !end.Equal(expectedEnd) {
+		t.Fatalf("expected %s -> %s, got %s -> %s", expectedStart, expectedEnd, start, end)
 	}
 }
 

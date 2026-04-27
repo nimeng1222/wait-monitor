@@ -620,6 +620,30 @@ func normalizeBillingUpdates(db *gorm.DB, clientUUID string, updates map[string]
 	return nil
 }
 
+func normalizeTrafficResetTypeUpdate(updates map[string]interface{}) error {
+	value, exists := updates["traffic_reset_type"]
+	if !exists {
+		return nil
+	}
+
+	resetType, ok := value.(string)
+	if !ok {
+		return fmt.Errorf("traffic_reset_type must be a string")
+	}
+	resetType = strings.TrimSpace(resetType)
+	if resetType == "" {
+		resetType = "none"
+	}
+
+	switch resetType {
+	case "none", "month_start", "purchase_day":
+		updates["traffic_reset_type"] = resetType
+		return nil
+	default:
+		return fmt.Errorf("traffic_reset_type must be one of none, month_start, purchase_day")
+	}
+}
+
 func SaveClient(updates map[string]interface{}) error {
 	db := dbcore.GetDBInstance()
 	clientUUID, ok := updates["uuid"].(string)
@@ -633,6 +657,9 @@ func SaveClient(updates map[string]interface{}) error {
 	}
 
 	if err := normalizeBillingUpdates(db, clientUUID, updates); err != nil {
+		return err
+	}
+	if err := normalizeTrafficResetTypeUpdate(updates); err != nil {
 		return err
 	}
 
