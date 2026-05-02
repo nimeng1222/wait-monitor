@@ -34,10 +34,10 @@ func TestRemoveInitialAdminCredentialsAfterFirstSuccessLogin(t *testing.T) {
 		_ = os.Chdir(originalWD)
 	}()
 
-	if err := os.MkdirAll(filepath.Dir(initialAdminCredentialsPath), 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(InitialAdminCredentialsPath), 0o700); err != nil {
 		t.Fatalf("failed to create data directory: %v", err)
 	}
-	if err := os.WriteFile(initialAdminCredentialsPath, []byte(`{"username":"admin","password":"secret"}`), 0o600); err != nil {
+	if err := os.WriteFile(InitialAdminCredentialsPath, []byte(`{"username":"admin","password":"secret"}`), 0o600); err != nil {
 		t.Fatalf("failed to create credentials file: %v", err)
 	}
 
@@ -54,7 +54,7 @@ func TestRemoveInitialAdminCredentialsAfterFirstSuccessLogin(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("expected status 200, got %d", w.Code)
 	}
-	if _, err := os.Stat(initialAdminCredentialsPath); !os.IsNotExist(err) {
+	if _, err := os.Stat(InitialAdminCredentialsPath); !os.IsNotExist(err) {
 		t.Fatalf("expected credentials file to be removed, stat err=%v", err)
 	}
 }

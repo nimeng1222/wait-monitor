@@ -1,0 +1,203 @@
+package cmd
+
+import (
+	"github.com/gin-gonic/gin"
+	"github.com/wait/wait/api"
+	"github.com/wait/wait/api/admin"
+	"github.com/wait/wait/api/admin/clipboard"
+	log_api "github.com/wait/wait/api/admin/log"
+	"github.com/wait/wait/api/admin/notification"
+	"github.com/wait/wait/api/admin/test"
+	"github.com/wait/wait/api/admin/update"
+	"github.com/wait/wait/api/client"
+	"github.com/wait/wait/api/jsonRpc"
+	public_api "github.com/wait/wait/api/public"
+	"github.com/wait/wait/api/terminal"
+	"github.com/wait/wait/public"
+)
+
+// RegisterRoutes registers all HTTP routes on the given gin.Engine.
+// Extracted from server.go to reduce startup complexity.
+func RegisterRoutes(r *gin.Engine) {
+	// Public routes
+	r.POST("/api/login", public_api.Login)
+	r.GET("/api/me", public_api.GetMe)
+	r.GET("/api/clients", api.GetClients)
+	r.GET("/api/nodes", public_api.GetNodesInformation)
+	r.GET("/api/public", public_api.GetPublicSettings)
+	r.GET("/api/oauth", public_api.OAuth)
+	r.GET("/api/oauth_callback", public_api.OAuthCallback)
+	r.POST("/api/logout", api.RequireCSRF(), public_api.Logout)
+	r.GET("/api/version", public_api.GetVersion)
+	r.GET("/api/recent/:uuid", public_api.GetClientRecentRecords)
+
+	r.GET("/api/records/load", public_api.GetRecordsByUUID)
+	r.GET("/api/records/ping", public_api.GetPingRecords)
+	r.GET("/api/task/ping", public_api.GetPublicPingTasks)
+	r.GET("/api/rpc2", jsonRpc.OnRpcRequest)
+	r.POST("/api/rpc2", jsonRpc.OnRpcRequest)
+	r.GET("/api/mjpeg_live", public_api.MjpegLiveHandler)
+
+	// Agent routes
+	r.POST("/api/clients/register", client.RegisterClient)
+	tokenAuthrized := r.Group("/api/clients", api.RequireRole(api.RoleAdmin, api.RoleClient))
+	{
+		tokenAuthrized.GET("/report", client.WebSocketReport)
+		tokenAuthrized.POST("/uploadBasicInfo", client.UploadBasicInfo)
+		tokenAuthrized.POST("/report", client.UploadReport)
+		tokenAuthrized.GET("/terminal", terminal.EstablishConnection)
+		tokenAuthrized.POST("/task/result", client.TaskResult)
+		tokenAuthrized.GET("/ping/tasks", client.GetPingTasks)
+		tokenAuthrized.POST("/ping/result", client.UploadPingResult)
+	}
+
+	// Admin routes
+	adminAuthrized := r.Group("/api/admin", api.RequireRole(api.RoleAdmin), api.RequireCSRF())
+	adminJSON := adminAuthrized.Group("", api.LimitRequestBody(1<<20))
+	{
+		adminAuthrized.GET("/download/backup", admin.DownloadBackup)
+		adminAuthrized.POST("/upload/backup", admin.UploadBackup)
+
+		// test
+		testGroup := adminJSON.Group("/test")
+		{
+			testGroup.GET("/geoip", test.TestGeoIp)
+			testGroup.POST("/sendMessage", test.TestSendMessage)
+		}
+
+		// update
+		updateGroup := adminJSON.Group("/update")
+		{
+			updateGroup.POST("/mmdb", update.UpdateMmdbGeoIP)
+			updateGroup.POST("/user", update.UpdateUser)
+			updateGroup.POST("/favicon", update.DeleteFavicon)
+		}
+		adminAuthrized.PUT("/update/favicon", update.UploadFavicon)
+
+		// tasks
+		taskGroup := adminJSON.Group("/task")
+		{
+			taskGroup.GET("/all", admin.GetTasks)
+			taskGroup.POST("/exec", admin.Exec)
+			taskGroup.GET("/:task_id", admin.GetTaskById)
+			taskGroup.GET("/:task_id/result", admin.GetTaskResultsByTaskId)
+			taskGroup.GET("/:task_id/result/:uuid", admin.GetSpecificTaskResult)
+			taskGroup.GET("/client/:uuid", admin.GetTasksByClientId)
+		}
+
+		// settings
+		settingsGroup := adminJSON.Group("/settings")
+		{
+			settingsGroup.GET("/", admin.GetSettings)
+			settingsGroup.POST("/", admin.EditSettings)
+			settingsGroup.POST("/oidc", admin.SetOidcProvider)
+			settingsGroup.GET("/oidc", admin.GetOidcProvider)
+			settingsGroup.POST("/message-sender", admin.SetMessageSenderProvider)
+			settingsGroup.GET("/message-sender", admin.GetMessageSenderProvider)
+		}
+
+		// themes
+		themeGroup := adminJSON.Group("/theme")
+		{
+			themeGroup.GET("/list", admin.ListThemes)
+			themeGroup.POST("/delete", admin.DeleteTheme)
+			themeGroup.POST("/set", admin.SetTheme)
+			themeGroup.POST("/update", admin.UpdateTheme)
+			themeGroup.POST("/settings", admin.UpdateThemeSettings)
+		}
+		adminAuthrized.PUT("/theme/upload", admin.UploadTheme)
+		adminAuthrized.POST("/theme/import", admin.ImportTheme)
+
+		// clients
+		clientGroup := adminJSON.Group("/client")
+		{
+			clientGroup.POST("/add", admin.AddClient)
+			clientGroup.GET("/list", admin.ListClients)
+			clientGroup.GET("/:uuid", admin.GetClient)
+			clientGroup.POST("/:uuid/edit", admin.EditClient)
+			clientGroup.POST("/:uuid/remove", admin.RemoveClient)
+			clientGroup.POST("/:uuid/force-remove", admin.ForceRemoveClient)
+			clientGroup.GET("/:uuid/token", admin.GetClientToken)
+			clientGroup.POST("/order", admin.OrderWeight)
+			clientGroup.GET("/:uuid/terminal", terminal.RequestTerminal)
+		}
+
+		// records
+		recordGroup := adminJSON.Group("/record")
+		{
+			recordGroup.POST("/clear", admin.ClearRecord)
+			recordGroup.POST("/clear/all", admin.ClearAllRecords)
+		}
+
+		// oauth2
+		oauth2Group := adminJSON.Group("/oauth2")
+		{
+			oauth2Group.POST("/bind", admin.BindingExternalAccount)
+			oauth2Group.POST("/unbind", admin.UnbindExternalAccount)
+		}
+
+		sessionGroup := adminJSON.Group("/session")
+		{
+			sessionGroup.GET("/get", admin.GetSessions)
+			sessionGroup.POST("/remove", admin.DeleteSession)
+			sessionGroup.POST("/remove/all", admin.DeleteAllSession)
+		}
+
+		two_factorGroup := adminJSON.Group("/2fa")
+		{
+			two_factorGroup.GET("/generate", admin.Generate2FA)
+			two_factorGroup.POST("/enable", admin.Enable2FA)
+			two_factorGroup.POST("/disable", admin.Disable2FA)
+		}
+
+		adminJSON.GET("/logs", log_api.GetLogs)
+
+		// clipboard
+		clipboardGroup := adminJSON.Group("/clipboard")
+		{
+			clipboardGroup.GET("/:id", clipboard.GetClipboard)
+			clipboardGroup.GET("", clipboard.ListClipboard)
+			clipboardGroup.POST("", clipboard.CreateClipboard)
+			clipboardGroup.POST("/:id", clipboard.UpdateClipboard)
+			clipboardGroup.POST("/remove", clipboard.BatchDeleteClipboard)
+			clipboardGroup.POST("/:id/remove", clipboard.DeleteClipboard)
+		}
+
+		notificationGroup := adminJSON.Group("/notification")
+		{
+			notificationGroup.GET("/offline", notification.ListOfflineNotifications)
+			notificationGroup.POST("/offline/edit", notification.EditOfflineNotification)
+			notificationGroup.POST("/offline/enable", notification.EnableOfflineNotification)
+			notificationGroup.POST("/offline/disable", notification.DisableOfflineNotification)
+			loadAlertGroup := notificationGroup.Group("/load")
+			{
+				loadAlertGroup.GET("/", notification.GetAllLoadNotifications)
+				loadAlertGroup.POST("/add", notification.AddLoadNotification)
+				loadAlertGroup.POST("/delete", notification.DeleteLoadNotification)
+				loadAlertGroup.POST("/edit", notification.EditLoadNotification)
+			}
+		}
+
+		pingTaskGroup := adminJSON.Group("/ping")
+		{
+			pingTaskGroup.GET("/", admin.GetAllPingTasks)
+			pingTaskGroup.POST("/add", admin.AddPingTask)
+			pingTaskGroup.POST("/delete", admin.DeletePingTask)
+			pingTaskGroup.POST("/edit", admin.EditPingTask)
+			pingTaskGroup.POST("/order", admin.OrderPingTask)
+		}
+
+		subscriptionGroup := adminJSON.Group("/subscription")
+		{
+			subscriptionGroup.GET("/list", admin.ListSubscriptions)
+			subscriptionGroup.POST("/add", admin.AddSubscription)
+			subscriptionGroup.POST("/:id/edit", admin.EditSubscription)
+			subscriptionGroup.POST("/:id/remove", admin.RemoveSubscription)
+			subscriptionGroup.GET("/stats", admin.GetSubscriptionStats)
+		}
+	}
+
+	public.Static(r.Group("/"), func(handlers ...gin.HandlerFunc) {
+		r.NoRoute(handlers...)
+	})
+}

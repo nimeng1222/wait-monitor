@@ -210,6 +210,101 @@ func TestValidateThemeRemoteURLAllowsHTTPWhenCompatEnabled(t *testing.T) {
 	}
 }
 
+// TestSanitizeThemeArchivePathRejectsDirectoryTraversal ensures that entries
+// containing "../" are rejected to prevent path traversal attacks.
+func TestSanitizeThemeArchivePathRejectsDirectoryTraversal(t *testing.T) {
+	cases := []string{
+		"../etc/passwd",
+		"../../secret",
+		"assets/../../outside.txt",
+		"..",
+	}
+	for _, name := range cases {
+		result, err := sanitizeThemeArchivePath(name)
+		if err == nil && result != "" {
+			t.Fatalf("expected path traversal %q to be rejected, got result %q", name, result)
+		}
+	}
+}
+
+// TestSanitizeThemeArchivePathRejectsAbsolutePaths ensures that entries
+// containing absolute paths are rejected.
+func TestSanitizeThemeArchivePathRejectsAbsolutePaths(t *testing.T) {
+	cases := []string{
+		"/etc/passwd",
+		"/tmp/malicious",
+	}
+	for _, name := range cases {
+		_, err := sanitizeThemeArchivePath(name)
+		if err == nil {
+			t.Fatalf("expected absolute path %q to be rejected", name)
+		}
+		if !strings.Contains(err.Error(), "绝对路径") {
+			t.Fatalf("expected absolute path error for %q, got %v", name, err)
+		}
+	}
+}
+
+// TestSanitizeThemeArchivePathAcceptsValidEntries ensures that normal
+// relative paths are accepted.
+func TestSanitizeThemeArchivePathAcceptsValidEntries(t *testing.T) {
+	cases := []struct {
+		input    string
+		expected string
+	}{
+		{"templates/index.html", "templates/index.html"},
+		{"assets/preview.png", "assets/preview.png"},
+		{"wait-theme.json", "wait-theme.json"},
+	}
+	for _, tc := range cases {
+		result, err := sanitizeThemeArchivePath(tc.input)
+		if err != nil {
+			t.Fatalf("unexpected error for %q: %v", tc.input, err)
+		}
+		if result != tc.expected {
+			t.Fatalf("expected %q, got %q", tc.expected, result)
+		}
+	}
+}
+
+// TestExtractThemeArchiveEntriesRejectsPathTraversal verifies that a zip
+// containing "../" directory traversal entries is rejected at extraction time.
+func TestExtractThemeArchiveEntriesRejectsPathTraversal(t *testing.T) {
+	rootDir := t.TempDir()
+
+	// Create a zip with a path traversal entry
+	zipPath := filepath.Join(t.TempDir(), "evil.zip")
+	file, err := os.Create(zipPath)
+	if err != nil {
+		t.Fatalf("failed to create zip: %v", err)
+	}
+	zw := zip.NewWriter(file)
+	// Write a normal entry first
+	w, _ := zw.Create("wait-theme.json")
+	io.WriteString(w, `{"name":"Evil"}`)
+	// Write a traversal entry using raw header to bypass zip.Create sanitization
+	header := &zip.FileHeader{
+		Name:   "../../../etc/evil.txt",
+		Method: zip.Store,
+	}
+	header.SetMode(0o644)
+	w2, err := zw.CreateHeader(header)
+	if err != nil {
+		t.Fatalf("failed to create header: %v", err)
+	}
+	io.WriteString(w2, "malicious")
+	zw.Close()
+	file.Close()
+
+	err = extractThemeArchiveEntries(openThemeZipEntries(t, zipPath), rootDir)
+	if err == nil {
+		t.Fatal("expected path traversal extraction to fail")
+	}
+	if !strings.Contains(err.Error(), "非法路径") {
+		t.Fatalf("expected illegal path error, got %v", err)
+	}
+}
+
 func TestResolveThemeDownloadURLRejectsHTTPGitHubRepoByDefault(t *testing.T) {
 	prev := allowInsecureThemeImport
 	allowInsecureThemeImport = func() bool { return false }

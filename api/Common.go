@@ -36,6 +36,14 @@ func ApplyRequestBodyLimit(c *gin.Context, maxBytes int64) {
 
 func LimitRequestBody(maxBytes int64) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		if maxBytes <= 0 {
+			maxBytes = defaultRequestBodyLimitBytes
+		}
+		if c.Request.ContentLength > maxBytes {
+			RespondError(c, http.StatusRequestEntityTooLarge, "Request body too large")
+			c.Abort()
+			return
+		}
 		ApplyRequestBodyLimit(c, maxBytes)
 		c.Next()
 	}

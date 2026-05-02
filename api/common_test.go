@@ -26,8 +26,8 @@ func TestLimitRequestBodyRejectsOversizedPayload(t *testing.T) {
 	w := httptest.NewRecorder()
 	router.ServeHTTP(w, req)
 
-	if w.Code != http.StatusBadRequest {
-		t.Fatalf("expected oversized request to fail with 400, got %d", w.Code)
+	if w.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected oversized request to fail with 413, got %d", w.Code)
 	}
 }
 
