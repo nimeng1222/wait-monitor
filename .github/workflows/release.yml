@@ -1,8 +1,9 @@
 name: Attach Release Binaries
 
 on:
-  release:
-    types: [published]
+  # Unified releases are built and published by nimeng1222/wait-release.
+  # Keep this workflow as a manual fallback to avoid duplicate release assets.
+  workflow_dispatch:
 
 permissions:
   contents: write
