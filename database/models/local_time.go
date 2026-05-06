@@ -15,7 +15,7 @@ import (
 type LocalTime time.Time
 
 // Value implements the driver.Valuer interface.
-// It converts UTCTime to a TEXT format that the database understands.
+// It converts LocalTime to a TEXT format that the database understands.
 // The time is formatted as a string in the application's local timezone, without timezone information.
 func (t LocalTime) Value() (driver.Value, error) {
 	if time.Time(t).IsZero() {
@@ -25,7 +25,7 @@ func (t LocalTime) Value() (driver.Value, error) {
 }
 
 // Scan implements the sql.Scanner interface.
-// It scans a value from the database into a UTCTime object.
+// It scans a value from the database into a LocalTime object.
 func (t *LocalTime) Scan(v interface{}) error {
 	if v == nil {
 		*t = LocalTime(time.Time{})
@@ -49,11 +49,11 @@ func (t *LocalTime) Scan(v interface{}) error {
 	case string:
 		return t.parseTime(val, loc)
 	default:
-		return fmt.Errorf("UTCTime scan source was not string, []byte or time.Time: %T (%v)", v, v)
+		return fmt.Errorf("LocalTime scan source was not string, []byte or time.Time: %T (%v)", v, v)
 	}
 }
 
-// parseTime handles parsing a string into UTCTime.
+// parseTime handles parsing a string into LocalTime.
 func (t *LocalTime) parseTime(timeStr string, loc *time.Location) error {
 	timeStr = strings.TrimSpace(timeStr)
 	if timeStr == "" {
@@ -73,11 +73,11 @@ func (t *LocalTime) parseTime(timeStr string, loc *time.Location) error {
 			return nil
 		}
 	}
-	return fmt.Errorf("unable to parse time string '%s' into UTCTime", timeStr)
+	return fmt.Errorf("unable to parse time string '%s' into LocalTime", timeStr)
 }
 
 // MarshalJSON implements the json.Marshaler interface.
-// Serializes UTCTime to JSON in RFC3339 format with the correct timezone offset.
+// Serializes LocalTime to JSON in RFC3339 format with the correct timezone offset.
 func (t LocalTime) MarshalJSON() ([]byte, error) {
 	if time.Time(t).IsZero() {
 		return []byte("null"), nil
@@ -87,7 +87,7 @@ func (t LocalTime) MarshalJSON() ([]byte, error) {
 }
 
 // UnmarshalJSON implements the json.Unmarshaler interface.
-// Deserializes JSON string (RFC3339 or common formats) into UTCTime.
+// Deserializes JSON string (RFC3339 or common formats) into LocalTime.
 func (t *LocalTime) UnmarshalJSON(data []byte) error {
 	s := string(data)
 	if s == "null" || s == `""` {
@@ -100,10 +100,10 @@ func (t *LocalTime) UnmarshalJSON(data []byte) error {
 	return t.parseTime(s, loc)
 }
 
-// ToTime converts UTCTime to Go's native time.Time type.
+// ToTime converts LocalTime to Go's native time.Time type.
 func (t LocalTime) ToTime() time.Time { return time.Time(t) }
 
-// FromTime converts Go's native time.Time type to UTCTime.
+// FromTime converts Go's native time.Time type to LocalTime.
 func FromTime(t time.Time) LocalTime { return LocalTime(t) }
 
 // Now returns the current time in the application's configured location.

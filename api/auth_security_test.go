@@ -108,3 +108,83 @@ func TestRequireCSRFRejectsMismatchBetweenHeaderAndCookie(t *testing.T) {
 		t.Fatalf("expected 403 when CSRF header != cookie, got %d", w.Code)
 	}
 }
+
+func TestRequireRoleAdminRouteRejectsGuest(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	router := gin.New()
+	router.GET("/admin-only", RequireRole(RoleAdmin), func(c *gin.Context) {
+		c.Status(http.StatusOK)
+	})
+
+	req := httptest.NewRequest(http.MethodGet, "/admin-only", nil)
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for guest on admin route, got %d", w.Code)
+	}
+}
+
+func TestRequireRoleAdminRouteRejectsClient(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	router := gin.New()
+	router.Use(func(c *gin.Context) {
+		c.Set("role", RoleClient)
+		c.Next()
+	})
+	router.GET("/admin-only", RequireRole(RoleAdmin), func(c *gin.Context) {
+		c.Status(http.StatusOK)
+	})
+
+	req := httptest.NewRequest(http.MethodGet, "/admin-only", nil)
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for client on admin route, got %d", w.Code)
+	}
+}
+
+func TestRequireRoleAdminRouteAllowsAdmin(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	router := gin.New()
+	router.Use(func(c *gin.Context) {
+		c.Set("role", RoleAdmin)
+		c.Next()
+	})
+	router.GET("/admin-only", RequireRole(RoleAdmin), func(c *gin.Context) {
+		c.Status(http.StatusOK)
+	})
+
+	req := httptest.NewRequest(http.MethodGet, "/admin-only", nil)
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200 for admin on admin route, got %d", w.Code)
+	}
+}
+
+func TestRequireRoleMultiRoleAllowsClient(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	router := gin.New()
+	router.Use(func(c *gin.Context) {
+		c.Set("role", RoleClient)
+		c.Next()
+	})
+	router.GET("/agent-route", RequireRole(RoleAdmin, RoleClient), func(c *gin.Context) {
+		c.Status(http.StatusOK)
+	})
+
+	req := httptest.NewRequest(http.MethodGet, "/agent-route", nil)
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200 for client on admin+client route, got %d", w.Code)
+	}
+}

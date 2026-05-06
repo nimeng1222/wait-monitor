@@ -31,7 +31,7 @@ func GetSubscriptionByID(id uint) (models.Subscription, error) {
 	err := db.Where("id = ?", id).First(&sub).Error
 	if err != nil {
 		if err.Error() == "record not found" {
-			return models.Subscription{}, fmt.Errorf("订阅不存在: %d", id)
+			return models.Subscription{}, fmt.Errorf("subscription not found: %d", id)
 		}
 		return models.Subscription{}, err
 	}

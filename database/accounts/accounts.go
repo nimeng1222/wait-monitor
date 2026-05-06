@@ -64,7 +64,7 @@ func ForceResetPassword(username, passwd string) (err error) {
 		return result.Error
 	}
 	if result.RowsAffected == 0 {
-		return fmt.Errorf("无法找到用户名")
+		return fmt.Errorf("user not found")
 	}
 	return nil
 }
@@ -173,7 +173,7 @@ func GetUserBySSO(ssoID string) (user models.User, err error) {
 	}
 
 	// 如果找不到用户，返回明确的错误信息
-	return models.User{}, fmt.Errorf("用户不存在：%s", ssoID)
+	return models.User{}, fmt.Errorf("user not found: %s", ssoID)
 }
 
 func LegacyPasswordUserCount() (int64, error) {

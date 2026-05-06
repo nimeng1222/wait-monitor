@@ -406,7 +406,7 @@ func GetClientBasicInfo(uuid string) (client models.Client, err error) {
 	err = db.Where("uuid = ?", uuid).First(&client).Error
 	if err != nil {
 		if err == gorm.ErrRecordNotFound {
-			return models.Client{}, fmt.Errorf("客户端不存在: %s", uuid)
+			return models.Client{}, fmt.Errorf("client not found: %s", uuid)
 		}
 		return models.Client{}, err
 	}

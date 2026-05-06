@@ -1,0 +1,48 @@
+# wait-main — Backend
+
+## OVERVIEW
+Go backend: Gin HTTP + gRPC, GORM/SQLite, Cobra CLI, WebSocket agents.
+
+## STRUCTURE
+```
+wait-main/
+├── cmd/          # CLI entry (Cobra: server, chpasswd, nezha_compat)
+├── api/          # HTTP handlers (admin/, public/, client/, terminal/, ws.go)
+├── database/     # GORM layer (models/, dbcore/, clients/, tasks/, records/)
+├── ws/           # WebSocket server + agent presence tracking
+├── utils/        # Shared: rpc/, geoip/, notifier/, renewal/, cloudflared/
+├── config/       # Config struct + legacy Nezha compat
+├── compat/nezha/ # Protobuf generated (DO NOT EDIT)
+├── common/       # Module registration
+├── public/       # Static assets (defaultTheme = built frontend)
+└── utils/gin.go  # Gin helper (CORS, CSRF, auth middlewares)
+```
+
+## WHERE TO LOOK
+| Task | Location |
+|------|----------|
+| API routes | `api/admin/`, `api/public/`, `api/client/`, `api/terminal/` |
+| DB models | `database/models/` (Client, User, Notification, Record, etc.) |
+| WS logic | `ws/` (origin check, presence, safeConn) |
+| CLI commands | `cmd/root.go`, `cmd/server.go`, `cmd/chpasswd.go` |
+| Config | `config/config.go` (ServerConfig struct) |
+| Utilities | `utils/rpc/` (gRPC to agent), `utils/geoip/`, `utils/notifier/` |
+
+## CONVENTIONS
+- Handler pattern: `api/{group}/{feature}.go` + `_test.go` colocated
+- DB access: GORM with `database/models/` structs, services in `database/{subdomain}/`
+- Middleware: `utils/gin.go` exports `Auth()` and `CSRF()` middleware
+- gRPC: `utils/rpc/` uses protobuf in `compat/nezha/proto/`
+- `SafeMap[K,V]` = thread-safe generic map (see `utils/safeMap.go`)
+- Go module: `github.com/wait/wait` (see root for details)
+
+## ANTI-PATTERNS
+- `compat/nezha/` — protobuf generated, DO NOT EDIT
+- No `utils/gin.go` middleware bypass (use exported `Auth()`, `CSRF()`)
+
+## COMMANDS
+```bash
+go run . server              # Start Gin server (port 8080 default)
+go test ./...                # Run 53 tests
+go build -o wait .           # Build binary
+```
