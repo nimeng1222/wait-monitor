@@ -114,7 +114,7 @@ func RequestTerminal(c *gin.Context) {
 		return nil
 	})
 
-	clientConn := ws.GetConnectedClients()[uuid]
+	clientConn, _ := ws.GetConnectedClient(uuid)
 	if clientConn == nil {
 		auditlog.Log(c.ClientIP(), userUUID, buildTerminalRejectedAuditMessage(uuid, "client_offline"), "terminal")
 		conn.WriteMessage(websocket.TextMessage, []byte("Client offline!\n被控端离线!\n"))

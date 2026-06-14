@@ -162,3 +162,45 @@ func TestSaveClientTokenUpdateInvalidatesTokenCache(t *testing.T) {
 		t.Fatalf("expected uuid %s for new token, got %s", clientUUID, resolvedUUID)
 	}
 }
+
+// TestApplyClientInfoWhitelistStripsManagementFields 验证 mass-assignment 防护：
+// agent 上报中的 token/hidden/weight/price/group/tags 等管理字段必须被白名单过滤掉，
+// 只保留硬件/系统/网络等可写信息字段（audit-H1）。
+func TestApplyClientInfoWhitelistStripsManagementFields(t *testing.T) {
+	update := map[string]interface{}{
+		"uuid":          "client-1", // 非 agent 可写（由 handler 注入）
+		"token":         "attacker-controlled-token",
+		"hidden":        true,
+		"weight":        999,
+		"price":         0.01,
+		"group":         "trusted",
+		"tags":          "admin",
+		"remark":        "injected",
+		"billing_cycle": 12,
+		"traffic_limit": int64(1 << 30),
+		"name":          "my-node",
+		"cpu_name":      "Intel i7",
+		"arch":          "amd64",
+		"cpu_cores":     int(8),
+		"os":            "Ubuntu 24.04",
+		"ipv4":          "10.0.0.1",
+		"mem_total":     int64(17179869184),
+		"version":       "0.0.1",
+	}
+
+	filtered := applyClientInfoWhitelist(update)
+
+	// 危险字段必须被剔除
+	for _, forbidden := range []string{"token", "hidden", "weight", "price", "group", "tags", "remark", "uuid", "billing_cycle", "traffic_limit"} {
+		if _, present := filtered[forbidden]; present {
+			t.Fatalf("forbidden field %q leaked through whitelist: %#v", forbidden, filtered)
+		}
+	}
+
+	// 合法信息字段必须保留
+	for _, allowed := range []string{"name", "cpu_name", "arch", "cpu_cores", "os", "ipv4", "mem_total", "version"} {
+		if _, present := filtered[allowed]; !present {
+			t.Fatalf("allowed field %q was stripped by whitelist", allowed)
+		}
+	}
+}

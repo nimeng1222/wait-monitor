@@ -29,13 +29,13 @@ func UploadBasicInfo(c *gin.Context) {
 	api.ApplyRequestBodyLimit(c, 1<<20)
 	var cbi = map[string]interface{}{}
 	if err := c.ShouldBindJSON(&cbi); err != nil {
-		c.JSON(400, gin.H{"status": "error", "error": "Invalid or missing data"})
+		api.RespondError(c, http.StatusBadRequest, "Invalid or missing data")
 		return
 	}
 
 	uuid := api.ClientUUIDFromContext(c)
 	if uuid == "" {
-		c.JSON(http.StatusUnauthorized, gin.H{"status": "error", "error": "Unauthorized"})
+		api.RespondError(c, http.StatusUnauthorized, "Unauthorized")
 		return
 	}
 
@@ -81,10 +81,10 @@ func UploadBasicInfo(c *gin.Context) {
 
 	if err := clients.SaveClientInfo(cbi); err != nil {
 		if errors.Is(err, clients.ErrInvalidClientInfoInput) {
-			c.JSON(http.StatusBadRequest, gin.H{"status": "error", "error": err.Error()})
+			api.RespondError(c, http.StatusBadRequest, err.Error())
 			return
 		}
-		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "error": err.Error()})
+		api.RespondError(c, http.StatusInternalServerError, err.Error())
 		return
 	}
 

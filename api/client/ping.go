@@ -13,7 +13,7 @@ import (
 func GetPingTasks(c *gin.Context) {
 	clientUUID := api.ClientUUIDFromContext(c)
 	if clientUUID == "" {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "Unauthorized"})
+		api.RespondError(c, http.StatusUnauthorized, "Unauthorized")
 		return
 	}
 
@@ -24,7 +24,7 @@ func GetPingTasks(c *gin.Context) {
 func UploadPingResult(c *gin.Context) {
 	clientUUID := api.ClientUUIDFromContext(c)
 	if clientUUID == "" {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "Unauthorized"})
+		api.RespondError(c, http.StatusUnauthorized, "Unauthorized")
 		return
 	}
 
@@ -36,7 +36,7 @@ func UploadPingResult(c *gin.Context) {
 	}
 	api.ApplyRequestBodyLimit(c, 1<<20)
 	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request: " + err.Error()})
+		api.RespondError(c, http.StatusBadRequest, "Invalid request: "+err.Error())
 		return
 	}
 
@@ -47,7 +47,7 @@ func UploadPingResult(c *gin.Context) {
 		Time:   models.FromTime(req.FinishedAt),
 	}
 	if err := tasks.SavePingRecord(record); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to save ping result: " + err.Error()})
+		api.RespondError(c, http.StatusInternalServerError, "Failed to save ping result: "+err.Error())
 		return
 	}
 

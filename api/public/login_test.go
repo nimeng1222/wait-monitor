@@ -201,6 +201,43 @@ func TestLoginRateLimitAndFailureAudit(t *testing.T) {
 	assert.True(t, strings.Contains(strings.Join(auditMessages, "\n"), "login rate limited for username:rate_user"))
 }
 
+func TestLoginCaseInsensitive(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	account, err := accounts.CreateAccount("TestUser", "correctpassword")
+	if err != nil {
+		t.Fatalf("failed to create test account: %v", err)
+	}
+	defer func() {
+		_ = accounts.DeleteAccountByUsername(account.Username)
+		_ = accounts.DeleteAllSessions()
+	}()
+
+	// The account should be stored with a lowercase username.
+	if account.Username != "testuser" {
+		t.Fatalf("expected username to be normalized to lowercase, got %q", account.Username)
+	}
+
+	router := gin.New()
+	router.POST("/login", Login)
+
+	// Login with a different case should still succeed.
+	jsonBody, _ := json.Marshal(LoginRequest{
+		Username: "TESTUSER",
+		Password: "correctpassword",
+	})
+	req, _ := http.NewRequest("POST", "/login", bytes.NewBuffer(jsonBody))
+	req.Header.Set("Content-Type", "application/json")
+
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+
+	assert.Equal(t, http.StatusOK, w.Code)
+	var response map[string]interface{}
+	err = json.Unmarshal(w.Body.Bytes(), &response)
+	assert.NoError(t, err)
+	assert.Equal(t, "success", response["status"])
+}
+
 func TestLoginFailsWhenUserLookupFailsAfterPasswordCheck(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 

@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/wait/wait/database/dbcore"
@@ -21,13 +22,19 @@ const (
 	MinPasswordLength  = 8
 )
 
-// CheckPassword 检查密码是否正确
+// normalizeUsername 将用户名统一转换为小写并去除首尾空白，
+// 确保登录、创建、重置等操作对大小写不敏感。
+func normalizeUsername(username string) string {
+	return strings.ToLower(strings.TrimSpace(username))
+}
+
+// CheckPassword 检查密码是否正确（用户名大小写不敏感）
 //
 // 如果密码正确，返回用户的 UUID 和 true；否则返回空字符串和 false
 func CheckPassword(username, passwd string) (uuid string, success bool) {
 	db := dbcore.GetDBInstance()
 	var user models.User
-	result := db.Where("username = ?", username).First(&user)
+	result := db.Where("LOWER(username) = LOWER(?)", username).First(&user)
 	if result.Error != nil {
 		// 静默处理错误，不显示日志
 		return "", false
@@ -56,7 +63,7 @@ func ForceResetPassword(username, passwd string) (err error) {
 	if err != nil {
 		return err
 	}
-	result := db.Model(&models.User{}).Where("username = ?", username).Updates(map[string]interface{}{
+	result := db.Model(&models.User{}).Where("LOWER(username) = LOWER(?)", username).Updates(map[string]interface{}{
 		"passwd":     hashedPassword,
 		"updated_at": time.Now(),
 	})
@@ -98,7 +105,7 @@ func CreateAccount(username, passwd string) (user models.User, err error) {
 	}
 	user = models.User{
 		UUID:     uuid.New().String(),
-		Username: username,
+		Username: normalizeUsername(username),
 		Passwd:   hashedPassword,
 	}
 	err = db.Create(&user).Error
@@ -110,7 +117,7 @@ func CreateAccount(username, passwd string) (user models.User, err error) {
 
 func DeleteAccountByUsername(username string) (err error) {
 	db := dbcore.GetDBInstance()
-	err = db.Where("username = ?", username).Delete(&models.User{}).Error
+	err = db.Where("LOWER(username) = LOWER(?)", username).Delete(&models.User{}).Error
 	if err != nil {
 		return err
 	}
@@ -121,7 +128,7 @@ func DeleteAccountByUsername(username string) (err error) {
 func CreateDefaultAdminAccount() (username, passwd string, err error) {
 	db := dbcore.GetDBInstance()
 
-	username = os.Getenv("ADMIN_USERNAME")
+	username = normalizeUsername(os.Getenv("ADMIN_USERNAME"))
 	if username == "" {
 		username = "admin"
 	}
@@ -213,7 +220,7 @@ func UpdateUser(uuid string, name, password, sso_type *string) error {
 	}
 	updates := make(map[string]interface{})
 	if name != nil {
-		updates["username"] = *name
+		updates["username"] = normalizeUsername(*name)
 	}
 	if password != nil {
 		hashedPassword, err := hashPasswd(*password)

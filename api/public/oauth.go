@@ -18,7 +18,7 @@ import (
 func OAuth(c *gin.Context) {
 	OAuthEnabled, _ := config.GetAs[bool](config.OAuthEnabledKey, false)
 	if !OAuthEnabled {
-		c.JSON(403, gin.H{"status": "error", "error": "OAuth is not enabled"})
+		api.RespondError(c, http.StatusForbidden, "OAuth is not enabled")
 		return
 	}
 
@@ -46,13 +46,13 @@ func OAuthCallback(c *gin.Context) {
 		// QQ provider 的 OnCallback 内部使用独立的 stateCache 做一次性验证（用后即删），
 		// 这里仅检查 cookie 是否存在，确保用户经过了 /api/oauth 流程。
 		if state == "" {
-			c.JSON(400, gin.H{"status": "error", "error": "Invalid state"})
+			api.RespondError(c, http.StatusBadRequest, "Invalid state")
 			return
 		}
 	} else {
 		// 对于其他提供商，严格验证state匹配
 		if state == "" || state != c.Query("state") {
-			c.JSON(400, gin.H{"status": "error", "error": "Invalid state"})
+			api.RespondError(c, http.StatusBadRequest, "Invalid state")
 			return
 		}
 	}
@@ -65,7 +65,7 @@ func OAuthCallback(c *gin.Context) {
 	}
 	oidcUser, err := oauth.CurrentProvider().OnCallback(c, state, queries, utils.GetCallbackURL(c))
 	if err != nil {
-		c.JSON(500, gin.H{"status": "error", "error": "Failed to get user info: " + err.Error()})
+		api.RespondError(c, http.StatusInternalServerError, "Failed to get user info: "+err.Error())
 		return
 	}
 
@@ -81,12 +81,12 @@ func OAuthCallback(c *gin.Context) {
 		session, _ := c.Cookie("session_token")
 		user, err := accounts.GetUserBySession(session)
 		if err != nil || user.UUID != uuid {
-			c.JSON(500, gin.H{"status": "error", "message": "Binding failed"})
+			api.RespondError(c, http.StatusInternalServerError, "Binding failed")
 			return
 		}
 		err = accounts.BindingExternalAccount(user.UUID, sso_id)
 		if err != nil {
-			c.JSON(500, gin.H{"status": "error", "message": "Binding failed"})
+			api.RespondError(c, http.StatusInternalServerError, "Binding failed")
 			return
 		}
 		auditlog.Log(c.ClientIP(), user.UUID, "bound external account (OAuth)"+fmt.Sprintf(",sso_id: %s", sso_id), "login")
@@ -97,24 +97,21 @@ func OAuthCallback(c *gin.Context) {
 	// 尝试获取用户
 	user, err := accounts.GetUserBySSO(sso_id)
 	if err != nil {
-		c.JSON(401, gin.H{
-			"status":  "error",
-			"message": "please log in and bind your external account first.",
-		})
+		api.RespondError(c, http.StatusUnauthorized, "please log in and bind your external account first.")
 		return
 	}
 
 	// 创建会话
 	session, err := accounts.CreateSession(user.UUID, 2592000, c.Request.UserAgent(), c.ClientIP(), "oauth")
 	if err != nil {
-		c.JSON(500, gin.H{"status": "error", "message": err.Error()})
+		api.RespondError(c, http.StatusInternalServerError, err.Error())
 		return
 	}
 
 	// 设置cookie并返回
 	utils.SetCookieSameSite(c, "session_token", session, 2592000, "/", "", true, http.SameSiteStrictMode)
 	if err := api.EnsureCSRFCookie(c); err != nil {
-		c.JSON(500, gin.H{"status": "error", "message": "failed to initialize csrf token"})
+		api.RespondError(c, http.StatusInternalServerError, "failed to initialize csrf token")
 		return
 	}
 	auditlog.Log(c.ClientIP(), user.UUID, "logged in (OAuth)", "login")

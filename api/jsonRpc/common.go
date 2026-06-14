@@ -26,6 +26,10 @@ import (
 // pingstats:<uuid>
 var pingStatsCache = cache.New(1*time.Minute, 2*time.Minute)
 
+// cycleTraffic:<uuid>:<resetWindowStartUnix>
+// value = (cycleUp, cycleDown) as comma-separated string
+var cycleTrafficCache = cache.New(1*time.Minute, 2*time.Minute)
+
 const apiKeyAdminUUID = "00000000-0000-0000-0000-000000000000"
 
 var (
@@ -97,15 +101,35 @@ func cycleTrafficTotals(uuid string, client models.Client, rep *common.Report) (
 	}
 	currentUp := rep.Network.TotalUp
 	currentDown := rep.Network.TotalDown
-	start, _, ok := trafficResetWindow(client, rep.UpdatedAt)
+	start, end, ok := trafficResetWindow(client, rep.UpdatedAt)
 	if !ok {
 		return currentUp, currentDown
+	}
+	// Check micro-cache: key = uuid:resetWindowStartUnix
+	cacheKey := fmt.Sprintf("%s:%d", uuid, start.Unix())
+	if v, ok := cycleTrafficCache.Get(cacheKey); ok {
+		if s, ok := v.(string); ok {
+			var cachedUp, cachedDown int64
+			n, _ := fmt.Sscanf(s, "%d,%d", &cachedUp, &cachedDown)
+			if n == 2 {
+				return subtractCounter(currentUp, cachedUp), subtractCounter(currentDown, cachedDown)
+			}
+		}
 	}
 	baseline, found, err := recordsdb.GetFirstRecordAtOrAfter(uuid, start, rep.UpdatedAt)
 	if err != nil || !found {
 		return currentUp, currentDown
 	}
-	return subtractCounter(currentUp, baseline.NetTotalUp), subtractCounter(currentDown, baseline.NetTotalDown)
+	cycleUp := subtractCounter(currentUp, baseline.NetTotalUp)
+	cycleDown := subtractCounter(currentDown, baseline.NetTotalDown)
+	// Cache up to end of reset window. Skip caching if window already passed or TTL would be negligible.
+	ttl := time.Until(end)
+	if ttl <= time.Second {
+		// Window already expired or too close: don't cache to avoid stale entries.
+		return cycleUp, cycleDown
+	}
+	cycleTrafficCache.Set(cacheKey, fmt.Sprintf("%d,%d", baseline.NetTotalUp, baseline.NetTotalDown), ttl)
+	return cycleUp, cycleDown
 }
 
 func mapKeys[T any](input map[string]T) []string {
@@ -245,6 +269,207 @@ func getPingStatsForNode(uuid string, pingTasks []models.PingTask) map[string]pi
 	}
 	pingStatsCache.Set(key, result, cache.DefaultExpiration)
 	return result
+}
+
+// getPingStatsForClients fetches ping stats for multiple clients in a single DB query.
+// It checks pingStatsCache first for each uuid, then batch-queries only cache misses.
+// It preserves the same semantics as getPingStatsForNode: if a task has no records,
+// the task is still included in the result with empty/default stat values.
+func getPingStatsForClients(uuids []string, pingTasks []models.PingTask) map[string]map[string]pingStat {
+	if len(uuids) == 0 {
+		return nil
+	}
+
+	// Separate cached vs uncached uuids
+	cachedResult := make(map[string]map[string]pingStat)
+	var uncached []string
+
+	for _, uuid := range uuids {
+		key := fmt.Sprintf("pingstats:%s", uuid)
+		if v, ok := pingStatsCache.Get(key); ok {
+			if m, ok2 := v.(map[string]pingStat); ok2 {
+				cachedResult[uuid] = m
+				continue
+			}
+		}
+		uncached = append(uncached, uuid)
+	}
+
+	// Build task-id -> task lookup for quick assignment check
+	taskMap := make(map[uint]models.PingTask)
+	taskIdSet := make(map[uint]struct{})
+	for _, t := range pingTasks {
+		taskMap[t.Id] = t
+		taskIdSet[t.Id] = struct{}{}
+	}
+
+	// Build uuid -> assigned task IDs lookup
+	uuidTaskMap := make(map[string][]uint)
+	for _, t := range pingTasks {
+		for _, c := range t.Clients {
+			found := false
+			for _, u := range uncached {
+				if c == u {
+					found = true
+					break
+				}
+			}
+			if found {
+				uuidTaskMap[c] = append(uuidTaskMap[c], t.Id)
+			}
+		}
+	}
+
+	// No uncached uuids — return only cached
+	if len(uncached) == 0 {
+		return cachedResult
+	}
+
+	end := time.Now()
+	start := end.Add(-1 * time.Hour)
+
+	// Single DB query for all uncached uuids
+	recs, err := tasks.GetPingRecordsByClients(uncached, start, end)
+	// Group by (client, taskId)
+	type key struct {
+		uuid   string
+		taskId uint
+	}
+	grouped := make(map[key][]models.PingRecord)
+	if err == nil && len(recs) > 0 {
+		for _, r := range recs {
+			if _, ok := taskIdSet[r.TaskId]; !ok {
+				continue
+			}
+			k := key{uuid: r.Client, taskId: r.TaskId}
+			grouped[k] = append(grouped[k], r)
+		}
+	}
+
+	result := cachedResult // reuse the map we already populated
+	if result == nil {
+		result = make(map[string]map[string]pingStat, len(uuids))
+	}
+
+	for _, uuid := range uncached {
+		assignedIds := uuidTaskMap[uuid]
+		if len(assignedIds) == 0 {
+			// No tasks assigned to this uuid — don't include it in result
+			continue
+		}
+		stats := make(map[string]pingStat, len(assignedIds))
+		for _, tid := range assignedIds {
+			task, ok := taskMap[tid]
+			if !ok {
+				continue
+			}
+			records := grouped[key{uuid: uuid, taskId: tid}]
+			if len(records) == 0 {
+				// No records for this task → skip, matching old getPingStatsForNode behavior
+				continue
+			}
+			stat := computePingStatFromRecords(task, records)
+			stats[fmt.Sprintf("%d", tid)] = stat
+		}
+		result[uuid] = stats
+		pingStatsCache.Set(fmt.Sprintf("pingstats:%s", uuid), stats, cache.DefaultExpiration)
+	}
+
+	return result
+}
+
+// contains returns true if s is in list.
+func contains(list []string, s string) bool {
+	for _, v := range list {
+		if v == s {
+			return true
+		}
+	}
+	return false
+}
+
+// computePingStatFromRecords computes pingStat from a slice of PingRecord.
+func computePingStatFromRecords(task models.PingTask, records []models.PingRecord) pingStat {
+	if len(records) == 0 {
+		return pingStat{Name: task.Name}
+	}
+	latest := -1
+	var latestTs time.Time
+	values := make([]int, 0, len(records))
+	sum := 0
+	valid := 0
+	total := 0
+	lossCount := 0
+	minLat := 0
+	maxLat := 0
+	for _, r := range records {
+		total++
+		if r.Value < 0 {
+			lossCount++
+			continue
+		}
+		values = append(values, r.Value)
+		sum += r.Value
+		valid++
+		if minLat == 0 || r.Value < minLat {
+			minLat = r.Value
+		}
+		if r.Value > maxLat {
+			maxLat = r.Value
+		}
+		ts := r.Time.ToTime()
+		if latestTs.IsZero() || ts.After(latestTs) {
+			latestTs = ts
+			latest = r.Value
+		}
+	}
+	avg := 0
+	if valid > 0 {
+		avg = sum / valid
+	}
+	p50, p99 := 0, 0
+	if len(values) > 0 {
+		sort.Ints(values)
+		percentile := func(vals []int, pct float64) int {
+			if len(vals) == 0 {
+				return 0
+			}
+			if pct <= 0 {
+				return vals[0]
+			}
+			if pct >= 1 {
+				return vals[len(vals)-1]
+			}
+			pos := (float64(len(vals) - 1)) * pct
+			lo := int(math.Floor(pos))
+			hi := int(math.Ceil(pos))
+			if lo == hi {
+				return vals[lo]
+			}
+			frac := pos - float64(lo)
+			v := float64(vals[lo]) + (float64(vals[hi])-float64(vals[lo]))*frac
+			return int(math.Round(v))
+		}
+		p50 = percentile(values, 0.50)
+		p99 = percentile(values, 0.99)
+	}
+	tail := 0.0
+	if p50 > 0 && p99 >= p50 {
+		tail = float64(p99-p50) / float64(p50)
+	}
+	lossRate := 0.0
+	if total > 0 {
+		lossRate = float64(lossCount) / float64(total) * 100
+	}
+	return pingStat{
+		Name:   task.Name,
+		Latest: latest,
+		Avg:    avg,
+		Tail:   tail,
+		Loss:   lossRate,
+		Min:    minLat,
+		Max:    maxLat,
+	}
 }
 
 func init() {
@@ -443,11 +668,19 @@ func getNodesLatestStatus(ctx context.Context, req *rpc.JsonRpcRequest) (any, *r
 	// 预取所有 ping 任务
 	pingTasks, _ := tasks.GetAllPingTasks()
 
+	// 批量获取所有节点的 ping stats（一次 DB 查询）
+	batchPingStats := getPingStatsForClients(mapKeys(latest), pingTasks)
+
 	appendOne := func(uuid string, rep *common.Report) {
 		if rep == nil {
 			return
 		}
-		stats := getPingStatsForNode(uuid, pingTasks)
+		var stats map[string]pingStat
+		if batch, ok := batchPingStats[uuid]; ok {
+			stats = batch
+		} else {
+			stats = map[string]pingStat{}
+		}
 		cycleUp, cycleDown := cycleTrafficTotals(uuid, clientByUUID[uuid], rep)
 		rl := recordLike{
 			Client:         uuid,

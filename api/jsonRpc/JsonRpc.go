@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"reflect"
@@ -72,7 +73,10 @@ func (w *queuedRPCWriter) write(payload interface{}) {
 	if w.enqueue(payload) {
 		return
 	}
-	_ = w.conn.WriteJSON(payload)
+	// 直写失败（连接断）时记录日志；主循环的 ReadMessage 会随后失败触发退出（audit-L2）。
+	if err := w.conn.WriteJSON(payload); err != nil {
+		log.Printf("[jsonrpc] direct WriteJSON failed (connection may be broken): %v", err)
+	}
 }
 
 func (w *queuedRPCWriter) close() {
@@ -144,11 +148,11 @@ func OnRpcRequest(c *gin.Context) {
 		_conn, err := ws.UpgradeRequest(c, func(r *http.Request) bool {
 			return ws.CheckOriginWithCORS(r, AllowCors)
 		})
-		conn := ws.NewSafeConn(_conn)
 		if err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"status": "error", "error": "Failed to upgrade to WebSocket." + err.Error()})
+			api.RespondError(c, http.StatusBadRequest, "Failed to upgrade to WebSocket."+err.Error())
 			return
 		}
+		conn := ws.NewSafeConn(_conn)
 		permissionGroup := detectPermissionGroup(c)
 		meta := buildContextMeta(c, permissionGroup)
 		writer := newQueuedRPCWriter(conn, rpcResponseQueueSize)
@@ -180,7 +184,7 @@ func OnRpcRequest(c *gin.Context) {
 
 	// 否则按 HTTP POST JSON-RPC 处理 (支持单个或批量)
 	if c.Request.Method != http.MethodPost {
-		c.JSON(http.StatusMethodNotAllowed, gin.H{"error": "method not allowed"})
+		api.RespondError(c, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 1<<20) // 1MB

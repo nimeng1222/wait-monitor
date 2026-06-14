@@ -24,7 +24,7 @@ func CheckAndAutoRenewal(client models.Client) {
 		return
 	}
 	// 不在线则不续费
-	if _, ok := ws.GetConnectedClients()[client.UUID]; !ok {
+	if _, ok := ws.GetConnectedClient(client.UUID); !ok {
 		return
 	}
 

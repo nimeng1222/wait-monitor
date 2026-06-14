@@ -37,7 +37,7 @@ docker run -d \
   -p 25774:25774 \
   -v $(pwd)/data:/app/data \
   --name wait \
-  ghcr.io/wait/wait:latest
+  ghcr.io/nimeng1222/wait-monitor:latest
 ```
 
 查看默认账号密码：
@@ -112,7 +112,7 @@ docker run -d \
   -p 25774:25774 \
   -v $(pwd)/data:/app/data \
   --name wait \
-  ghcr.io/wait/wait:latest
+  ghcr.io/nimeng1222/wait-monitor:latest
 ```
 
 Check default credentials:

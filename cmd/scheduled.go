@@ -21,13 +21,24 @@ func DoScheduledWork(ctx context.Context) {
 	d_notification.ReloadLoadNotificationSchedule()
 
 	// records.CompactRecord() // called on tick, not startup
-	go notifier.CheckExpireScheduledWork()
+	go notifier.CheckExpireScheduledWork(ctx)
 
 	ticker := time.NewTicker(30 * time.Minute)
 	minute := time.NewTicker(60 * time.Second)
 
 	for {
-		cfg, _ := config.GetManyAs[config.Legacy]()
+		cfg, err := config.GetManyAs[config.Legacy]()
+		if err != nil {
+			// 配置加载失败时跳过本轮：零值 cfg 会导致 RecordEnabled=false 触发误删记录、
+			// RecordPreserveTime=0 导致 cutoff=now() 删除全部过期数据（audit-H2）。
+			log.Printf("[scheduled] load legacy config failed, skip this cycle: %v", err)
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(30 * time.Second):
+			}
+			continue
+		}
 		select {
 		case <-ctx.Done():
 			return

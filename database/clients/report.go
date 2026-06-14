@@ -98,13 +98,17 @@ func GetClientUUIDByToken(token string) (clientUUID string, err error) {
 	}
 
 	db := dbcore.GetDBInstance()
+	// 先惰性迁移存量明文 token 为哈希（幂等），再用候选值查询（audit-M1）。
+	migrateLegacyClientTokens(db)
 	var client models.Client
-	err = db.Where("token = ?", token).First(&client).Error
-	if err != nil {
-		return "", err
+	for _, candidate := range tokenLookupCandidates(token) {
+		err = db.Where("token = ?", candidate).First(&client).Error
+		if err == nil {
+			setCachedClientUUIDByToken(token, client.UUID)
+			return client.UUID, nil
+		}
 	}
-	setCachedClientUUIDByToken(token, client.UUID)
-	return client.UUID, nil
+	return "", err
 }
 
 func ParseReport(data map[string]interface{}) (report common.Report, err error) {

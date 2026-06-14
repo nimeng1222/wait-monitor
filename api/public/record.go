@@ -12,6 +12,11 @@ import (
 	"github.com/wait/wait/database/tasks"
 )
 
+const (
+	// maxHoursPublic is the maximum time window for public API record queries.
+	maxHoursPublic = 168 // 7 days
+)
+
 func GetRecordsByUUID(c *gin.Context) {
 	uuid := c.Query("uuid")
 	loadType := c.Query("load_type")
@@ -40,6 +45,12 @@ func GetRecordsByUUID(c *gin.Context) {
 	if err != nil {
 		api.RespondError(c, 400, "Invalid hours parameter")
 		return
+	}
+	if hoursInt <= 0 {
+		hoursInt = 4
+	}
+	if hoursInt > maxHoursPublic {
+		hoursInt = maxHoursPublic
 	}
 
 	// 验证 load_type 参数
@@ -288,6 +299,12 @@ func GetPingRecords(c *gin.Context) {
 	hoursInt, err := strconv.Atoi(hours)
 	if err != nil {
 		hoursInt = 4
+	}
+	if hoursInt <= 0 {
+		hoursInt = 4
+	}
+	if hoursInt > maxHoursPublic {
+		hoursInt = maxHoursPublic
 	}
 
 	endTime := time.Now()

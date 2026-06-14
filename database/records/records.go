@@ -196,6 +196,146 @@ func GetAllRecords() ([]models.Record, error) {
 	return records, nil
 }
 
+// getLoadRecordsCombinedStream streams records for a client (or all clients) within a time range,
+// applying 15-min bucket aggregation for recent records. Records are sent to callback in batches,
+// bounded by maxCount total output. This avoids loading all records into memory at once.
+// The caller parameter allows the caller to inject a specific DB connection (e.g., for testing).
+func getLoadRecordsCombinedStream(callerDB *gorm.DB, uuid string, start, end time.Time, maxCount int, callback func([]models.Record) error) error {
+	if maxCount <= 0 {
+		maxCount = 4000
+	}
+	db := callerDB
+	if db == nil {
+		db = dbcore.GetDBInstance()
+	}
+	fourHoursAgo := time.Now().Add(-4*time.Hour - time.Minute)
+
+	// Track total records sent via callback; enforce maxCount ceiling.
+	totalSent := 0
+
+	// Build base query conditions
+	var recentStart time.Time
+	recentHasData := end.After(fourHoursAgo)
+	if recentHasData {
+		recentStart = start
+		if recentStart.Before(fourHoursAgo) {
+			recentStart = fourHoursAgo
+		}
+	}
+
+	// Process recent records with 15-min bucket aggregation via streaming
+	if recentHasData {
+		query := db.Table("records").Where("time >= ? AND time <= ?", recentStart, end).Order("client ASC, time ASC")
+		if uuid != "" {
+			query = query.Where("client = ?", uuid)
+		}
+		rows, err := query.Rows()
+		if err != nil {
+			return err
+		}
+		defer rows.Close() // SQLite safety: close cursor before any writes
+
+		type bucketKey struct {
+			c    string
+			slot time.Time
+		}
+		grouped := make(map[bucketKey]models.Record)
+		for rows.Next() {
+			var rec models.Record
+			if err := rows.Scan(
+				&rec.Client, &rec.Time, &rec.Cpu, &rec.Gpu,
+				&rec.Ram, &rec.RamTotal, &rec.Swap, &rec.SwapTotal,
+				&rec.Load, &rec.Temp, &rec.Disk, &rec.DiskTotal,
+				&rec.NetIn, &rec.NetOut, &rec.NetTotalUp, &rec.NetTotalDown,
+				&rec.Process, &rec.Connections, &rec.ConnectionsUdp,
+			); err != nil {
+				return err
+			}
+			k := bucketKey{c: rec.Client, slot: rec.Time.ToTime().Truncate(15 * time.Minute)}
+			if old, ok := grouped[k]; !ok || rec.Time.ToTime().After(old.Time.ToTime()) {
+				grouped[k] = rec
+			}
+		}
+
+		batch := make([]models.Record, 0, len(grouped))
+		for _, rec := range grouped {
+			batch = append(batch, rec)
+		}
+		sort.Slice(batch, func(i, j int) bool { return batch[i].Time.ToTime().Before(batch[j].Time.ToTime()) })
+
+		// Enforce maxCount: truncate batch if reaching limit
+		if totalSent+len(batch) > maxCount {
+			if totalSent >= maxCount {
+				batch = nil
+			} else {
+				batch = batch[:maxCount-totalSent]
+			}
+		}
+		if len(batch) > 0 {
+			if err := callback(batch); err != nil {
+				return err
+			}
+			totalSent += len(batch)
+		}
+	}
+
+	// If already at limit, skip long-term records
+	if totalSent >= maxCount {
+		return nil
+	}
+
+	// Stream long-term records directly
+	query := db.Table("records_long_term").Where("time >= ? AND time <= ?", start, end).Order("client ASC, time ASC")
+	if uuid != "" {
+		query = query.Where("client = ?", uuid)
+	}
+	rows, err := query.Rows()
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+
+	batch := make([]models.Record, 0, 256)
+	for rows.Next() {
+		var rec models.Record
+		if err := rows.Scan(
+			&rec.Client, &rec.Time, &rec.Cpu, &rec.Gpu,
+			&rec.Ram, &rec.RamTotal, &rec.Swap, &rec.SwapTotal,
+			&rec.Load, &rec.Temp, &rec.Disk, &rec.DiskTotal,
+			&rec.NetIn, &rec.NetOut, &rec.NetTotalUp, &rec.NetTotalDown,
+			&rec.Process, &rec.Connections, &rec.ConnectionsUdp,
+		); err != nil {
+			return err
+		}
+		batch = append(batch, rec)
+		if len(batch) >= 256 || totalSent+len(batch) >= maxCount {
+			remaining := maxCount - totalSent
+			if remaining < len(batch) {
+				batch = batch[:remaining]
+			}
+			if err := callback(batch); err != nil {
+				return err
+			}
+			totalSent += len(batch)
+			batch = batch[:0]
+			if totalSent >= maxCount {
+				break
+			}
+		}
+	}
+	if totalSent < maxCount && len(batch) > 0 {
+		if err := callback(batch); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// GetLoadRecordsCombinedStream is the exported wrapper for getLoadRecordsCombinedStream.
+func GetLoadRecordsCombinedStream(callerDB *gorm.DB, uuid string, start, end time.Time, maxCount int, callback func([]models.Record) error) error {
+	return getLoadRecordsCombinedStream(callerDB, uuid, start, end, maxCount, callback)
+}
+
 // 压缩数据库
 func CompactRecord() error {
 	db := dbcore.GetDBInstance()
@@ -218,7 +358,8 @@ func CompactRecord() error {
 	return nil
 }
 
-const recordCompactionWriteBatchSize = 256
+const recordCompactionWriteBatchSize = 256 // flush to DB after this many compacted records
+const recordCompactionReadPageSize = 4096  // raw records per keyset page
 
 type recordGroupData struct {
 	Cpu            []float32
@@ -394,161 +535,321 @@ func flushGPUCompactionBatch(db *gorm.DB, batch []models.GPURecord) error {
 	}).Create(&batch).Error
 }
 
+// migrateOldRecords reads old records in pages using keyset pagination, flushes completed
+// groups to DB only after each page's rows cursor is closed, and carries over groups
+// that span page boundaries. This avoids both unbounded memory growth and SQLite
+// single-connection deadlocks (no DB writes while rows are open).
+//
+// Safety: DB writes happen only after rows.Close() completes.
+// Correctness: a group is only emitted when a boundary is detected (complete group).
+// Cross-page groups: in-progress group state is carried over to the next page.
 func migrateOldRecords(db *gorm.DB) error {
 	compressBefore := time.Now().Add(-4 * time.Hour)
 	deleteBefore := compressBefore.Add(-1 * time.Hour)
 
-	rows, err := db.Table("records").
-		Where("time < ?", compressBefore).
-		Order("client ASC").
-		Order("time ASC").
-		Rows()
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-
 	var (
-		currentClient string
-		currentSlot   time.Time
-		currentGroup  recordGroupData
-		hasCurrent    bool
-		compacted     []models.Record
+		// Keyset cursor: last processed raw record's (client, time).
+		// Empty on first page; set from the last record of the previous page.
+		lastClient string
+		lastTime   time.Time
+
+		// Compacted records accumulated for batch writing.
+		compactedBatch []models.Record
+
+		// In-progress group state, carried over across pages when a group spans pages.
+		pendingClient string
+		pendingSlot   time.Time
+		pendingGroup  recordGroupData
+		hasPending    bool
 	)
 
-	flushCurrent := func() error {
-		if !hasCurrent {
+	flushBatch := func() error {
+		if len(compactedBatch) == 0 {
 			return nil
 		}
-		compacted = append(compacted, currentGroup.Build(currentClient, currentSlot))
-		currentGroup = recordGroupData{}
-		hasCurrent = false
+		if err := flushRecordCompactionBatch(db, compactedBatch); err != nil {
+			return err
+		}
+		compactedBatch = compactedBatch[:0]
 		return nil
 	}
 
-	for rows.Next() {
-		var record models.Record
-		if err := db.ScanRows(rows, &record); err != nil {
+	// emitGroup emits a completed group to the batch (if non-empty).
+	// The caller must not hold an open rows cursor when calling this.
+	emitGroup := func(client string, slot time.Time, group recordGroupData) {
+		compactedBatch = append(compactedBatch, group.Build(client, slot))
+		if len(compactedBatch) >= recordCompactionWriteBatchSize {
+			// Will be flushed after rows.Close() in the caller.
+		}
+	}
+
+	for {
+		query := db.Table("records").
+			Where("time < ?", compressBefore).
+			Order("client ASC").
+			Order("time ASC")
+
+		if lastClient != "" {
+			query = query.Where(
+				"client > ? OR (client = ? AND time > ?)",
+				lastClient, lastClient, lastTime,
+			)
+		}
+
+		rows, err := query.Limit(recordCompactionReadPageSize).Rows()
+		if err != nil {
 			return err
 		}
-		slot := record.Time.ToTime().Truncate(15 * time.Minute)
-		if !hasCurrent {
-			currentClient = record.Client
-			currentSlot = slot
+
+		var (
+			pageLastClient string
+			pageLastTime   time.Time
+			pageCount      int
+			hitLimit       bool // true if page was full (more data may exist)
+			currentClient  string
+			currentSlot    time.Time
+			currentGroup   recordGroupData
+			hasCurrent     bool
+		)
+
+		// If we have a pending group from the previous page, resume it.
+		if hasPending {
+			currentClient = pendingClient
+			currentSlot = pendingSlot
+			currentGroup = pendingGroup
 			hasCurrent = true
-		} else if currentClient != record.Client || !currentSlot.Equal(slot) {
-			if err := flushCurrent(); err != nil {
+		}
+
+		for rows.Next() {
+			var record models.Record
+			if err := db.ScanRows(rows, &record); err != nil {
+				rows.Close()
 				return err
 			}
-			currentClient = record.Client
-			currentSlot = slot
-			hasCurrent = true
-		}
-		currentGroup.Add(record)
-	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	if err := flushCurrent(); err != nil {
-		return err
-	}
+			pageCount++
+			pageLastClient = record.Client
+			pageLastTime = record.Time.ToTime()
+			slot := pageLastTime.Truncate(15 * time.Minute)
 
-	if err := rows.Close(); err != nil {
-		return err
-	}
-
-	for start := 0; start < len(compacted); start += recordCompactionWriteBatchSize {
-		end := start + recordCompactionWriteBatchSize
-		if end > len(compacted) {
-			end = len(compacted)
+			if !hasCurrent {
+				currentClient = record.Client
+				currentSlot = slot
+				currentGroup.Add(record)
+				hasCurrent = true
+			} else if currentClient != record.Client || !currentSlot.Equal(slot) {
+				// Group boundary: previous group is complete.
+				emitGroup(currentClient, currentSlot, currentGroup)
+				currentGroup = recordGroupData{}
+				currentClient = record.Client
+				currentSlot = slot
+				currentGroup.Add(record)
+				// hasCurrent stays true
+			} else {
+				currentGroup.Add(record)
+			}
 		}
-		if err := flushRecordCompactionBatch(db, compacted[start:end]); err != nil {
+		if err := rows.Err(); err != nil {
+			rows.Close()
 			return err
 		}
+
+		// rows.Close() must complete before any DB write.
+		if err := rows.Close(); err != nil {
+			return err
+		}
+
+		hitLimit = pageCount == recordCompactionReadPageSize
+		if !hitLimit {
+			// Not a full page: no more data. Emit the last in-progress group if any.
+			if hasCurrent {
+				emitGroup(currentClient, currentSlot, currentGroup)
+				hasPending = false
+			}
+			// Final flush of compacted batch.
+			if err := flushBatch(); err != nil {
+				return err
+			}
+			break
+		}
+
+		// Full page: carry the in-progress group to the next page.
+		if hasCurrent {
+			pendingClient = currentClient
+			pendingSlot = currentSlot
+			pendingGroup = currentGroup
+			hasPending = true
+		}
+
+		// Flush completed groups (already in compactedBatch) after rows.Close().
+		if err := flushBatch(); err != nil {
+			return err
+		}
+
+		// Advance cursor to the last record of this page.
+		lastClient = pageLastClient
+		lastTime = pageLastTime
 	}
+
 	return db.Table("records").Where("time < ?", deleteBefore).Delete(&models.Record{}).Error
 }
 
-// migrateGPURecords 压缩GPU记录数据
+// migrateGPURecords reads old GPU records in pages using keyset pagination,
+// flushing completed groups only after each page's rows cursor is closed.
+// Group boundary: (client, device_index, device_name, time_slot).
 func migrateGPURecords(db *gorm.DB) error {
 	compressBefore := time.Now().Add(-4 * time.Hour)
 	deleteBefore := compressBefore.Add(-1 * time.Hour)
 
-	rows, err := db.Table("gpu_records").
-		Where("time < ?", compressBefore).
-		Order("client ASC").
-		Order("device_index ASC").
-		Order("device_name ASC").
-		Order("time ASC").
-		Rows()
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-
 	var (
-		currentClient      string
-		currentDeviceIndex int
-		currentDeviceName  string
-		currentSlot        time.Time
-		currentGroup       gpuGroupData
-		hasCurrent         bool
-		compacted          []models.GPURecord
+		lastClient      string
+		lastDeviceIndex int
+		lastDeviceName  string
+		lastTime        time.Time
+		compactedBatch  []models.GPURecord
+
+		pendingClient      string
+		pendingDeviceIndex int
+		pendingDeviceName  string
+		pendingSlot        time.Time
+		pendingGroup       gpuGroupData
+		hasPending         bool
 	)
 
-	flushCurrent := func() error {
-		if !hasCurrent {
+	flushBatch := func() error {
+		if len(compactedBatch) == 0 {
 			return nil
 		}
-		compacted = append(compacted, currentGroup.Build(currentClient, currentDeviceIndex, currentDeviceName, currentSlot))
-		currentGroup = gpuGroupData{}
-		hasCurrent = false
+		if err := flushGPUCompactionBatch(db, compactedBatch); err != nil {
+			return err
+		}
+		compactedBatch = compactedBatch[:0]
 		return nil
 	}
 
-	for rows.Next() {
-		var record models.GPURecord
-		if err := db.ScanRows(rows, &record); err != nil {
+	emitGroup := func(client string, deviceIndex int, deviceName string, slot time.Time, group gpuGroupData) {
+		compactedBatch = append(compactedBatch, group.Build(client, deviceIndex, deviceName, slot))
+	}
+
+	for {
+		query := db.Table("gpu_records").
+			Where("time < ?", compressBefore).
+			Order("client ASC").
+			Order("device_index ASC").
+			Order("device_name ASC").
+			Order("time ASC")
+
+		if lastClient != "" {
+			query = query.Where(
+				"client > ? OR (client = ? AND device_index > ?) OR "+
+					"(client = ? AND device_index = ? AND device_name > ?) OR "+
+					"(client = ? AND device_index = ? AND device_name = ? AND time > ?)",
+				lastClient,
+				lastClient, lastDeviceIndex,
+				lastClient, lastDeviceIndex, lastDeviceName,
+				lastClient, lastDeviceIndex, lastDeviceName, lastTime,
+			)
+		}
+
+		rows, err := query.Limit(recordCompactionReadPageSize).Rows()
+		if err != nil {
 			return err
 		}
-		slot := record.Time.ToTime().Truncate(15 * time.Minute)
-		if !hasCurrent {
-			currentClient = record.Client
-			currentDeviceIndex = record.DeviceIndex
-			currentDeviceName = record.DeviceName
-			currentSlot = slot
+
+		var (
+			pageLastClient      string
+			pageLastDeviceIndex int
+			pageLastDeviceName  string
+			pageLastTime        time.Time
+			pageCount           int
+			hitLimit            bool
+			currentClient       string
+			currentDeviceIndex  int
+			currentDeviceName   string
+			currentSlot         time.Time
+			currentGroup        gpuGroupData
+			hasCurrent          bool
+		)
+
+		if hasPending {
+			currentClient = pendingClient
+			currentDeviceIndex = pendingDeviceIndex
+			currentDeviceName = pendingDeviceName
+			currentSlot = pendingSlot
+			currentGroup = pendingGroup
 			hasCurrent = true
-		} else if currentClient != record.Client || currentDeviceIndex != record.DeviceIndex || currentDeviceName != record.DeviceName || !currentSlot.Equal(slot) {
-			if err := flushCurrent(); err != nil {
+		}
+
+		for rows.Next() {
+			var record models.GPURecord
+			if err := db.ScanRows(rows, &record); err != nil {
+				rows.Close()
 				return err
 			}
-			currentClient = record.Client
-			currentDeviceIndex = record.DeviceIndex
-			currentDeviceName = record.DeviceName
-			currentSlot = slot
-			hasCurrent = true
-		}
-		currentGroup.Add(record)
-	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	if err := flushCurrent(); err != nil {
-		return err
-	}
+			pageCount++
+			pageLastClient = record.Client
+			pageLastDeviceIndex = record.DeviceIndex
+			pageLastDeviceName = record.DeviceName
+			pageLastTime = record.Time.ToTime()
+			slot := pageLastTime.Truncate(15 * time.Minute)
 
-	if err := rows.Close(); err != nil {
-		return err
-	}
-
-	for start := 0; start < len(compacted); start += recordCompactionWriteBatchSize {
-		end := start + recordCompactionWriteBatchSize
-		if end > len(compacted) {
-			end = len(compacted)
+			if !hasCurrent {
+				currentClient = record.Client
+				currentDeviceIndex = record.DeviceIndex
+				currentDeviceName = record.DeviceName
+				currentSlot = slot
+				currentGroup.Add(record)
+				hasCurrent = true
+			} else if currentClient != record.Client || currentDeviceIndex != record.DeviceIndex || currentDeviceName != record.DeviceName || !currentSlot.Equal(slot) {
+				emitGroup(currentClient, currentDeviceIndex, currentDeviceName, currentSlot, currentGroup)
+				currentGroup = gpuGroupData{}
+				currentClient = record.Client
+				currentDeviceIndex = record.DeviceIndex
+				currentDeviceName = record.DeviceName
+				currentSlot = slot
+				currentGroup.Add(record)
+			} else {
+				currentGroup.Add(record)
+			}
 		}
-		if err := flushGPUCompactionBatch(db, compacted[start:end]); err != nil {
+		if err := rows.Err(); err != nil {
+			rows.Close()
 			return err
 		}
+
+		if err := rows.Close(); err != nil {
+			return err
+		}
+
+		hitLimit = pageCount == recordCompactionReadPageSize
+		if !hitLimit {
+			if hasCurrent {
+				emitGroup(currentClient, currentDeviceIndex, currentDeviceName, currentSlot, currentGroup)
+				hasPending = false
+			}
+			if err := flushBatch(); err != nil {
+				return err
+			}
+			break
+		}
+
+		if hasCurrent {
+			pendingClient = currentClient
+			pendingDeviceIndex = currentDeviceIndex
+			pendingDeviceName = currentDeviceName
+			pendingSlot = currentSlot
+			pendingGroup = currentGroup
+			hasPending = true
+		}
+
+		if err := flushBatch(); err != nil {
+			return err
+		}
+
+		lastClient = pageLastClient
+		lastDeviceIndex = pageLastDeviceIndex
+		lastDeviceName = pageLastDeviceName
+		lastTime = pageLastTime
 	}
+
 	return db.Where("time < ?", deleteBefore).Delete(&models.GPURecord{}).Error
 }

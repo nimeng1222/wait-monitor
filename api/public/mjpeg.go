@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -194,6 +195,28 @@ var (
 	downloadMutex    sync.Mutex
 	downloadProgress *DownloadProgress
 	downloading      bool
+
+	// MJPEG frame cache to avoid redundant rendering for concurrent viewers.
+	// Key: lang:tzOffset:fontReady
+	frameCache            = make(map[string]frameCacheEntry)
+	frameCacheMu          sync.RWMutex // RLock for reads, Lock for writes
+	frameCacheTTLDuration = 2 * time.Second
+)
+
+type frameCacheEntry struct {
+	data      []byte
+	createdAt time.Time
+}
+
+type cacheRenderMutex struct {
+	mu   sync.Mutex
+	once atomic.Bool
+}
+
+var (
+	// Per-key mutex to ensure only one goroutine renders a given key at a time.
+	cacheRenderMu = make(map[string]*cacheRenderMutex)
+	cacheKeysMu   sync.RWMutex
 )
 
 type DownloadProgress struct {
@@ -485,16 +508,78 @@ func MjpegLiveHandler(c *gin.Context) {
 }
 
 func sendFrame(w http.ResponseWriter, ctx context.Context, lang string, tzOffset *int) {
+	// Build cache key from lang + tzOffset + fontReady state
+	fontMutex.RLock()
+	fontReadyNow := fontReady
+	fontMutex.RUnlock()
+
+	tzKey := "none"
+	if tzOffset != nil {
+		tzKey = fmt.Sprintf("%d", *tzOffset)
+	}
+	cacheKey := fmt.Sprintf("%s:%s:%t", lang, tzKey, fontReadyNow)
+
+	// Fast path: check cache
+	frameCacheMu.RLock()
+	entry, found := frameCache[cacheKey]
+	frameCacheMu.RUnlock()
+
+	now := time.Now()
+	if found && now.Sub(entry.createdAt) < frameCacheTTLDuration {
+		// Cache hit: write frame directly
+		writeMJPEGFrame(w, entry.data)
+		return
+	}
+
+	// Cache miss or expired: acquire per-key lock to avoid duplicate rendering
+	cacheKeysMu.Lock()
+	renderMu, exists := cacheRenderMu[cacheKey]
+	if !exists {
+		renderMu = &cacheRenderMutex{}
+		cacheRenderMu[cacheKey] = renderMu
+	}
+	cacheKeysMu.Unlock()
+
+	renderMu.mu.Lock()
+	defer renderMu.mu.Unlock()
+
+	// Double-check cache after acquiring lock (another goroutine might have rendered)
+	frameCacheMu.RLock()
+	entry, found = frameCache[cacheKey]
+	frameCacheMu.RUnlock()
+	if found && now.Sub(entry.createdAt) < frameCacheTTLDuration {
+		writeMJPEGFrame(w, entry.data)
+		return
+	}
+
+	// Render and encode
 	img := renderFrame(ctx, lang, tzOffset)
 	var buf bytes.Buffer
 	if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: 90}); err != nil {
 		return
 	}
+	jpegData := make([]byte, buf.Len())
+	copy(jpegData, buf.Bytes())
 
+	// Update cache
+	frameCacheMu.Lock()
+	frameCache[cacheKey] = frameCacheEntry{data: jpegData, createdAt: now}
+	// Prune stale entries
+	for k, v := range frameCache {
+		if now.Sub(v.createdAt) >= frameCacheTTLDuration {
+			delete(frameCache, k)
+		}
+	}
+	frameCacheMu.Unlock()
+
+	writeMJPEGFrame(w, jpegData)
+}
+
+func writeMJPEGFrame(w http.ResponseWriter, data []byte) {
 	fmt.Fprintf(w, "--frame\r\n")
 	fmt.Fprintf(w, "Content-Type: image/jpeg\r\n")
-	fmt.Fprintf(w, "Content-Length: %d\r\n\r\n", buf.Len())
-	w.Write(buf.Bytes())
+	fmt.Fprintf(w, "Content-Length: %d\r\n\r\n", len(data))
+	w.Write(data)
 	fmt.Fprintf(w, "\r\n")
 
 	if f, ok := w.(http.Flusher); ok {

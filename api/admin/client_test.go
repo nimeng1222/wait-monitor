@@ -255,3 +255,66 @@ func TestForceRemoveCreatesExecTaskAfterHighRiskConfirmation(t *testing.T) {
 		t.Fatalf("expected uninstall to emit exec audit message, got %q", auditMessage)
 	}
 }
+
+// TestRemoveClientAbortsBeforeDeleteWhenUnauthorized 验证：当请求上下文中缺少
+// 请求者身份时，RemoveClient 必须在调用 adminDeleteClient 之前就返回 401，
+// 不得先删除数据再校验身份（plan-1.3）。
+func TestRemoveClientAbortsBeforeDeleteWhenUnauthorized(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	originalDelete := adminDeleteClient
+	defer func() { adminDeleteClient = originalDelete }()
+
+	deleteCalled := false
+	adminDeleteClient = func(uuid string) error {
+		deleteCalled = true
+		return nil
+	}
+
+	router := gin.New()
+	// 故意不设置 "uuid"，模拟缺少请求者上下文（未授权）。
+	router.POST("/remove/:uuid", RemoveClient)
+
+	req, _ := http.NewRequest(http.MethodPost, "/remove/client-1", nil)
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthorized remove, got %d: %s", w.Code, w.Body.String())
+	}
+	if deleteCalled {
+		t.Fatalf("expected adminDeleteClient NOT to be called when requester is missing, but it was")
+	}
+}
+
+// TestRemoveClientDeletesOnAuthorizedRequest 验证：授权请求下删除流程正常执行。
+func TestRemoveClientDeletesOnAuthorizedRequest(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	originalDelete := adminDeleteClient
+	defer func() { adminDeleteClient = originalDelete }()
+
+	deletedUUID := ""
+	adminDeleteClient = func(uuid string) error {
+		deletedUUID = uuid
+		return nil
+	}
+
+	router := gin.New()
+	router.Use(func(c *gin.Context) {
+		c.Set("uuid", "admin-1")
+		c.Next()
+	})
+	router.POST("/remove/:uuid", RemoveClient)
+
+	req, _ := http.NewRequest(http.MethodPost, "/remove/client-42", nil)
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200 for authorized remove, got %d: %s", w.Code, w.Body.String())
+	}
+	if deletedUUID != "client-42" {
+		t.Fatalf("expected client-42 to be deleted, got %q", deletedUUID)
+	}
+}

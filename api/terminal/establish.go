@@ -14,44 +14,44 @@ func EstablishConnection(c *gin.Context) {
 	session_id := c.Query("id")
 	clientUUIDStr := api.ClientUUIDFromContext(c)
 	if api.GetRole(c) != api.RoleClient || clientUUIDStr == "" {
-		c.JSON(http.StatusUnauthorized, gin.H{"status": "error", "error": "Unauthorized"})
+		api.RespondError(c, http.StatusUnauthorized, "Unauthorized")
 		return
 	}
 	allowed, err := terminalAccessAllowed()
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "error": "Failed to read terminal access setting"})
+		api.RespondError(c, http.StatusInternalServerError, "Failed to read terminal access setting")
 		return
 	}
 	if !allowed {
-		c.JSON(http.StatusForbidden, gin.H{"status": "error", "error": "Terminal access is disabled"})
+		api.RespondError(c, http.StatusForbidden, "Terminal access is disabled")
 		return
 	}
 	session, exists := LoadTerminalSession(session_id)
 	if !exists || session == nil {
 		auditlog.Log(c.ClientIP(), clientUUIDStr, buildTerminalRejectedAuditMessage(clientUUIDStr, "session_not_found"), "terminal")
-		c.JSON(404, gin.H{"status": "error", "error": "Session not found"})
+		api.RespondError(c, http.StatusNotFound, "Session not found")
 		return
 	}
 	if session.UUID != clientUUIDStr {
 		auditlog.Log(c.ClientIP(), clientUUIDStr, buildTerminalRejectedAuditMessage(clientUUIDStr, "client_mismatch"), "terminal")
-		c.JSON(http.StatusForbidden, gin.H{"status": "error", "error": "Session does not belong to this client"})
+		api.RespondError(c, http.StatusForbidden, "Session does not belong to this client")
 		return
 	}
 	browser, agent := session.SnapshotConns()
 	if browser == nil {
 		auditlog.Log(c.ClientIP(), clientUUIDStr, buildTerminalRejectedAuditMessage(clientUUIDStr, "browser_session_missing"), "terminal")
-		c.JSON(404, gin.H{"status": "error", "error": "Session not found"})
+		api.RespondError(c, http.StatusNotFound, "Session not found")
 		return
 	}
 	if agent != nil {
 		auditlog.Log(c.ClientIP(), clientUUIDStr, buildTerminalRejectedAuditMessage(clientUUIDStr, "already_bound"), "terminal")
-		c.JSON(http.StatusConflict, gin.H{"status": "error", "error": "Session already established"})
+		api.RespondError(c, http.StatusConflict, "Session already established")
 		return
 	}
 	// Upgrade the connection to WebSocket
 	if !websocket.IsWebSocketUpgrade(c.Request) {
 		auditlog.Log(c.ClientIP(), clientUUIDStr, buildTerminalRejectedAuditMessage(clientUUIDStr, "agent_upgrade_required"), "terminal")
-		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "error": "Require WebSocket upgrade"})
+		api.RespondError(c, http.StatusBadRequest, "Require WebSocket upgrade")
 		return
 	}
 	upgrader := websocket.Upgrader{

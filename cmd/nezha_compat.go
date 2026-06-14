@@ -456,7 +456,9 @@ func (s *nezhaCompatServer) ReportGeoIP(ctx context.Context, in *proto.GeoIP) (*
 		updates["region"] = geoip.GetRegionUnicodeEmoji(iso)
 	}
 	if len(updates) > 0 {
-		_ = dbcore.GetDBInstance().Model(&models.Client{}).Where("uuid = ?", uuid).Updates(updates).Error
+		if err := dbcore.GetDBInstance().Model(&models.Client{}).Where("uuid = ?", uuid).Updates(updates).Error; err != nil {
+			log.Printf("[nezha] failed to write back GeoIP/region for client %s: %v", uuid, err)
+		}
 	}
 	// 回写 GeoIP（包含国家码与面板启动时间）
 	resp := &proto.GeoIP{Use6: in.GetUse6(), Ip: in.GetIp(), CountryCode: iso, DashboardBootTime: s.bootTime}

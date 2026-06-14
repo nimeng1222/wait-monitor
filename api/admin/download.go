@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -14,6 +15,8 @@ import (
 	"github.com/wait/wait/api"
 	"github.com/wait/wait/cmd/flags"
 	"github.com/wait/wait/database/dbcore"
+	"gorm.io/driver/sqlite"
+	"gorm.io/gorm"
 )
 
 // copyFile 复制单个文件到目标路径（会确保父目录存在）
@@ -103,6 +106,35 @@ func backupSQLiteTo(destDBPath string) error {
 	return nil
 }
 
+// sanitizeBackupDatabase 对备份副本中的敏感凭据列做脱敏（纵深防御，audit-M2）。
+// 清空 clients.token（agent 认证凭据，明文）与 sessions.session（会话劫持凭据）。
+// accounts.passwd 为 bcrypt 哈希（非明文），保留以便灾难恢复后管理员仍可登录。
+// 注意：M1（token 哈希存储）完成后 clients.token 将变为哈希，此处清空仍合理（避免哈希泄露）。
+func sanitizeBackupDatabase(destDBPath string) error {
+	// 仅对 SQLite 副本脱敏（VACUUM INTO 产物已关闭，可安全打开）。
+	dsn := fmt.Sprintf("file:%s?mode=rwc&_busy_timeout=5000", destDBPath)
+	sanitizerDB, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{})
+	if err != nil {
+		return fmt.Errorf("failed to open backup db for sanitization: %v", err)
+	}
+	defer func() {
+		if sqlDB, dbErr := sanitizerDB.DB(); dbErr == nil {
+			_ = sqlDB.Close()
+		}
+	}()
+
+	// 容错：表/列可能因 schema 演进而缺失，用 Exec 忽略单条失败继续后续。
+	for _, stmt := range []string{
+		`UPDATE clients SET token = '' WHERE token IS NOT NULL AND token != ''`,
+		`UPDATE sessions SET session = '' WHERE session IS NOT NULL AND session != ''`,
+	} {
+		if result := sanitizerDB.Exec(stmt); result.Error != nil {
+			log.Printf("[backup] sanitization statement skipped (may be benign): %q -> %v", stmt, result.Error)
+		}
+	}
+	return nil
+}
+
 // DownloadBackup 用于打包 ./data 目录及数据库文件为 zip 并通过 HTTP 下载
 func DownloadBackup(c *gin.Context) {
 	// 1) 创建临时目录
@@ -126,6 +158,11 @@ func DownloadBackup(c *gin.Context) {
 	if flags.DatabaseType == "sqlite" || flags.DatabaseType == "" {
 		if err := backupSQLiteTo(destDB); err != nil {
 			api.RespondError(c, http.StatusInternalServerError, fmt.Sprintf("Error backing up sqlite database: %v", err))
+			return
+		}
+		// 脱敏备份副本中的明文凭据（audit-M2），非 SQLite 路径无法用此方式，跳过。
+		if err := sanitizeBackupDatabase(destDB); err != nil {
+			api.RespondError(c, http.StatusInternalServerError, fmt.Sprintf("Error sanitizing backup database: %v", err))
 			return
 		}
 	} else if dbFilePath != "" {

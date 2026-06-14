@@ -1,12 +1,15 @@
 package clients
 
 import (
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/wait/wait/common"
@@ -18,6 +21,55 @@ import (
 
 	"github.com/google/uuid"
 )
+
+// --- client token 哈希存储（audit-M1，参照 accounts/sessions.go 的成熟模式） ---
+//
+// client token 是 agent 认证的唯一凭据。原先以明文存库（DB 泄露即全员沦陷），
+// 现改为存 sha256 哈希，明文 token 仅在创建时一次性返回。
+// 存量明文 token 在首次认证查询时惰性迁移为哈希，迁移完成前兼容明文比对。
+
+const tokenHashPrefix = "sha256:"
+
+var tokenMigrationOnce sync.Once
+
+// tokenStorageValue 返回 token 的存储值：已哈希则原样，否则计算 sha256 哈希。
+func tokenStorageValue(token string) string {
+	if token == "" {
+		return ""
+	}
+	if strings.HasPrefix(token, tokenHashPrefix) {
+		return token
+	}
+	sum := sha256.Sum256([]byte(token))
+	return tokenHashPrefix + base64.RawURLEncoding.EncodeToString(sum[:])
+}
+
+// tokenLookupCandidates 返回认证查询的候选值：优先哈希值，兼容未迁移的明文。
+func tokenLookupCandidates(token string) []string {
+	if token == "" {
+		return nil
+	}
+	if strings.HasPrefix(token, tokenHashPrefix) {
+		return []string{token}
+	}
+	return []string{tokenStorageValue(token), token}
+}
+
+// migrateLegacyClientTokens 一次性将存量明文 token 迁移为哈希（幂等）。
+func migrateLegacyClientTokens(db *gorm.DB) {
+	tokenMigrationOnce.Do(func() {
+		var clients []models.Client
+		if err := db.Select("uuid, token").Find(&clients).Error; err != nil {
+			return
+		}
+		for _, c := range clients {
+			if c.Token == "" || strings.HasPrefix(c.Token, tokenHashPrefix) {
+				continue
+			}
+			_ = db.Model(&models.Client{}).Where("uuid = ?", c.UUID).Update("token", tokenStorageValue(c.Token)).Error
+		}
+	})
+}
 
 const (
 	legacyTrafficLimitThreshold int64 = 1024 * 1024
@@ -234,6 +286,41 @@ func ValidateClientBasicInfoUpdate(update map[string]interface{}) error {
 	return nil
 }
 
+// clientInfoUpdatableFields 是 agent 上报时可写入的字段白名单。
+// 仅允许 agent 更新自身硬件/系统/网络等信息字段，
+// 严禁写入 token/hidden/weight/price/group/tags 等管理字段（防 mass-assignment）。
+var clientInfoUpdatableFields = map[string]struct{}{
+	"name":            {},
+	"cpu_name":        {},
+	"virtualization":  {},
+	"arch":            {},
+	"cpu_cores":       {},
+	"os":              {},
+	"kernel_version":  {},
+	"gpu_name":        {},
+	"ipv4":            {},
+	"ipv6":            {},
+	"region":          {},
+	"mem_total":       {},
+	"swap_total":      {},
+	"disk_total":      {},
+	"version":         {},
+	"updated_at":      {},
+}
+
+// applyClientInfoWhitelist 按白名单过滤 agent 上报的字段，返回只含可写字段的新 map。
+// 丢弃 token/hidden/weight/price/group/tags 等管理字段（防 mass-assignment）。
+// 不修改传入的 update（避免副作用）。
+func applyClientInfoWhitelist(update map[string]interface{}) map[string]interface{} {
+	filtered := make(map[string]interface{}, len(update))
+	for key, value := range update {
+		if _, allowed := clientInfoUpdatableFields[key]; allowed {
+			filtered[key] = value
+		}
+	}
+	return filtered
+}
+
 func SaveClientInfo(update map[string]interface{}) error {
 	db := dbcore.GetDBInstance()
 	clientUUID, ok := update["uuid"].(string)
@@ -249,9 +336,14 @@ func SaveClientInfo(update map[string]interface{}) error {
 		return err
 	}
 
-	update["updated_at"] = time.Now()
+	// 白名单过滤：只保留 agent 可写的字段。
+	filtered := applyClientInfoWhitelist(update)
+	if len(filtered) == 0 {
+		return fmt.Errorf("no updatable fields provided")
+	}
+	filtered["updated_at"] = time.Now()
 
-	err := db.Model(&models.Client{}).Where("uuid = ?", clientUUID).Updates(update).Error
+	err := db.Model(&models.Client{}).Where("uuid = ?", clientUUID).Updates(filtered).Error
 	if err != nil {
 		return err
 	}
@@ -294,7 +386,8 @@ func EditClientName(clientUUID, clientName string) error {
 */
 func EditClientToken(clientUUID, token string) error {
 	db := dbcore.GetDBInstance()
-	err := db.Model(&models.Client{}).Where("uuid = ?", clientUUID).Update("token", token).Error
+	// 存储哈希而非明文（audit-M1）。
+	err := db.Model(&models.Client{}).Where("uuid = ?", clientUUID).Update("token", tokenStorageValue(token)).Error
 	if err != nil {
 		return err
 	}
@@ -303,7 +396,20 @@ func EditClientToken(clientUUID, token string) error {
 	return nil
 }
 
-// CreateClient 创建新客户端
+// ResetClientToken 为指定客户端生成新的明文 token 并返回（仅此一次），库中存其哈希（audit-M1）。
+// token 哈希化后无法还原明文，因此 admin"获取 token"语义改为"重置并返回新明文"。
+func ResetClientToken(clientUUID string) (string, error) {
+	db := dbcore.GetDBInstance()
+	plainToken := utils.GenerateToken()
+	err := db.Model(&models.Client{}).Where("uuid = ?", clientUUID).Update("token", tokenStorageValue(plainToken)).Error
+	if err != nil {
+		return "", err
+	}
+	invalidateTokenCacheByClientUUID(clientUUID)
+	return plainToken, nil
+}
+
+// CreateClient 创建新客户端。返回明文 token（仅此一次），库中存其 sha256 哈希（audit-M1）。
 func CreateClient() (clientUUID, token string, err error) {
 	db := dbcore.GetDBInstance()
 	token = utils.GenerateToken()
@@ -311,7 +417,7 @@ func CreateClient() (clientUUID, token string, err error) {
 
 	client := models.Client{
 		UUID:      clientUUID,
-		Token:     token,
+		Token:     tokenStorageValue(token),
 		Name:      "client_" + clientUUID[0:8],
 		CreatedAt: models.FromTime(time.Now()),
 		UpdatedAt: models.FromTime(time.Now()),
@@ -321,7 +427,6 @@ func CreateClient() (clientUUID, token string, err error) {
 	if err != nil {
 		return "", "", err
 	}
-	invalidateTokenCache(token)
 	return clientUUID, token, nil
 }
 
@@ -334,7 +439,7 @@ func CreateClientWithName(name string) (clientUUID, token string, err error) {
 	clientUUID = uuid.New().String()
 	client := models.Client{
 		UUID:      clientUUID,
-		Token:     token,
+		Token:     tokenStorageValue(token),
 		Name:      name,
 		CreatedAt: models.FromTime(time.Now()),
 		UpdatedAt: models.FromTime(time.Now()),
@@ -344,7 +449,6 @@ func CreateClientWithName(name string) (clientUUID, token string, err error) {
 	if err != nil {
 		return "", "", err
 	}
-	invalidateTokenCache(token)
 	return clientUUID, token, nil
 }
 
@@ -674,14 +778,23 @@ func SaveClient(updates map[string]interface{}) error {
 
 	updates["updated_at"] = time.Now()
 
+	// admin 重置 token 时存哈希而非明文（audit-M1）。invalidateTokenCache 仍用明文作键。
+	plainTokenForCache := ""
+	if v, exists := updates["token"]; exists {
+		if t, ok := v.(string); ok && t != "" {
+			plainTokenForCache = t
+			updates["token"] = tokenStorageValue(t)
+		}
+	}
+
 	err := db.Model(&models.Client{}).Where("uuid = ?", clientUUID).Updates(updates).Error
 	if err != nil {
 		return err
 	}
 	if _, tokenChanged := updates["token"]; tokenChanged {
 		invalidateTokenCacheByClientUUID(clientUUID)
-		if token, ok := updates["token"].(string); ok {
-			invalidateTokenCache(token)
+		if plainTokenForCache != "" {
+			invalidateTokenCache(plainTokenForCache)
 		}
 	}
 	return nil

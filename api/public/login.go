@@ -181,7 +181,7 @@ func Login(c *gin.Context) {
 		return
 	}
 
-	uuid, success := checkLoginPassword(data.Username, data.Password)
+	uuid, success := checkLoginPassword(usernameKey, data.Password)
 	if !success {
 		noteLoginFailure(c.ClientIP(), usernameKey, now)
 		auditLoginEvent(c.ClientIP(), "", "failed login for username:"+usernameKey, "auth")

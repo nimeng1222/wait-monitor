@@ -675,6 +675,10 @@ func initializeDatabase() (*gorm.DB, error) {
 		log.Printf("Failed to create gpu_records_long_term table, it may already exist: %v", err)
 	}
 	db.Exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_gpu_records_lt_client_device_time ON gpu_records_long_term (client, device_index, device_name, time)")
+	db.Exec("CREATE INDEX IF NOT EXISTS idx_ping_records_client_time ON ping_records (client, time)")
+	db.Exec("CREATE INDEX IF NOT EXISTS idx_ping_records_task_time ON ping_records (task_id, time)")
+	db.Exec("CREATE INDEX IF NOT EXISTS idx_ping_records_client_task_time ON ping_records (client, task_id, time)")
+	db.Exec("CREATE INDEX IF NOT EXISTS idx_gpu_records_client_device_time ON gpu_records (client, device_index, device_name, time)")
 	err = db.AutoMigrate(
 		&models.Session{},
 	)

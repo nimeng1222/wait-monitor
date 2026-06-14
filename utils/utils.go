@@ -22,31 +22,7 @@ func AverageReport(uuid string, time time.Time, records []common.Report, topPerc
 	if topPercentage > 0 && topPercentage <= 1 {
 		recordsToAverageCount = int(float64(count) * topPercentage)
 		if recordsToAverageCount == 0 && count > 0 {
-			recordsToAverageCount = 1 // 确保至少选择一个记录，除非总数为0
-		}
-	}
-
-	// 定义一个辅助函数，用于排序和求和
-	sumAndSort := func(getFloat32Value func(common.Report) float32, getInt64Value func(common.Report) int64, isFloat bool) (float32, int64) {
-		sorted := append([]common.Report(nil), records...)
-		if isFloat {
-			sort.Slice(sorted, func(i, j int) bool {
-				return getFloat32Value(sorted[i]) > getFloat32Value(sorted[j])
-			})
-			var sum float32
-			for i := 0; i < recordsToAverageCount; i++ {
-				sum += getFloat32Value(sorted[i])
-			}
-			return sum, 0
-		} else {
-			sort.Slice(sorted, func(i, j int) bool {
-				return getInt64Value(sorted[i]) > getInt64Value(sorted[j])
-			})
-			var sum int64
-			for i := 0; i < recordsToAverageCount; i++ {
-				sum += getInt64Value(sorted[i])
-			}
-			return 0, sum
+			recordsToAverageCount = 1
 		}
 	}
 
@@ -55,34 +31,30 @@ func AverageReport(uuid string, time time.Time, records []common.Report, topPerc
 	var sumPROCESS, sumConnections, sumConnectionsUDP int
 
 	if topPercentage > 0 && topPercentage <= 1 {
-		sumCPU, _ = sumAndSort(func(r common.Report) float32 { return float32(r.CPU.Usage) }, nil, true)
-		sumLOAD, _ = sumAndSort(func(r common.Report) float32 { return float32(r.Load.Load1) }, nil, true)
-		sumGPU, _ = sumAndSort(func(r common.Report) float32 {
+		// top-k optimization: extract the field to []float64 or []int64, sort that,
+		// sum top-k. This avoids cloning []common.Report (large struct) per field.
+		sumCPU = float32(topkFloat32Sum(extractFloat32Field(records, func(r common.Report) float32 { return float32(r.CPU.Usage) }), recordsToAverageCount))
+		sumLOAD = float32(topkFloat32Sum(extractFloat32Field(records, func(r common.Report) float32 { return float32(r.Load.Load1) }), recordsToAverageCount))
+		sumGPU = float32(topkFloat32Sum(extractFloat32Field(records, func(r common.Report) float32 {
 			if r.GPU != nil {
 				return float32(r.GPU.AverageUsage)
 			}
 			return 0
-		}, nil, true)
+		}), recordsToAverageCount))
 
-		_, sumRAM = sumAndSort(nil, func(r common.Report) int64 { return r.Ram.Used }, false)
-		//_, sumRAMTotal = sumAndSort(nil, nil, func(r common.Report) int64 { return r.Ram.Total }, false)
-		_, sumSWAP = sumAndSort(nil, func(r common.Report) int64 { return r.Swap.Used }, false)
-		//_, sumSWAPTotal = sumAndSort(nil, nil, func(r common.Report) int64 { return r.Swap.Total }, false)
-		_, sumDISK = sumAndSort(nil, func(r common.Report) int64 { return r.Disk.Used }, false)
-		//_, sumDISKTotal = sumAndSort(nil, nil, func(r common.Report) int64 { return r.Disk.Total }, false)
-		_, sumNETIn = sumAndSort(nil, func(r common.Report) int64 { return r.Network.Down }, false)
-		_, sumNETOut = sumAndSort(nil, func(r common.Report) int64 { return r.Network.Up }, false)
-		_, sumNETTotalUp = sumAndSort(nil, func(r common.Report) int64 { return r.Network.TotalUp }, false)
-		_, sumNETTotalDown = sumAndSort(nil, func(r common.Report) int64 { return r.Network.TotalDown }, false)
+		sumRAM = topkInt64Sum(extractInt64Field(records, func(r common.Report) int64 { return r.Ram.Used }), recordsToAverageCount)
+		sumSWAP = topkInt64Sum(extractInt64Field(records, func(r common.Report) int64 { return r.Swap.Used }), recordsToAverageCount)
+		sumDISK = topkInt64Sum(extractInt64Field(records, func(r common.Report) int64 { return r.Disk.Used }), recordsToAverageCount)
+		sumNETIn = topkInt64Sum(extractInt64Field(records, func(r common.Report) int64 { return r.Network.Down }), recordsToAverageCount)
+		sumNETOut = topkInt64Sum(extractInt64Field(records, func(r common.Report) int64 { return r.Network.Up }), recordsToAverageCount)
+		sumNETTotalUp = topkInt64Sum(extractInt64Field(records, func(r common.Report) int64 { return r.Network.TotalUp }), recordsToAverageCount)
+		sumNETTotalDown = topkInt64Sum(extractInt64Field(records, func(r common.Report) int64 { return r.Network.TotalDown }), recordsToAverageCount)
 
-		_, sumInt := sumAndSort(nil, func(r common.Report) int64 { return int64(r.Process) }, false)
-		sumPROCESS = int(sumInt)
-		_, sumInt = sumAndSort(nil, func(r common.Report) int64 { return int64(r.Connections.TCP) }, false)
-		sumConnections = int(sumInt)
-		_, sumInt = sumAndSort(nil, func(r common.Report) int64 { return int64(r.Connections.UDP) }, false)
-		sumConnectionsUDP = int(sumInt)
+		sumPROCESS = int(topkInt64Sum(extractInt64Field(records, func(r common.Report) int64 { return int64(r.Process) }), recordsToAverageCount))
+		sumConnections = int(topkInt64Sum(extractInt64Field(records, func(r common.Report) int64 { return int64(r.Connections.TCP) }), recordsToAverageCount))
+		sumConnectionsUDP = int(topkInt64Sum(extractInt64Field(records, func(r common.Report) int64 { return int64(r.Connections.UDP) }), recordsToAverageCount))
 
-	} else { // 计算所有记录的平均值
+	} else {
 		for _, r := range records {
 			sumCPU += float32(r.CPU.Usage)
 			sumLOAD += float32(r.Load.Load1)
@@ -105,18 +77,17 @@ func AverageReport(uuid string, time time.Time, records []common.Report, topPerc
 		}
 	}
 
-	// 创建新的聚合记录
 	newRecord := models.Record{
 		Client:         uuid,
 		Time:           models.FromTime(time),
 		Cpu:            sumCPU / float32(recordsToAverageCount),
-		Gpu:            sumGPU / float32(recordsToAverageCount), // 计算GPU平均使用率
+		Gpu:            sumGPU / float32(recordsToAverageCount),
 		Ram:            sumRAM / int64(recordsToAverageCount),
 		RamTotal:       records[0].Ram.Total,
 		Swap:           sumSWAP / int64(recordsToAverageCount),
 		SwapTotal:      records[0].Swap.Total,
 		Load:           sumLOAD / float32(recordsToAverageCount),
-		Temp:           0, // 保持原始行为
+		Temp:           0,
 		Disk:           sumDISK / int64(recordsToAverageCount),
 		DiskTotal:      records[0].Disk.Total,
 		NetIn:          sumNETIn / int64(recordsToAverageCount),
@@ -128,6 +99,50 @@ func AverageReport(uuid string, time time.Time, records []common.Report, topPerc
 		ConnectionsUdp: sumConnectionsUDP / recordsToAverageCount,
 	}
 	return newRecord
+}
+
+// extractFloat32Field extracts a float32 field from records into a new []float32 slice.
+func extractFloat32Field(records []common.Report, getter func(common.Report) float32) []float32 {
+	vals := make([]float32, len(records))
+	for i, r := range records {
+		vals[i] = getter(r)
+	}
+	return vals
+}
+
+// extractInt64Field extracts an int64 field from records into a new []int64 slice.
+func extractInt64Field(records []common.Report, getter func(common.Report) int64) []int64 {
+	vals := make([]int64, len(records))
+	for i, r := range records {
+		vals[i] = getter(r)
+	}
+	return vals
+}
+
+// topkFloat32Sum sorts vals in descending order and sums the top k elements.
+func topkFloat32Sum(vals []float32, k int) float32 {
+	if k >= len(vals) {
+		k = len(vals)
+	}
+	sort.Slice(vals, func(i, j int) bool { return vals[i] > vals[j] })
+	var sum float32
+	for i := 0; i < k; i++ {
+		sum += vals[i]
+	}
+	return sum
+}
+
+// topkInt64Sum sorts vals in descending order and sums the top k elements.
+func topkInt64Sum(vals []int64, k int) int64 {
+	if k >= len(vals) {
+		k = len(vals)
+	}
+	sort.Slice(vals, func(i, j int) bool { return vals[i] > vals[j] })
+	var sum int64
+	for i := 0; i < k; i++ {
+		sum += vals[i]
+	}
+	return sum
 }
 
 // AverageGPUReports 使用与 AverageReport 相同的聚合逻辑处理GPU数据
@@ -350,14 +365,14 @@ func allMasked(bools []bool) bool {
 	return true
 }
 
-// similarity 返回两个字符串的相似度 (0~1)，基于 Levenshtein 距离
+// similarity 返回两个字符串的相似度 (0~1)，基于 Levenshtein 距离。
+// 当编辑距离已超过 maxLen*(1-threshold) 时提前返回，不再继续计算。
 func similarity(a, b string) float64 {
 	if a == b {
 		return 1
 	}
 	ar := []rune(a)
 	br := []rune(b)
-	dist := levenshtein(ar, br)
 	maxLen := len(ar)
 	if len(br) > maxLen {
 		maxLen = len(br)
@@ -365,11 +380,16 @@ func similarity(a, b string) float64 {
 	if maxLen == 0 {
 		return 1
 	}
+	// Budget: max allowed edit distance to potentially reach threshold.
+	// threshold=0.8 means dist must be < maxLen*0.2 = maxLen/5 for sim >= 0.8.
+	budget := int(float64(maxLen) * (1 - 0.8))
+	dist := levenshteinEarlyExit(ar, br, budget)
 	return 1 - float64(dist)/float64(maxLen)
 }
 
-// levenshtein 计算两个 rune slice 的编辑距离
-func levenshtein(a, b []rune) int {
+// levenshteinEarlyExit 计算编辑距离，但当 dist 超过 budget 时提前返回 budget+1。
+// 这避免了 O(n*m) 的完整计算——只需要知道 dist 是否超过阈值。
+func levenshteinEarlyExit(a, b []rune, budget int) int {
 	la, lb := len(a), len(b)
 	if la == 0 {
 		return lb
@@ -377,7 +397,10 @@ func levenshtein(a, b []rune) int {
 	if lb == 0 {
 		return la
 	}
-	// 使用滚动数组降低空间复杂度
+	// 提前退出：若长度差本身就超过 budget，直接返回
+	if abs(la-lb) > budget {
+		return budget + 1
+	}
 	prev := make([]int, lb+1)
 	curr := make([]int, lb+1)
 	for j := 0; j <= lb; j++ {
@@ -385,6 +408,7 @@ func levenshtein(a, b []rune) int {
 	}
 	for i := 1; i <= la; i++ {
 		curr[0] = i
+		minInRow := i // 跟踪当前行最小值，用于提前退出
 		for j := 1; j <= lb; j++ {
 			cost := 0
 			if a[i-1] != b[j-1] {
@@ -394,10 +418,24 @@ func levenshtein(a, b []rune) int {
 			ins := curr[j-1] + 1
 			sub := prev[j-1] + cost
 			curr[j] = minInt(del, ins, sub)
+			if curr[j] < minInRow {
+				minInRow = curr[j]
+			}
+		}
+		// 行级提前退出：若最小值已超过 budget，停止计算
+		if minInRow > budget {
+			return budget + 1
 		}
 		prev, curr = curr, prev
 	}
 	return prev[lb]
+}
+
+func abs(x int) int {
+	if x < 0 {
+		return -x
+	}
+	return x
 }
 
 func minInt(vals ...int) int {

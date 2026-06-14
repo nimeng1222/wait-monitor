@@ -89,37 +89,47 @@ func OfflineNotification(clientID string, endedConnectionID int64) {
 	go func(startTime time.Time, expectedConnectionID int64) {
 		time.Sleep(gracePeriod)
 
-		state.mu.Lock()
-		defer state.mu.Unlock()
+		// 锁内仅做状态机判断与重置（audit-M3：原实现持锁期间执行阻塞式 DB 写，
+		// DB 慢时阻塞该 client 所有后续 Online/Offline 通知）。锁外再执行通知发送与 DB 写。
+		shouldNotify := false
+		func() {
+			state.mu.Lock()
+			defer state.mu.Unlock()
 
-		// 检查离线状态是否仍为本次协程启动时的状态。
-		// 若为零值，说明客户端已重连。
-		// 当前的 connectionID 是否还是我们触发离线时的那个ID。如果不是，说明客户端重连过，本次离线通知已失效。
-		if state.pendingOfflineSince.IsZero() || state.connectionID != expectedConnectionID {
-			log.Printf("%s is reconnected new connID: %d, old connID: %d", clientID, state.connectionID, expectedConnectionID)
+			// 检查离线状态是否仍为本次协程启动时的状态。
+			// 若为零值，说明客户端已重连。
+			// 当前的 connectionID 是否还是我们触发离线时的那个ID。如果不是，说明客户端重连过，本次离线通知已失效。
+			if state.pendingOfflineSince.IsZero() || state.connectionID != expectedConnectionID {
+				log.Printf("%s is reconnected new connID: %d, old connID: %d", clientID, state.connectionID, expectedConnectionID)
+				return
+			}
+
+			// 即将发送通知，重置待通知状态。
+			// 需要多一个boolean 是因为pendingOfflineSince在offline睡眠后才修改，可能导致online判断不对
+			state.pendingOfflineSince = time.Time{}
+			state.isConnExist = false
+			shouldNotify = true
+		}()
+
+		if !shouldNotify {
 			return
 		}
 
-		// 即将发送通知，重置待通知状态。
-		// 需要多一个boolean 是因为pendingOfflineSince在offline睡眠后才修改，可能导致online判断不对
-		state.pendingOfflineSince = time.Time{}
-		state.isConnExist = false
-
-		// Send notification
+		// Send notification（锁外）
 		message := fmt.Sprintf("🔴%s is offline", client.Name)
 		go func(msg string) {
 			if err := messageSender.SendEvent(models.EventMessage{
 				Event:   messageevent.Offline,
 				Clients: []models.Client{client},
 				Time:    time.Now(),
-				//Message: msg,
-				Emoji: "🔴",
+				Message: msg,
+				Emoji:   "🔴",
 			}); err != nil {
 				log.Println("Failed to send offline notification:", err)
 			}
 		}(message)
 
-		// 更新数据库中的最后通知时间
+		// 更新数据库中的最后通知时间（锁外）
 		db := dbcore.GetDBInstance()
 		if err := db.Model(&models.OfflineNotification{}).Where("client = ?", clientID).Update("last_notified", now).Error; err != nil {
 			log.Printf("Failed to update last_notified for client %s: %v", clientID, err)
@@ -181,8 +191,8 @@ func OnlineNotification(clientID string, connectionID int64) {
 			Event:   messageevent.Online,
 			Clients: []models.Client{client},
 			Time:    time.Now(),
-			//Message: msg,
-			Emoji: "🟢",
+			Message: msg,
+			Emoji:   "🟢",
 		}); err != nil {
 			log.Println("Failed to send online notification:", err)
 		}

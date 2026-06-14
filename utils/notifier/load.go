@@ -1,6 +1,7 @@
 package notifier
 
 import (
+	"context"
 	"log"
 	"reflect"
 	"sync"
@@ -16,16 +17,15 @@ import (
 
 // LoadNotificationService 管理定时器和任务
 type LoadNotificationService struct {
-	mu       sync.Mutex
-	tickers  map[int]*time.Ticker
-	tasks    map[int][]models.LoadNotification
-	stopChan chan struct{}
+	mu         sync.Mutex
+	tickers    map[int]*time.Ticker
+	tasks      map[int][]models.LoadNotification
+	cancelFunc context.CancelFunc // 取消当前所有 Reload 启动的 goroutine（audit-H3：替换原 stopChan，避免泄漏与 close panic）
 }
 
 var LoadNotificationManager = &LoadNotificationService{
-	tickers:  make(map[int]*time.Ticker),
-	tasks:    make(map[int][]models.LoadNotification),
-	stopChan: make(chan struct{}),
+	tickers: make(map[int]*time.Ticker),
+	tasks:   make(map[int][]models.LoadNotification),
 }
 
 var loadGetClientsByUUIDs = clients.GetClientsByUUIDs
@@ -35,9 +35,12 @@ func (m *LoadNotificationService) Reload(loadNotifications []models.LoadNotifica
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	// 停止所有现有定时器
+	// 停止现有定时器并取消旧 goroutine（通过 cancelFunc），避免泄漏。
 	for _, ticker := range m.tickers {
 		ticker.Stop()
+	}
+	if m.cancelFunc != nil {
+		m.cancelFunc()
 	}
 	m.tickers = make(map[int]*time.Ticker)
 	m.tasks = make(map[int][]models.LoadNotification)
@@ -48,6 +51,10 @@ func (m *LoadNotificationService) Reload(loadNotifications []models.LoadNotifica
 		taskGroups[task.Interval] = append(taskGroups[task.Interval], task)
 	}
 
+	// 本轮所有 goroutine 共享同一个 ctx，下一次 Reload 或 Stop 通过 cancel 退出。
+	ctx, cancel := context.WithCancel(context.Background())
+	m.cancelFunc = cancel
+
 	// 为每个唯一的Interval创建定时器
 	for interval, tasks := range taskGroups {
 		ticker := time.NewTicker(time.Duration(interval) * time.Minute)
@@ -57,12 +64,12 @@ func (m *LoadNotificationService) Reload(loadNotifications []models.LoadNotifica
 		go func(ticker *time.Ticker, tasks []models.LoadNotification) {
 			for {
 				select {
+				case <-ctx.Done():
+					return
 				case <-ticker.C:
 					for _, task := range tasks {
 						go executeLoadNotificationTask(task)
 					}
-				case <-m.stopChan:
-					return
 				}
 			}
 		}(ticker, tasks)

@@ -123,28 +123,28 @@ func UploadReport(c *gin.Context) {
 			slog.String("error", err.Error()),
 			slog.String("remote_ip", c.ClientIP()),
 		)
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request body"})
+		api.RespondError(c, http.StatusBadRequest, "Invalid request body")
 		return
 	}
 
 	var report common.Report
 	err = json.Unmarshal(bodyBytes, &report)
 	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request body"})
+		api.RespondError(c, http.StatusBadRequest, "Invalid request body")
 		return
 	}
 	report.UpdatedAt = time.Now()
 
 	uuid := api.ClientUUIDFromContext(c)
 	if uuid == "" {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "Unauthorized"})
+		api.RespondError(c, http.StatusUnauthorized, "Unauthorized")
 		return
 	}
 	report.UUID = uuid
 
 	err = SaveClientReport(uuid, report)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("%v", err)})
+		api.RespondError(c, http.StatusInternalServerError, fmt.Sprintf("%v", err))
 		return
 	}
 	ws.SetLatestReport(uuid, &report)
@@ -157,7 +157,7 @@ func UploadReport(c *gin.Context) {
 func WebSocketReport(c *gin.Context) {
 	// 升级ws
 	if !websocket.IsWebSocketUpgrade(c.Request) {
-		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "error": "Require WebSocket upgrade"})
+		api.RespondError(c, http.StatusBadRequest, "Require WebSocket upgrade")
 		return
 	}
 	upgrader := websocket.Upgrader{
@@ -168,7 +168,7 @@ func WebSocketReport(c *gin.Context) {
 	// Upgrade the HTTP connection to a WebSocket connection
 	unsafeConn, err := upgrader.Upgrade(c.Writer, c.Request, nil)
 	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "error": "Failed to upgrade to WebSocket." + err.Error()})
+		api.RespondError(c, http.StatusBadRequest, "Failed to upgrade to WebSocket."+err.Error())
 		return
 	}
 	conn := ws.NewSafeConn(unsafeConn)
@@ -177,7 +177,7 @@ func WebSocketReport(c *gin.Context) {
 	// 从中间件上下文获取已认证的 client UUID（IdentityMiddleware 已验证 token）
 	uuid := api.ClientUUIDFromContext(c)
 	if uuid == "" {
-		conn.WriteJSON(gin.H{"status": "error", "error": "Unauthorized"})
+		conn.WriteJSON(gin.H{"status": "error", "message": "Unauthorized"})
 		return
 	}
 
@@ -191,7 +191,7 @@ func WebSocketReport(c *gin.Context) {
 	}
 
 	// 接受新连接，并处理旧连接
-	if oldConn, exists := ws.GetConnectedClients()[uuid]; exists {
+	if oldConn, exists := ws.GetConnectedClient(uuid); exists {
 		logutil.Info("REPORT", "client reconnect detected; closing old connection",
 			slog.String("client_uuid", uuid),
 		)
@@ -249,7 +249,7 @@ func processMessage(conn *ws.SafeConn, message []byte, uuid string) {
 	var msgType MessageType
 	err := json.Unmarshal(message, &msgType)
 	if err != nil {
-		conn.WriteJSON(gin.H{"status": "error", "error": "Invalid JSON"})
+		conn.WriteJSON(gin.H{"status": "error", "message": "Invalid JSON"})
 		return
 	}
 
@@ -258,13 +258,13 @@ func processMessage(conn *ws.SafeConn, message []byte, uuid string) {
 		report := common.Report{}
 		err = json.Unmarshal(message, &report)
 		if err != nil {
-			conn.WriteJSON(gin.H{"status": "error", "error": "Invalid report format"})
+			conn.WriteJSON(gin.H{"status": "error", "message": "Invalid report format"})
 			return
 		}
 		report.UpdatedAt = time.Now()
 		err = SaveClientReport(uuid, report)
 		if err != nil {
-			conn.WriteJSON(gin.H{"status": "error", "error": fmt.Sprintf("%v", err)})
+			conn.WriteJSON(gin.H{"status": "error", "message": fmt.Sprintf("%v", err)})
 			return
 		}
 		ws.SetLatestReport(uuid, &report)
@@ -277,7 +277,7 @@ func processMessage(conn *ws.SafeConn, message []byte, uuid string) {
 		}
 		err = json.Unmarshal(message, &reqBody)
 		if err != nil {
-			conn.WriteJSON(gin.H{"status": "error", "error": "Invalid ping result format"})
+			conn.WriteJSON(gin.H{"status": "error", "message": "Invalid ping result format"})
 			return
 		}
 		pingResult := models.PingRecord{
@@ -292,7 +292,7 @@ func processMessage(conn *ws.SafeConn, message []byte, uuid string) {
 			slog.String("client_uuid", uuid),
 			slog.String("message_type", msgType.Type),
 		)
-		conn.WriteJSON(gin.H{"status": "error", "error": "Unknown message type"})
+		conn.WriteJSON(gin.H{"status": "error", "message": "Unknown message type"})
 	}
 }
 

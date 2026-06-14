@@ -24,6 +24,9 @@ var (
 
 const defaultRequestBodyLimitBytes int64 = 1 << 20
 
+// reportDrainWriteBatchSize is the batch size for bulk inserts during report drain.
+const reportDrainWriteBatchSize = 256
+
 func ApplyRequestBodyLimit(c *gin.Context, maxBytes int64) {
 	if c == nil || c.Request == nil || c.Request.Body == nil || c.Writer == nil {
 		return
@@ -73,12 +76,17 @@ func ClientUUIDFromContext(c *gin.Context) string {
 }
 
 func SaveClientReportToDB() error {
-	lastMinute := time.Now().Add(-time.Minute).Unix()
-	var records []models.Record
-	var gpuRecords []models.GPURecord
+	// Single timestamp for the entire drain cycle: consistent timestamps across
+	// AverageReport/AverageGPUReports, and avoids repeated time.Now() calls.
+	now := time.Now()
+	lastMinuteUnix := now.Add(-time.Minute).Unix()
+
+	items := Records.Items()
+	records := make([]models.Record, 0, len(items))
+	gpuRecords := make([]models.GPURecord, 0, len(items))
 
 	// 遍历所有客户端记录
-	for uuid, x := range Records.Items() {
+	for uuid, x := range items {
 		if uuid == "" {
 			continue
 		}
@@ -92,41 +100,43 @@ func SaveClientReportToDB() error {
 		}
 
 		// 过滤一分钟前的记录
-		var filtered []common.Report
+		filtered := make([]common.Report, 0, len(reports))
 		for _, r := range reports {
-			if r.UpdatedAt.Unix() >= lastMinute {
+			if r.UpdatedAt.Unix() >= lastMinuteUnix {
 				filtered = append(filtered, r)
 			}
 		}
 
-		// 更新缓存
+		if len(filtered) == 0 {
+			// 无最近数据：删除缓存 entry，避免离线客户端长期参与全量遍历
+			Records.Delete(uuid)
+			continue
+		}
 		Records.Set(uuid, filtered, cache.DefaultExpiration)
 
-		// 计算平均报告并添加到记录列表
-		if len(filtered) > 0 {
-			r := utils.AverageReport(uuid, time.Now(), filtered, 0.3)
-			records = append(records, r)
+		// 计算平均报告并添加到记录列表（使用统一的 now）
+		r := utils.AverageReport(uuid, now, filtered, 0.3)
+		records = append(records, r)
 
-			// 使用与其他数据相同的聚合逻辑处理GPU数据
-			gpuAggregated := utils.AverageGPUReports(uuid, time.Now(), filtered, 0.3)
-			gpuRecords = append(gpuRecords, gpuAggregated...)
-		}
+		// 使用与其他数据相同的聚合逻辑处理GPU数据
+		gpuAggregated := utils.AverageGPUReports(uuid, now, filtered, 0.3)
+		gpuRecords = append(gpuRecords, gpuAggregated...)
 	}
 
 	// 批量插入数据库前去重（client与time共同构成唯一键）
 	db := dbcore.GetDBInstance()
 
 	if len(records) > 0 {
-		unique := make(map[string]models.Record)
+		unique := make(map[string]models.Record, len(records))
 		for _, rec := range records {
 			key := rec.Client + "_" + strconv.FormatInt(rec.Time.ToTime().Unix(), 10)
 			unique[key] = rec
 		}
-		var deduped []models.Record
+		deduped := make([]models.Record, 0, len(unique))
 		for _, rec := range unique {
 			deduped = append(deduped, rec)
 		}
-		if err := db.Model(&models.Record{}).Create(&deduped).Error; err != nil {
+		if err := db.Model(&models.Record{}).CreateInBatches(&deduped, reportDrainWriteBatchSize).Error; err != nil {
 			logutil.Error("REPORT", "failed to save aggregated records",
 				slog.Int("count", len(deduped)),
 				slog.String("error", err.Error()),
@@ -138,16 +148,16 @@ func SaveClientReportToDB() error {
 	// 批量插入GPU记录
 	if len(gpuRecords) > 0 {
 		// GPU记录也需要去重，防止重复插入
-		gpuUnique := make(map[string]models.GPURecord)
+		gpuUnique := make(map[string]models.GPURecord, len(gpuRecords))
 		for _, rec := range gpuRecords {
 			key := rec.Client + "_" + strconv.Itoa(rec.DeviceIndex) + "_" + strconv.FormatInt(rec.Time.ToTime().Unix(), 10)
 			gpuUnique[key] = rec
 		}
-		var gpuDeduped []models.GPURecord
+		gpuDeduped := make([]models.GPURecord, 0, len(gpuUnique))
 		for _, rec := range gpuUnique {
 			gpuDeduped = append(gpuDeduped, rec)
 		}
-		if err := db.Model(&models.GPURecord{}).Create(&gpuDeduped).Error; err != nil {
+		if err := db.Model(&models.GPURecord{}).CreateInBatches(&gpuDeduped, reportDrainWriteBatchSize).Error; err != nil {
 			logutil.Error("REPORT", "failed to save aggregated gpu records",
 				slog.Int("count", len(gpuDeduped)),
 				slog.String("error", err.Error()),

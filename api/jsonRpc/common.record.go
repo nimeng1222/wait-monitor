@@ -8,11 +8,21 @@ import (
 	"time"
 
 	"github.com/wait/wait/database/clients"
-	"github.com/wait/wait/database/dbcore"
 	"github.com/wait/wait/database/models"
 	recordsdb "github.com/wait/wait/database/records"
 	"github.com/wait/wait/database/tasks"
 	"github.com/wait/wait/utils/rpc"
+)
+
+const (
+	// maxHoursDefault is the default time window limit for JSON-RPC record queries.
+	// Setting a reasonable upper bound prevents accidental full-table scans.
+	maxHoursDefault = 168 // 7 days
+	// maxMaxCount is the maximum allowed value for maxCount parameter.
+	// Even if client requests -1 (unlimited), results are capped at this value.
+	maxMaxCount = 20000
+	// defaultMaxCount is the default maxCount when not specified.
+	defaultMaxCount = 4000
 )
 
 func init() {
@@ -65,8 +75,19 @@ func getRecords(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpc
 		if hours <= 0 {
 			hours = 1 // default 1 hour
 		}
+		if hours > maxHoursDefault {
+			hours = maxHoursDefault
+		}
 		endTime = time.Now()
 		startTime = endTime.Add(-time.Duration(hours) * time.Hour)
+	}
+
+	// Enforce maxCount ceiling: -1 or 0 becomes default, > maxMaxCount becomes maxMaxCount
+	maxCount := params.MaxCount
+	if maxCount <= 0 {
+		maxCount = defaultMaxCount
+	} else if maxCount > maxMaxCount {
+		maxCount = maxMaxCount
 	}
 
 	// Hidden filtering for non-admin
@@ -90,7 +111,7 @@ func getRecords(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpc
 	switch params.Type {
 	case "load":
 		// fetch load records
-		recs, err := getLoadRecordsCombined(params.UUID, startTime, endTime)
+		recs, err := getLoadRecordsCombined(params.UUID, startTime, endTime, maxCount)
 		if err != nil {
 			return nil, rpc.MakeError(rpc.InternalError, "Failed to fetch records", err.Error())
 		}
@@ -107,11 +128,6 @@ func getRecords(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpc
 		}
 
 		// resolve maxCount default for load
-		maxCount := params.MaxCount
-		if maxCount == 0 {
-			maxCount = 4000
-		}
-
 		// optional load_type filtering -> group by client
 		if params.LoadType != "" && params.LoadType != "all" {
 			items := filterRecordsByLoadType(recs, params.LoadType)
@@ -174,7 +190,7 @@ func getRecords(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpc
 				length int
 			}{name: name, length: l})
 		}
-		if maxCount != -1 && total > maxCount {
+		if total > maxCount {
 			targets := allocateTargets(groupsMeta, maxCount)
 			total = 0
 			for name, k := range targets {
@@ -283,6 +299,16 @@ func getRecords(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpc
 			}
 		}
 
+		// Single-pass aggregation: group records by (taskId, client) for task stats computation.
+		// This avoids O(tasks * records) inner loops.
+		taskClientGroups := make(map[uint]map[string][]models.PingRecord)
+		for _, r := range recs {
+			if _, ok := taskClientGroups[r.TaskId]; !ok {
+				taskClientGroups[r.TaskId] = make(map[string][]models.PingRecord)
+			}
+			taskClientGroups[r.TaskId][r.Client] = append(taskClientGroups[r.TaskId][r.Client], r)
+		}
+
 		// tasks summary (always included for ping type; do not expose target field)
 		pingTasks, err := tasks.GetAllPingTasks()
 		if err != nil {
@@ -305,6 +331,16 @@ func getRecords(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpc
 					continue
 				}
 			}
+			// Single-pass: look up pre-grouped records instead of scanning all recs
+			taskRecords := taskClientGroups[t.Id]
+			if taskRecords == nil {
+				taskRecords = make(map[string][]models.PingRecord)
+			}
+			clientsToScan := taskRecords
+			if params.UUID != "" {
+				clientsToScan = map[string][]models.PingRecord{params.UUID: taskRecords[params.UUID]}
+			}
+
 			total := 0
 			lossCount := 0
 			minLat := 0
@@ -315,32 +351,28 @@ func getRecords(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpc
 			var latestTs time.Time
 			// 收集该任务的所有有效(非丢包)延迟值以计算百分位
 			latencies := make([]int, 0, 64)
-			for _, r := range recs {
-				if r.TaskId != t.Id {
-					continue
-				}
-				if params.UUID != "" && r.Client != params.UUID {
-					continue
-				}
-				total++
-				if r.Value < 0 { // 丢包
-					lossCount++
-					continue
-				}
-				valid++
-				sum += r.Value
-				latencies = append(latencies, r.Value)
-				if minLat == 0 || r.Value < minLat {
-					minLat = r.Value
-				}
-				if r.Value > maxLat {
-					maxLat = r.Value
-				}
-				// track latest non-negative value
-				ts := r.Time.ToTime()
-				if latestTs.IsZero() || ts.After(latestTs) {
-					latestTs = ts
-					latestVal = r.Value
+			for _, clientRecs := range clientsToScan {
+				for _, r := range clientRecs {
+					total++
+					if r.Value < 0 { // 丢包
+						lossCount++
+						continue
+					}
+					valid++
+					sum += r.Value
+					latencies = append(latencies, r.Value)
+					if minLat == 0 || r.Value < minLat {
+						minLat = r.Value
+					}
+					if r.Value > maxLat {
+						maxLat = r.Value
+					}
+					// track latest non-negative value
+					ts := r.Time.ToTime()
+					if latestTs.IsZero() || ts.After(latestTs) {
+						latestTs = ts
+						latestVal = r.Value
+					}
 				}
 			}
 
@@ -408,11 +440,7 @@ func getRecords(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpc
 		}
 		response.Tasks = toList
 		// apply maxCount for ping
-		maxCount := params.MaxCount
-		if maxCount == 0 {
-			maxCount = 4000
-		}
-		if maxCount != -1 && len(response.Records) > maxCount {
+		if len(response.Records) > maxCount {
 			// group records by TaskId for proportional downsampling
 			taskGroups := make(map[uint][]RecordsResp)
 			for _, r := range response.Records {
@@ -511,50 +539,22 @@ func getRecords(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpc
 
 // getLoadRecordsCombined fetches records for a client or all clients within a time range,
 // combining recent short-term table and long-term table with 15-min grouping for recent part.
-func getLoadRecordsCombined(uuid string, start, end time.Time) ([]models.Record, error) {
-	// prefer the existing function when uuid provided
+func getLoadRecordsCombined(uuid string, start, end time.Time, maxCount int) ([]models.Record, error) {
+	// Single client: use existing fast path
 	if uuid != "" {
 		return recordsdb.GetRecordsByClientAndTime(uuid, start, end)
 	}
-	db := dbcore.GetDBInstance()
-	fourHoursAgo := time.Now().Add(-4*time.Hour - time.Minute)
-
-	var recent []models.Record
-	recentStart := start
-	if end.After(fourHoursAgo) {
-		if recentStart.Before(fourHoursAgo) {
-			recentStart = fourHoursAgo
-		}
-		_ = db.Table("records").Where("time >= ? AND time <= ?", recentStart, end).Order("time ASC").Find(&recent).Error
+	// All clients: use streaming helper to accumulate per-client records with
+	// proper 15-min bucket aggregation for recent records.
+	var allRecords []models.Record
+	err := recordsdb.GetLoadRecordsCombinedStream(nil, uuid, start, end, maxCount, func(batch []models.Record) error {
+		allRecords = append(allRecords, batch...)
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
-
-	var longTerm []models.Record
-	_ = db.Table("records_long_term").Where("time >= ? AND time <= ?", start, end).Order("time ASC").Find(&longTerm).Error
-
-	// if no long term, return all recent
-	if len(longTerm) == 0 {
-		return recent, nil
-	}
-
-	// group recent by client+15min, keep latest in bucket
-	type key struct {
-		c    string
-		slot string
-	}
-	grouped := make(map[key]models.Record)
-	for _, rec := range recent {
-		k := key{c: rec.Client, slot: rec.Time.ToTime().Truncate(15 * time.Minute).Format(time.RFC3339)}
-		if old, ok := grouped[k]; !ok || rec.Time.ToTime().After(old.Time.ToTime()) {
-			grouped[k] = rec
-		}
-	}
-	flat := make([]models.Record, 0, len(grouped))
-	for _, rec := range grouped {
-		flat = append(flat, rec)
-	}
-	sort.Slice(flat, func(i, j int) bool { return flat[i].Time.ToTime().Before(flat[j].Time.ToTime()) })
-	flat = append(flat, longTerm...)
-	return flat, nil
+	return allRecords, nil
 }
 
 // ---------- downsampling helpers ----------

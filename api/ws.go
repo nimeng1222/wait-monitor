@@ -19,6 +19,9 @@ var (
 	hiddenClientMapNow    = time.Now
 	hiddenClientMapTTL    = 30 * time.Second
 
+	// wsReadDeadline 是客户端 WebSocket 读超时：超过该时长未收到消息则视为连接死亡（audit-L5）。
+	wsReadDeadline = 60 * time.Second
+
 	hiddenClientMapCacheMu        sync.RWMutex
 	hiddenClientMapCache          map[string]bool
 	hiddenClientMapCacheExpiresAt time.Time
@@ -82,7 +85,7 @@ func sanitizeClientReport(report *common.Report) common.Report {
 func GetClients(c *gin.Context) {
 	// 升级到ws
 	if !websocket.IsWebSocketUpgrade(c.Request) {
-		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "error": "Require WebSocket upgrade"})
+		RespondError(c, http.StatusBadRequest, "Require WebSocket upgrade")
 		return
 	}
 
@@ -92,7 +95,7 @@ func GetClients(c *gin.Context) {
 		var err error
 		hiddenMap, err = getHiddenClientUUIDMapCached()
 		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "error": "Failed to retrieve hidden client information: " + err.Error()})
+			RespondError(c, http.StatusInternalServerError, "Failed to retrieve hidden client information: "+err.Error())
 			return
 		}
 	}
@@ -106,7 +109,7 @@ func GetClients(c *gin.Context) {
 	// Upgrade the HTTP connection to a WebSocket connection
 	conn, err := upgrader.Upgrade(c.Writer, c.Request, nil)
 	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "error": "Failed to upgrade to WebSocket." + err.Error()})
+		RespondError(c, http.StatusBadRequest, "Failed to upgrade to WebSocket."+err.Error())
 		return
 	}
 	defer conn.Close()
@@ -121,17 +124,24 @@ func GetClients(c *gin.Context) {
 		resp.Online = []string{}
 		resp.Data = map[string]common.Report{}
 
+		// Set a read deadline to detect stale connections. The client is expected
+		// to send requests periodically; if nothing arrives within the timeout,
+		// the connection is considered dead and we exit.
+		conn.SetReadDeadline(time.Now().Add(wsReadDeadline))
 		_, data, err := conn.ReadMessage()
 		if err != nil {
 			//log.Println("Error reading message:", err)
 			return
 		}
+		// Extend the read deadline after a successful read, giving the client
+		// time to process the response and send the next request.
+		conn.SetReadDeadline(time.Now().Add(wsReadDeadline))
 		message := string(data)
 		currentHiddenMap := hiddenMap
 		if !isAdmin {
 			currentHiddenMap, err = getHiddenClientUUIDMapCached()
 			if err != nil {
-				conn.WriteJSON(gin.H{"status": "error", "error": "Failed to retrieve hidden client information: " + err.Error()})
+				conn.WriteJSON(gin.H{"status": "error", "message": "Failed to retrieve hidden client information: " + err.Error()})
 				return
 			}
 			hiddenMap = currentHiddenMap
@@ -142,32 +152,44 @@ func GetClients(c *gin.Context) {
 			if strings.HasPrefix(message, "get ") {
 				uuID = strings.TrimSpace(strings.TrimPrefix(message, "get "))
 			} else {
-				conn.WriteJSON(gin.H{"status": "error", "error": "Invalid message"})
+				conn.WriteJSON(gin.H{"status": "error", "message": "Invalid message"})
 				continue
 			}
 		}
 
 		// 在线客户端uuid列表（WebSocket 与非 WebSocket）
-		for _, key := range ws.GetAllOnlineUUIDs() {
-			if currentHiddenMap[key] {
-				continue
+		// Use optimized single-key lookup for uuID != ""; use read-only snapshot otherwise.
+		if uuID != "" {
+			// Single UUID path: no map copy, no purge
+			if !currentHiddenMap[uuID] && ws.IsOnline(uuID) {
+				resp.Online = append(resp.Online, uuID)
 			}
-			if uuID != "" && key != uuID {
-				continue
+		} else {
+			// All nodes path: read-only snapshot (avoids purge overhead on every poll)
+			for _, key := range ws.GetOnlineUUIDsReadOnly() {
+				if currentHiddenMap[key] {
+					continue
+				}
+				resp.Online = append(resp.Online, key)
 			}
-			resp.Online = append(resp.Online, key)
 		}
 
-		//过往节点数据信息
-		for key, report := range ws.GetLatestReport() {
-			if currentHiddenMap[key] {
-				continue
+		// 过往节点数据信息
+		if uuID != "" {
+			// Single UUID path: single key lookup, no map copy
+			if !currentHiddenMap[uuID] {
+				if rep, ok := ws.GetLatestReportByUUID(uuID); ok {
+					resp.Data[uuID] = sanitizeClientReport(rep)
+				}
 			}
-			if uuID != "" && key != uuID {
-				continue
+		} else {
+			// All nodes path: full snapshot (reuses existing map copy)
+			for key, report := range ws.GetLatestReport() {
+				if currentHiddenMap[key] {
+					continue
+				}
+				resp.Data[key] = sanitizeClientReport(report)
 			}
-
-			resp.Data[key] = sanitizeClientReport(report)
 		}
 
 		err = conn.WriteJSON(gin.H{"status": "success", "data": resp})

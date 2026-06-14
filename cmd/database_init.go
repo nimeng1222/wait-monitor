@@ -17,7 +17,10 @@ func InitDatabase() error {
 	if err != nil {
 		return fmt.Errorf("failed to initialize database: %w", err)
 	}
-	if db.Model(&models.User{}).Count(&count); count == 0 {
+	if err := db.Model(&models.User{}).Count(&count).Error; err != nil {
+		return fmt.Errorf("failed to count existing users: %w", err)
+	}
+	if count == 0 {
 		user, passwd, err := accounts.CreateDefaultAdminAccount()
 		if err != nil {
 			return fmt.Errorf("failed to create default admin account: %w", err)

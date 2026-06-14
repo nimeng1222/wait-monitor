@@ -154,3 +154,19 @@ func GetPingRecords(uuid string, taskId int, start, end time.Time) ([]models.Pin
 	}
 	return records, nil
 }
+
+// GetPingRecordsByClients fetches ping records for multiple clients in a single query.
+func GetPingRecordsByClients(uuids []string, start, end time.Time) ([]models.PingRecord, error) {
+	if len(uuids) == 0 {
+		return nil, nil
+	}
+	db := dbcore.GetDBInstance()
+	var records []models.PingRecord
+	if err := db.Model(&models.PingRecord{}).
+		Where("client IN ? AND time >= ? AND time <= ?", uuids, start, end).
+		Order("time DESC").
+		Find(&records).Error; err != nil {
+		return nil, err
+	}
+	return records, nil
+}

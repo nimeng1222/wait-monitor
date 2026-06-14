@@ -25,7 +25,7 @@ var (
 			Keyword: keyword,
 		})
 	}
-	adminGetClientTokenByUUID = clients.GetClientTokenByUUID
+	adminGetClientTokenByUUID = clients.ResetClientToken
 )
 
 const (
@@ -95,17 +95,17 @@ func AddClient(c *gin.Context) {
 		Name string `json:"name"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil || req.Name == "" {
-		uuid, token, err := clients.CreateClient()
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": err.Error()})
-			return
-		}
-		c.JSON(http.StatusOK, gin.H{"status": "success", "uuid": uuid, "token": token})
+	uuid, token, err := clients.CreateClient()
+	if err != nil {
+		api.RespondError(c, http.StatusInternalServerError, err.Error())
 		return
+	}
+	c.JSON(http.StatusOK, gin.H{"status": "success", "uuid": uuid, "token": token})
+	return
 	}
 	uuid, token, err := clients.CreateClientWithName(req.Name)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": err.Error()})
+		api.RespondError(c, http.StatusInternalServerError, err.Error())
 		return
 	}
 	requesterUUID := api.RequesterUUIDFromContext(c)
@@ -134,26 +134,26 @@ func EditClient(c *gin.Context) {
 	var req = make(map[string]interface{})
 	uuid := c.Param("uuid")
 	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": err.Error()})
+		api.RespondError(c, http.StatusBadRequest, err.Error())
 		return
 	}
 	if uuid == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Invalid or missing UUID"})
+		api.RespondError(c, http.StatusBadRequest, "Invalid or missing UUID")
 		return
 	}
 	updates, rejected := filterEditableClientUpdates(req)
 	if len(rejected) > 0 {
-		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Unsupported client fields: " + strings.Join(rejected, ", ")})
+		api.RespondError(c, http.StatusBadRequest, "Unsupported client fields: "+strings.Join(rejected, ", "))
 		return
 	}
 	if len(updates) == 0 {
-		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "No editable client fields provided"})
+		api.RespondError(c, http.StatusBadRequest, "No editable client fields provided")
 		return
 	}
 	updates["uuid"] = uuid
 	err := clients.SaveClient(updates)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": err.Error()})
+		api.RespondError(c, http.StatusInternalServerError, err.Error())
 		return
 	}
 	requesterUUID := api.RequesterUUIDFromContext(c)
@@ -167,17 +167,15 @@ func EditClient(c *gin.Context) {
 
 func RemoveClient(c *gin.Context) {
 	uuid := c.Param("uuid")
-	err := adminDeleteClient(uuid)
-	if err != nil {
-		c.JSON(500, gin.H{
-			"status": "error",
-			"error":  "Failed to delete client" + err.Error(),
-		})
-		return
-	}
+	// 先校验请求者身份，避免在未授权时就已经删除数据。
 	requesterUUID := api.RequesterUUIDFromContext(c)
 	if requesterUUID == "" {
 		api.RespondError(c, 401, "Unauthorized")
+		return
+	}
+	err := adminDeleteClient(uuid)
+	if err != nil {
+		api.RespondError(c, http.StatusInternalServerError, "Failed to delete client: "+err.Error())
 		return
 	}
 	auditlog.Log(c.ClientIP(), requesterUUID, "delete client:"+uuid, "warn")
@@ -190,7 +188,7 @@ func RemoveClient(c *gin.Context) {
 func ForceRemoveClient(c *gin.Context) {
 	uuid := c.Param("uuid")
 	if uuid == "" {
-		c.JSON(400, gin.H{"status": "error", "message": "Invalid or missing UUID"})
+		api.RespondError(c, http.StatusBadRequest, "Invalid or missing UUID")
 		return
 	}
 
@@ -274,10 +272,7 @@ func usesWindowsShell(targetOS string) bool {
 
 func ClearRecord(c *gin.Context) {
 	if err := records.DeleteAll(); err != nil {
-		c.JSON(500, gin.H{
-			"status":  "error",
-			"message": "Failed to delete Record" + err.Error(),
-		})
+		api.RespondError(c, http.StatusInternalServerError, "Failed to delete Record: "+err.Error())
 		return
 	}
 	requesterUUID := api.RequesterUUIDFromContext(c)
@@ -292,19 +287,13 @@ func ClearRecord(c *gin.Context) {
 func GetClient(c *gin.Context) {
 	uuid := c.Param("uuid")
 	if uuid == "" {
-		c.JSON(400, gin.H{
-			"status":  "error",
-			"message": "Invalid or missing UUID",
-		})
+		api.RespondError(c, http.StatusBadRequest, "Invalid or missing UUID")
 		return
 	}
 
 	result, err := adminGetClientByUUID(uuid)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{
-			"status":  "error",
-			"message": err.Error(),
-		})
+		api.RespondError(c, http.StatusInternalServerError, err.Error())
 		return
 	}
 
@@ -319,7 +308,7 @@ func ListClients(c *gin.Context) {
 
 	cls, filteredCount, totalCount, err := adminListClientBasicInfo(limit, offset, keyword)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": err.Error()})
+		api.RespondError(c, http.StatusInternalServerError, err.Error())
 		return
 	}
 
@@ -364,27 +353,26 @@ func parseClientListPage(value string) int {
 	return page
 }
 
+// GetClientToken 重置并返回客户端的明文 token（audit-M1：token 哈希化后无法回显旧明文，
+// 故"获取 token"语义改为"重置并返回新明文"，一次性展示）。
 func GetClientToken(c *gin.Context) {
 	uuid := c.Param("uuid")
 	if uuid == "" {
-		c.JSON(400, gin.H{
-			"status":  "error",
-			"message": "Invalid or missing UUID",
-		})
+		api.RespondError(c, http.StatusBadRequest, "Invalid or missing UUID")
 		return
 	}
 
 	token, err := adminGetClientTokenByUUID(uuid)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": err.Error()})
+		api.RespondError(c, http.StatusInternalServerError, err.Error())
 		return
 	}
 
 	requesterUUIDStr := api.RequesterUUIDFromContext(c)
 	if requesterUUIDStr == "" {
-		api.RespondError(c, 401, "Unauthorized")
+		api.RespondError(c, http.StatusUnauthorized, "Unauthorized")
 		return
 	}
-	auditlog.Log(c.ClientIP(), requesterUUIDStr, "get client token:"+uuid, "warn")
+	auditlog.Log(c.ClientIP(), requesterUUIDStr, "reset client token:"+uuid, "warn")
 	c.JSON(http.StatusOK, gin.H{"status": "success", "token": token, "message:": ""})
 }

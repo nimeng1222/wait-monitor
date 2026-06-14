@@ -1,6 +1,7 @@
 package notifier
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"time"
@@ -14,28 +15,54 @@ import (
 	"github.com/wait/wait/utils/renewal"
 )
 
-func CheckExpireScheduledWork() {
+// waitOrCancel 等待 duration，期间若 ctx 被取消则立即返回 true。
+// 用于将原本的 time.Sleep 改造为可响应优雅关闭的等待（audit-M4）。
+func waitOrCancel(ctx context.Context, duration time.Duration) bool {
+	if duration <= 0 {
+		select {
+		case <-ctx.Done():
+			return true
+		default:
+			return false
+		}
+	}
+	select {
+	case <-ctx.Done():
+		return true
+	case <-time.After(duration):
+		return false
+	}
+}
+
+// CheckExpireScheduledWork 运行过期/续费定时检查。
+// ctx 用于在服务器优雅关闭时停止本循环（audit-M4：原先仅靠 time.Sleep，无法响应关闭信号）。
+func CheckExpireScheduledWork(ctx context.Context) {
 	for {
 		now := time.Now()
 		next := time.Date(now.Year(), now.Month(), now.Day(), 9, 0, 0, 0, now.Location()) // UTC 9AM = CST 17PM
 		if now.After(next) {
 			next = next.Add(24 * time.Hour)
 		}
-		duration := next.Sub(now)
-		time.Sleep(duration)
+		if waitOrCancel(ctx, next.Sub(now)) {
+			return
+		}
 
 		cfg, err := config.GetMany(map[string]any{
 			config.ExpireNotificationEnabledKey:  false,
 			config.ExpireNotificationLeadDaysKey: 7,
 		})
 		if err != nil {
-			time.Sleep(time.Second)
+			if waitOrCancel(ctx, time.Second) {
+				return
+			}
 			continue
 		}
 
 		clients_all, err := clients.GetAllClientBasicInfo()
 		if err != nil {
-			time.Sleep(time.Second)
+			if waitOrCancel(ctx, time.Second) {
+				return
+			}
 			continue
 		}
 
@@ -87,7 +114,9 @@ func CheckExpireScheduledWork() {
 		}
 
 		// 等待1秒，防止多次触发
-		time.Sleep(time.Second)
+		if waitOrCancel(ctx, time.Second) {
+			return
+		}
 		for _, client := range clients_all {
 			renewal.CheckAndAutoRenewal(client)
 		}
