@@ -1,6 +1,7 @@
 package records
 
 import (
+	"fmt"
 	"log"
 	"sort"
 	"time"
@@ -118,12 +119,26 @@ func GetFirstRecordAtOrAfter(uuid string, start, end time.Time) (models.Record, 
 	return first, true, nil
 }
 
+// DeleteRecordBefore 删除所有早于 before 的监控记录（recent + long_term + GPU）。
+// 使用事务确保四张表的删除要么全部成功、要么回滚；任一失败都返回错误（audit-P2），
+// 避免之前前 3 个删除的错误被静默吞掉。
 func DeleteRecordBefore(before time.Time) error {
 	db := dbcore.GetDBInstance()
-	db.Table("records_long_term").Where("time < ?", before).Delete(&models.Record{})
-	db.Table("gpu_records_long_term").Where("time < ?", before).Delete(&models.GPURecord{})
-	db.Where("time < ?", before).Delete(&models.GPURecord{})
-	return db.Where("time < ?", before).Delete(&models.Record{}).Error
+	return db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Where("time < ?", before).Delete(&models.Record{}).Error; err != nil {
+			return fmt.Errorf("delete records: %w", err)
+		}
+		if err := tx.Where("time < ?", before).Delete(&models.GPURecord{}).Error; err != nil {
+			return fmt.Errorf("delete gpu_records: %w", err)
+		}
+		if err := tx.Table("records_long_term").Where("time < ?", before).Delete(&models.Record{}).Error; err != nil {
+			return fmt.Errorf("delete records_long_term: %w", err)
+		}
+		if err := tx.Table("gpu_records_long_term").Where("time < ?", before).Delete(&models.GPURecord{}).Error; err != nil {
+			return fmt.Errorf("delete gpu_records_long_term: %w", err)
+		}
+		return nil
+	})
 }
 
 func GetRecordsByClientAndTime(uuid string, start, end time.Time) ([]models.Record, error) {

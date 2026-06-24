@@ -16,6 +16,10 @@ import (
 
 const clientTokenCacheTTL = 5 * time.Second
 
+// tokenCacheMaxEntries 是 tokenCache 的容量上限（防内存无上限增长，audit-P1）。
+// 超过后触发一次过期条目清理；若清理后仍超限则随机淘汰。
+const tokenCacheMaxEntries = 10000
+
 type tokenCacheEntry struct {
 	clientUUID string
 	expiresAt  time.Time
@@ -46,11 +50,27 @@ func getCachedClientUUIDByToken(token string) (string, bool) {
 
 func setCachedClientUUIDByToken(token, clientUUID string) {
 	tokenCacheMu.Lock()
+	defer tokenCacheMu.Unlock()
+	// 容量保护：超过上限时先清过期条目（audit-P1）。
+	if len(tokenCache) >= tokenCacheMaxEntries {
+		now := time.Now()
+		for k, v := range tokenCache {
+			if now.After(v.expiresAt) {
+				delete(tokenCache, k)
+			}
+		}
+		// 若清完过期仍超限，淘汰一个（map 迭代顺序不确定，近似随机淘汰）。
+		if len(tokenCache) >= tokenCacheMaxEntries {
+			for k := range tokenCache {
+				delete(tokenCache, k)
+				break
+			}
+		}
+	}
 	tokenCache[token] = tokenCacheEntry{
 		clientUUID: clientUUID,
 		expiresAt:  time.Now().Add(clientTokenCacheTTL),
 	}
-	tokenCacheMu.Unlock()
 }
 
 func invalidateTokenCache(token string) {

@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"sync"
 	"testing"
 	"time"
 
@@ -11,20 +12,39 @@ import (
 )
 
 type fakeGrpcStopper struct {
+	mu                 sync.Mutex
 	gracefulStopCalled bool
 	stopCalled         bool
 	gracefulBlock      bool
 }
 
 func (f *fakeGrpcStopper) GracefulStop() {
+	f.mu.Lock()
 	f.gracefulStopCalled = true
+	f.mu.Unlock()
 	if f.gracefulBlock {
 		select {}
 	}
 }
 
 func (f *fakeGrpcStopper) Stop() {
+	f.mu.Lock()
 	f.stopCalled = true
+	f.mu.Unlock()
+}
+
+// wasGracefulStopped / wasStopped 以加锁方式读取标志，避免与 GracefulStop/Stop
+// 的后台 goroutine 写入产生 data race（CI -race 检测）。
+func (f *fakeGrpcStopper) wasGracefulStopped() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.gracefulStopCalled
+}
+
+func (f *fakeGrpcStopper) wasStopped() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.stopCalled
 }
 
 func seedNezhaClient(t *testing.T, db *gorm.DB, uuid, token string) {
@@ -137,10 +157,10 @@ func TestGracefulStopServerWithTimeoutFallsBackToStop(t *testing.T) {
 	if ok := gracefulStopServerWithTimeout(fake, 20*time.Millisecond); ok {
 		t.Fatal("expected graceful stop timeout to trigger fallback")
 	}
-	if !fake.gracefulStopCalled {
+	if !fake.wasGracefulStopped() {
 		t.Fatal("expected graceful stop to be attempted before fallback")
 	}
-	if !fake.stopCalled {
+	if !fake.wasStopped() {
 		t.Fatal("expected forced stop after graceful timeout")
 	}
 }
