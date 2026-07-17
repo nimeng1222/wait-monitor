@@ -601,7 +601,24 @@ func initializeDatabase() (*gorm.DB, error) {
 	switch flags.DatabaseType {
 	case "sqlite", "":
 		// SQLite 连接
-		db, err = gorm.Open(sqlite.Open(flags.DatabaseFile), logConfig)
+		// WAL 模式下的性能与可靠性优化（audit-P3）：
+		// - synchronous=NORMAL：WAL 模式下 NORMAL 足够安全（不会损坏，最多丢最后一次事务），
+		//   比默认 FULL 减少每次 commit 的 fsync，显著提升写入吞吐。
+		// - busy_timeout=5000：遇锁时等待最多 5 秒而非立即报错，缓解瞬时锁竞争。
+		// synchronous/busy_timeout 是 per-connection PRAGMA，连接池按 SetConnMaxLifetime(5min)
+		// 回收连接后设置即丢失，故放进 DSN 参数（_synchronous/_busy_timeout），
+		// 由驱动在每次新建连接时自动应用。
+		// 注意 mattn/go-sqlite3 仅当 '?' 前有非空文件名时才解析 DSN 参数，
+		// 空 DatabaseFile（临时库）保持原样（驱动默认即 NORMAL/5000，行为一致）。
+		dsn := flags.DatabaseFile
+		if dsn != "" {
+			sep := "?"
+			if strings.Contains(dsn, "?") {
+				sep = "&"
+			}
+			dsn += sep + "_synchronous=NORMAL&_busy_timeout=5000"
+		}
+		db, err = gorm.Open(sqlite.Open(dsn), logConfig)
 		if err != nil {
 			return nil, fmt.Errorf("failed to connect to SQLite3 database: %w", err)
 		}
@@ -610,17 +627,9 @@ func initializeDatabase() (*gorm.DB, error) {
 		if err := db.Exec("PRAGMA journal_mode = WAL;").Error; err != nil {
 			log.Printf("Failed to enable WAL mode for SQLite: %v", err)
 		}
-		// WAL 模式下的性能与可靠性优化（audit-P3）：
-		// - synchronous=NORMAL：WAL 模式下 NORMAL 足够安全（不会损坏，最多丢最后一次事务），
-		//   比默认 FULL 减少每次 commit 的 fsync，显著提升写入吞吐。
-		// - busy_timeout=5000：遇锁时等待最多 5 秒而非立即报错，缓解瞬时锁竞争。
-		// - wal_autocheckpoint=1000：每 1000 页（约 4MB）自动 checkpoint 一次，控制 -wal 文件增长。
-		if err := db.Exec("PRAGMA synchronous = NORMAL;").Error; err != nil {
-			log.Printf("Failed to set synchronous=NORMAL for SQLite: %v", err)
-		}
-		if err := db.Exec("PRAGMA busy_timeout = 5000;").Error; err != nil {
-			log.Printf("Failed to set busy_timeout for SQLite: %v", err)
-		}
+		// wal_autocheckpoint=1000：每 1000 页（约 4MB）自动 checkpoint 一次，控制 -wal 文件增长。
+		// 驱动无对应 DSN 参数，只能走 PRAGMA；该设置同为 per-connection，
+		// 连接回收后新建连接回到 SQLite 默认值——恰好也是 1000，故无实际影响。
 		if err := db.Exec("PRAGMA wal_autocheckpoint = 1000;").Error; err != nil {
 			log.Printf("Failed to set wal_autocheckpoint for SQLite: %v", err)
 		}

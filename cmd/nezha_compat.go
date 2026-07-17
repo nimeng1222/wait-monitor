@@ -16,6 +16,7 @@ import (
 	apiClient "github.com/wait/wait/api/client"
 	"github.com/wait/wait/common"
 	"github.com/wait/wait/config"
+	"github.com/wait/wait/database/clients"
 	"github.com/wait/wait/database/dbcore"
 	"github.com/wait/wait/database/models"
 	"github.com/wait/wait/utils/geoip"
@@ -345,7 +346,8 @@ func upsertClientFromHost(uuid, secret string, h *proto.Host) error {
 	if strings.TrimSpace(exist.Token) == "" {
 		return errors.New("unauthorized: pre-registered client token is empty")
 	}
-	if exist.Token != secret {
+	// token 以 sha256 哈希存储（audit-M1），比对时同时接受哈希形式和存量明文形式。
+	if !clients.TokenMatches(exist.Token, secret) {
 		return errors.New("unauthorized: token mismatch")
 	}
 

@@ -55,6 +55,17 @@ func tokenLookupCandidates(token string) []string {
 	return []string{tokenStorageValue(token), token}
 }
 
+// TokenMatches 判断库中存储值 stored 与请求出示的 token presented 是否匹配：
+// stored 等于 presented 或其哈希存储值即视为匹配（兼容未惰性迁移的存量明文）。
+func TokenMatches(stored, presented string) bool {
+	for _, candidate := range tokenLookupCandidates(presented) {
+		if stored == candidate {
+			return true
+		}
+	}
+	return false
+}
+
 // migrateLegacyClientTokens 一次性将存量明文 token 迁移为哈希（幂等）。
 func migrateLegacyClientTokens(db *gorm.DB) {
 	tokenMigrationOnce.Do(func() {

@@ -362,17 +362,19 @@ func GetClientToken(c *gin.Context) {
 		return
 	}
 
+	// 先校验请求者身份，避免在未授权时就已经重置 token。
+	requesterUUIDStr := api.RequesterUUIDFromContext(c)
+	if requesterUUIDStr == "" {
+		api.RespondError(c, http.StatusUnauthorized, "Unauthorized")
+		return
+	}
+
 	token, err := adminGetClientTokenByUUID(uuid)
 	if err != nil {
 		api.RespondError(c, http.StatusInternalServerError, err.Error())
 		return
 	}
 
-	requesterUUIDStr := api.RequesterUUIDFromContext(c)
-	if requesterUUIDStr == "" {
-		api.RespondError(c, http.StatusUnauthorized, "Unauthorized")
-		return
-	}
 	auditlog.Log(c.ClientIP(), requesterUUIDStr, "reset client token:"+uuid, "warn")
-	c.JSON(http.StatusOK, gin.H{"status": "success", "token": token, "message:": ""})
+	c.JSON(http.StatusOK, gin.H{"status": "success", "token": token, "message": ""})
 }

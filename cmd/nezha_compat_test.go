@@ -1,11 +1,15 @@
 package cmd
 
 import (
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/wait/wait/cmd/flags"
 	"github.com/wait/wait/compat/nezha/proto"
+	"github.com/wait/wait/database/clients"
+	"github.com/wait/wait/database/dbcore"
 	"github.com/wait/wait/database/models"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
@@ -54,6 +58,8 @@ func seedNezhaClient(t *testing.T, db *gorm.DB, uuid, token string) {
 	}
 }
 
+// TestUpsertClientFromHostAcceptsPreRegisteredClient 覆盖存量明文 token 的兼容：
+// 惰性迁移完成前老数据仍是明文，明文比对必须继续通过。
 func TestUpsertClientFromHostAcceptsPreRegisteredClient(t *testing.T) {
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
 	if err != nil {
@@ -86,6 +92,61 @@ func TestUpsertClientFromHostAcceptsPreRegisteredClient(t *testing.T) {
 
 	var updated models.Client
 	if err := db.Where("uuid = ?", "client-1").First(&updated).Error; err != nil {
+		t.Fatalf("failed to query updated client: %v", err)
+	}
+	if updated.CpuName != "AMD EPYC" || updated.Arch != "amd64" {
+		t.Fatalf("expected client fields to be updated, got cpu=%q arch=%q", updated.CpuName, updated.Arch)
+	}
+}
+
+// TestUpsertClientFromHostAcceptsHashedToken 走真实生产路径：clients.CreateClient
+// 落库的是 sha256 哈希（audit-M1），agent 出示明文 secret 也必须认证通过。
+func TestUpsertClientFromHostAcceptsHashedToken(t *testing.T) {
+	// cmd 包 init 会把 flags.DatabaseFile 默认设为 ./data/wait.db，
+	// 改为临时目录，避免测试在工作区落真实 DB 文件。
+	oldDatabaseFile := flags.DatabaseFile
+	flags.DatabaseFile = filepath.Join(t.TempDir(), "wait.db")
+	t.Cleanup(func() { flags.DatabaseFile = oldDatabaseFile })
+
+	db := dbcore.GetDBInstance()
+
+	originalNezhaDB := nezhaDB
+	defer func() { nezhaDB = originalNezhaDB }()
+	nezhaDB = func() *gorm.DB { return db }
+
+	clientUUID, plainToken, err := clients.CreateClient()
+	if err != nil {
+		t.Fatalf("failed to create client via production path: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = db.Delete(&models.Client{}, "uuid = ?", clientUUID).Error
+	})
+
+	// 确认库中存的确实是哈希而非明文（防止测试退化成明文比对）。
+	var stored models.Client
+	if err := db.Where("uuid = ?", clientUUID).First(&stored).Error; err != nil {
+		t.Fatalf("failed to reload client: %v", err)
+	}
+	if stored.Token == plainToken {
+		t.Fatal("expected stored token to be hashed, found plaintext")
+	}
+
+	host := &proto.Host{
+		Platform:        "linux",
+		PlatformVersion: "6.1",
+		Cpu:             []string{"AMD EPYC"},
+		Arch:            "amd64",
+		MemTotal:        1024,
+		SwapTotal:       512,
+		DiskTotal:       4096,
+		Version:         "1.0.0",
+	}
+	if err := upsertClientFromHost(clientUUID, plainToken, host); err != nil {
+		t.Fatalf("expected plaintext secret to match hashed token, got %v", err)
+	}
+
+	var updated models.Client
+	if err := db.Where("uuid = ?", clientUUID).First(&updated).Error; err != nil {
 		t.Fatalf("failed to query updated client: %v", err)
 	}
 	if updated.CpuName != "AMD EPYC" || updated.Arch != "amd64" {

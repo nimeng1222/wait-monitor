@@ -206,8 +206,7 @@ func TestCycleTrafficTotalsHandlesUnknownResetType(t *testing.T) {
 // correctness of the TTL calculation and that the function returns correct values.
 func TestCycleTrafficTTLNeverNegativeOrZero(t *testing.T) {
 	loc := models.GetAppLocation()
-	// purchase_day: window ends on the 1st of next month.
-	// If today is June 1st, window ends July 1st — TTL = ~30 days > 1s ✓
+	// purchase_day on the 15th: when now is June 20, window ends July 15 (~25 days).
 	purchaseDate := time.Date(2026, time.June, 15, 0, 0, 0, 0, loc)
 	client := models.Client{
 		TrafficResetType: "purchase_day",
@@ -219,7 +218,8 @@ func TestCycleTrafficTTLNeverNegativeOrZero(t *testing.T) {
 	if !ok {
 		t.Fatal("expected valid window")
 	}
-	ttl := time.Until(end)
+	// 相对固定的 now 计算 TTL，不依赖真实时钟（否则窗口过期后断言必失败）。
+	ttl := end.Sub(now)
 	if ttl <= time.Second {
 		t.Errorf("TTL should be well over 1s for a mid-month window, got %v", ttl)
 	}
