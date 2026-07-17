@@ -19,9 +19,6 @@ ENV GIN_MODE=release
 ENV WAIT_DB_TYPE=sqlite
 ENV WAIT_DB_FILE=/app/data/wait.db
 ENV WAIT_LISTEN=0.0.0.0:25774
-# NOTE: MySQL support is not yet enabled. The following env vars are reserved
-# for future use and have no effect when WAIT_DB_TYPE=sqlite.
-# WAIT_DB_HOST, WAIT_DB_PORT, WAIT_DB_USER, WAIT_DB_PASS, WAIT_DB_NAME
 
 EXPOSE 25774
 

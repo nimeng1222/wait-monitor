@@ -56,7 +56,7 @@ When any of these switches is enabled, the server logs a `[DANGER]` warning at s
 | Default | `sqlite` |
 |---------|---------|
 | Source  | `cmd/root.go` |
-| Effect  | Database driver (`sqlite` or `mysql`). |
+| Effect  | Database driver. Only `sqlite` is supported; any other value fails at startup. |
 
 ### WAIT_DB_FILE
 
@@ -65,12 +65,6 @@ When any of these switches is enabled, the server logs a `[DANGER]` warning at s
 | Source  | `cmd/root.go` |
 | Effect  | Path to the SQLite database file. |
 
-### WAIT_DB_HOST / WAIT_DB_PORT / WAIT_DB_USER / WAIT_DB_PASS / WAIT_DB_NAME
-
-| Default | `localhost:3306`, `root`, `""`, `wait` |
-|---------|---------|
-| Source  | `cmd/root.go` |
-| Effect  | MySQL connection parameters when `WAIT_DB_TYPE=mysql`. |
 
 ### WAIT_ENABLE_CLOUDFLARED
 

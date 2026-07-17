@@ -642,21 +642,10 @@ func initializeDatabase() (*gorm.DB, error) {
 		sqlDB.SetConnMaxLifetime(5 * time.Minute)
 		sqlDB.SetConnMaxIdleTime(5 * time.Minute)
 		db.Exec("PRAGMA wal_checkpoint(TRUNCATE);")
-	// case "mysql":
-	// 	// MySQL 连接
-	// 	dsn := fmt.Sprintf("%s:%s@tcp(%s:%s)/%s?charset=utf8mb4&collation=utf8mb4_unicode_ci&parseTime=True&loc=Local",
-	// 		flags.DatabaseUser,
-	// 		flags.DatabasePass,
-	// 		flags.DatabaseHost,
-	// 		flags.DatabasePort,
-	// 		flags.DatabaseName)
-	// 	db, err = gorm.Open(mysql.Open(dsn), logConfig)
-	// 	if err != nil {
-	// 		return nil, fmt.Errorf("failed to connect to MySQL database: %w", err)
-	// 	}
-	// 	log.Printf("Using MySQL database: %s@%s:%s/%s", flags.DatabaseUser, flags.DatabaseHost, flags.DatabasePort, flags.DatabaseName)
 	default:
-		return nil, fmt.Errorf("unsupported database type: %s", flags.DatabaseType)
+		// MySQL/其它数据库后端曾经在此分支，但对应实现从未完成（gorm.io/driver/mysql 从未加入 go.mod）。
+		// 保留显式报错，避免用户被 --db-type/WAIT_DB_TYPE 误导后才发现不可用。仅 sqlite 受支持。
+		return nil, fmt.Errorf("unsupported database type %q: only sqlite is supported", flags.DatabaseType)
 	}
 	if err := config.SetDb(db); err != nil {
 		return nil, err
