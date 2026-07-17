@@ -159,3 +159,40 @@ func TestSlowSubscriberDoesNotBlockBroadcast(t *testing.T) {
 		t.Fatalf("expected method %q, got %q", dashboardMethodName, method)
 	}
 }
+
+// TestBroadcastConcurrentCloseDoesNotPanic 回归测试（S-1）：
+// 广播 goroutine 先快照订阅者、锁外 enqueue；若连接在快照后断开并 close，
+// 旧实现 close(w.ch) 会让 enqueue 的 ch<-payload 触发 send-on-closed panic，
+// 且 panic 发生在无 recover 的广播 goroutine，整个进程崩溃。
+// 修复后 writer 不再 close(ch)，enqueue 对已停止 writer 只会写进无人读的缓冲
+// 或走 default 丢弃，永不 panic。
+//
+// 复现手法：每轮注册订阅者 → 触发广播 → 立即断开连接并 close writer（但先不注销），
+// 使 writer 处于"已关闭但仍在订阅表"的状态；随后的合并窗口结束时广播快照必然包含
+// 已关闭的 writer——旧实现此时必 panic（测试进程随之崩溃），新实现安静丢帧。
+func TestBroadcastConcurrentCloseDoesNotPanic(t *testing.T) {
+	startBroadcaster()
+
+	var writers []*queuedRPCWriter
+	for i := 0; i < 50; i++ {
+		serverConn, _ := startWSPair(t)
+		writer := newQueuedRPCWriter(ws.NewSafeConn(serverConn), rpcResponseQueueSize)
+		RegisterSubscriber(writer, "admin")
+		writers = append(writers, writer)
+
+		NotifyDashboardUpdate()
+		// 模拟"广播快照后连接断开"：先断底层连接（写 goroutine 写失败退出），
+		// 再 close writer；此时不注销，让下一次广播快照仍看到它。
+		_ = serverConn.Close()
+		writer.close()
+	}
+
+	// 等合并窗口结束 + 余量，让在途广播对快照里已关闭的 writer 执行 enqueue。
+	// 若 enqueue 打到已关闭 channel，广播 goroutine 已 panic、测试进程崩溃，
+	// 无需更多断言；能走到这里即说明修复生效。
+	time.Sleep(dashboardCoalesceWindow + 500*time.Millisecond)
+
+	for _, w := range writers {
+		UnregisterSubscriber(w)
+	}
+}

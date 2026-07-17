@@ -151,7 +151,7 @@ func purgeExpiredPresenceLocked(now time.Time) {
 func GetAllOnlineUUIDs() []string {
 	mu.Lock()
 	defer mu.Unlock()
-	purgeExpiredPresenceLockedLocked(time.Now())
+	purgeExpiredPresenceLocked(time.Now())
 	set := make(map[string]struct{})
 	for k := range connectedClients {
 		set[k] = struct{}{}
@@ -166,8 +166,10 @@ func GetAllOnlineUUIDs() []string {
 	return res
 }
 
-// GetOnlineUUIDsReadOnly returns online UUIDs without purging expired entries.
-// Uses only RLock — safe for read-only paths where stale entries are acceptable.
+// GetOnlineUUIDsReadOnly 返回在线 UUID 列表，只用 RLock，只读不删除。
+// 非 WS agent 的 presence 条目按 TTL 过滤：仅 time.Since(seenAt) < ttl 计入在线，
+// 否则异常断线的 agent 会因残留条目永远显示在线（僵尸在线，M-1）。
+// 过期条目本身留在 map 中，由写路径（GetAllOnlineUUIDs）负责 purge。
 func GetOnlineUUIDsReadOnly() []string {
 	mu.RLock()
 	defer mu.RUnlock()
@@ -175,8 +177,11 @@ func GetOnlineUUIDsReadOnly() []string {
 	for k := range connectedClients {
 		set[k] = struct{}{}
 	}
-	for k := range presenceOnly {
-		set[k] = struct{}{}
+	now := time.Now()
+	for k, state := range presenceOnly {
+		if now.Sub(state.seenAt) < state.ttl {
+			set[k] = struct{}{}
+		}
 	}
 	res := make([]string, 0, len(set))
 	for k := range set {
@@ -199,15 +204,6 @@ func IsOnline(uuid string) bool {
 	return false
 }
 
-// purgeExpiredPresenceLockedLocked is the same as purgeExpiredPresenceLocked but
-// assumes the caller already holds mu.Lock().
-func purgeExpiredPresenceLockedLocked(now time.Time) {
-	for uuid, state := range presenceOnly {
-		if now.Sub(state.seenAt) >= state.ttl {
-			delete(presenceOnly, uuid)
-		}
-	}
-}
 func GetLatestReport() map[string]*common.Report {
 	mu.RLock()
 	defer mu.RUnlock()

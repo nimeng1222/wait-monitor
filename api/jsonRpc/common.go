@@ -729,7 +729,8 @@ type RecordLike struct {
 func buildLatestStatusSnapshot(permission string) (map[string]RecordLike, *rpc.JsonRpcError) {
 	latest := ws.GetLatestReport() // map[string]*common.Report (copy)
 	// 用 ReadOnly 版本（RLock，不 purge）——避免读快照路径升级为写锁，
-	// 与 SetLatestReport 的写锁互斥阻塞上报（P-3）。purge 由其它路径负责。
+	// 与 SetLatestReport 的写锁互斥阻塞上报（P-3）。过期 presence 由
+	// GetOnlineUUIDsReadOnly 内部按 TTL 过滤（只读不删，M-1）。
 	onlineUUIDs := ws.GetOnlineUUIDsReadOnly()
 	onlineSet := make(map[string]bool, len(onlineUUIDs))
 	for _, uuid := range onlineUUIDs {
@@ -739,6 +740,13 @@ func buildLatestStatusSnapshot(permission string) (map[string]RecordLike, *rpc.J
 	// 复用 5s TTL 的辅助缓存（hidden map / clientMap / pingTasks），
 	// 避免每帧都全表查 clients + ping_tasks（P-2）。
 	hidden, clientByUUID, pingTasks, auxErr := snapshotAux()
+	if auxErr != nil && permission != "admin" {
+		// aux 获取失败时 hidden map 可能为 nil/过期，guest 过滤会 fail-open
+		// 泄露隐藏节点。fail-closed：非 admin 直接报错——RPC 路径返回
+		// InternalError，广播路径据此跳过 guest 帧（M-3）。admin 不需要
+		// hidden map，降级为尽力而为，不受影响。
+		return nil, rpc.MakeError(rpc.InternalError, "Failed to get client info", auxErr.Error())
+	}
 
 	// Hidden 过滤（仅非 admin）
 	if permission != "admin" {
@@ -794,11 +802,8 @@ func buildLatestStatusSnapshot(permission string) (map[string]RecordLike, *rpc.J
 			Ping:           stats,
 		}
 	}
-	if auxErr != nil {
-		// 辅助数据刷新失败：仍返回尽力而为的快照（用过期数据或空值），
-		// 不阻断推送——dashboard 仍能显示实时指标，只是 hidden 过滤可能短暂不准。
-		return respMap, nil
-	}
+	// admin 在 aux 刷新失败时走到这里：降级为尽力而为的快照（过期数据或空值），
+	// admin 无需 hidden 过滤，实时指标不受影响。
 	return respMap, nil
 }
 

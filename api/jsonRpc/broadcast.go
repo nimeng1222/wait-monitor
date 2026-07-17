@@ -21,7 +21,9 @@ import (
 // 性能优化（P-1 ~ P-4）：
 //   - 空订阅者直接 return，不构建快照（避免无人看时烧 DB）
 //   - 按订阅者实际 permission 按需构建（通常 admin/guest 只需一份）
-//   - snapshot 字节级短 TTL 缓存（snapshotBytesCacheTTL）：高频广播命中同一份
+//   - 每次广播 fresh 构建快照，不服务 TTL 字节缓存：事件触发的推送必须反映
+//     最新状态，否则"离线"等终态可能被过期缓存盖住（M-2）；构建频率已由
+//     coalesce 窗口（250ms）+ singleflight 限制
 //   - 预 marshal 成 []byte，让 admin/guest 各 marshal 一次、广播给任意多订阅者
 //
 // 慢消费者：queuedRPCWriter.enqueue 已是 drop-on-full（JsonRpc.go），慢连接自动丢帧，
@@ -35,10 +37,6 @@ const (
 	// dashboardCoalesceWindow：合并窗口。窗口内到达的多次触发只产生一次推送。
 	// 250ms 足以把同秒到达的多 agent 上报合并成一帧，同时仪表盘延迟仍 < 1s。
 	dashboardCoalesceWindow = 250 * time.Millisecond
-	// snapshotBytesCacheTTL：snapshot 字节级缓存 TTL。
-	// 配合 dashboardCoalesceWindow(250ms)：稳态下每秒最多 4 帧广播，缓存 500ms
-	// 让相邻几帧共享同一份 []byte，且 500ms 内 hidden/traffic 配置变更即可反映。
-	snapshotBytesCacheTTL = 500 * time.Millisecond
 )
 
 // dashboardMethodName 是推送帧使用的 JSON-RPC method（notification，无 id）。
@@ -62,17 +60,13 @@ var (
 	// broadcastOnce guards 启动节流广播 goroutine（进程级，只需启动一次）。
 	broadcastOnce sync.Once
 
-	// snapshotBytes 缓存：permission → 预序列化的 JSON-RPC notification 帧。
-	// 高频广播下让多个订阅者 + 相邻几帧共享同一份 []byte，避免重复 marshal（P-4）。
-	snapshotBytesMu       sync.Mutex
-	snapshotBytesCache    = make(map[string]snapshotBytesEntry)
-	snapshotBytesRefresh  = make(map[string]chan struct{}) // 防刷新风暴：同一 permission 并发只刷新一次
+	// snapshotBytesLatest 保存每个 permission 最近一次构建的预序列化帧，
+	// 作为 singleflight 的结果共享槽：并发挂载到同一次构建的等待方在 <-wait 后
+	// 从这里取走刚构建的帧。不作为 TTL 缓存使用——广播每次都 fresh 构建（M-2）。
+	snapshotBytesMu      sync.Mutex
+	snapshotBytesLatest  = make(map[string][]byte)
+	snapshotBytesRefresh = make(map[string]chan struct{}) // 防刷新风暴：同一 permission 并发只构建一次
 )
-
-type snapshotBytesEntry struct {
-	payload    []byte // 完整 JSON-RPC notification 帧（已 marshal）
-	expiresAt  time.Time
-}
 
 // startBroadcaster 启动合并节流 goroutine。幂等，多次调用安全。
 func startBroadcaster() {
@@ -118,7 +112,8 @@ func snapshotSubscribers() []subscriberInfo {
 // 优化要点：
 //  1. 先取订阅者；空则直接 return，不构建任何快照（P-1）。
 //  2. 按订阅者实际存在的 permission 集合按需构建（通常只有 admin 或只有 guest）。
-//  3. 每个 permission 的快照走 snapshotBytes 字节级短缓存（P-4），命中则不重新 marshal。
+//  3. 每个 permission 的快照每次 fresh 构建（不走 TTL 缓存，M-2），
+//     预 marshal 一次后广播给该 permission 的全部订阅者（P-4）。
 func broadcastOnceSafe() {
 	subs := snapshotSubscribers()
 	if len(subs) == 0 {
@@ -139,7 +134,8 @@ func broadcastOnceSafe() {
 		}
 	}
 
-	// 为每个需要的 permission 取（带缓存的）预序列化帧。
+	// 为每个需要的 permission fresh 构建预序列化帧；构建失败（如 guest 路径
+	// aux 数据不可用，fail-closed）得到 nil，下面跳过该 permission 的本帧。
 	payloadByPerm := make(map[string][]byte, 2)
 	if needAdmin {
 		payloadByPerm["admin"] = snapshotBytesFor("admin")
@@ -153,6 +149,10 @@ func broadcastOnceSafe() {
 		if s.permission != "admin" {
 			payload = payloadByPerm["guest"]
 		}
+		if payload == nil {
+			// 该 permission 的快照构建失败：跳过本帧，不推送可能未脱敏的数据（M-3）。
+			continue
+		}
 		// enqueue 非阻塞（queuedRPCWriter 识别 []byte 走 WriteMessage，跳过二次 marshal）；
 		// 缓冲满则丢帧（慢连接），不影响其它订阅者。
 		s.writer.enqueue(payload)
@@ -160,29 +160,22 @@ func broadcastOnceSafe() {
 }
 
 // snapshotBytesFor 返回指定 permission 的预序列化 JSON-RPC notification 帧。
-// 带短 TTL 字节级缓存（P-4）；缓存未命中时构建 + marshal 一次，
-// 同一 permission 的并发刷新通过 singleflight 合并为一次。
+// 事件触发的广播必须反映最新状态，因此每次 fresh 构建、不服务 TTL 缓存（M-2）；
+// 构建频率由 coalesce 窗口（250ms）限制，同一 permission 的并发构建经 singleflight 合并。
+// 构建失败返回 nil（由调用方决定跳过本帧）。
 func snapshotBytesFor(permission string) []byte {
-	now := time.Now()
-
 	snapshotBytesMu.Lock()
-	if entry, ok := snapshotBytesCache[permission]; ok && now.Before(entry.expiresAt) {
-		payload := entry.payload
-		snapshotBytesMu.Unlock()
-		return payload
-	}
-	// 是否已有刷新在进行？挂载到同一个 done channel，避免刷新风暴。
+	// 是否已有构建在进行？挂载到同一个 done channel，避免构建风暴。
 	if wait, ok := snapshotBytesRefresh[permission]; ok {
 		snapshotBytesMu.Unlock()
-		<-wait // 等另一路刷新完成后读缓存
+		<-wait // 等另一路构建完成后取其结果
 		snapshotBytesMu.Lock()
-		if entry, ok := snapshotBytesCache[permission]; ok {
-			payload := entry.payload
-			snapshotBytesMu.Unlock()
+		payload := snapshotBytesLatest[permission]
+		snapshotBytesMu.Unlock()
+		if payload != nil {
 			return payload
 		}
-		snapshotBytesMu.Unlock()
-		// 极端：等待后仍无缓存（对方刷新失败），回退到直接构建。
+		// 极端：等待后仍无结果（对方构建失败），回退到自行构建。
 		return buildAndCacheSnapshotBytes(permission)
 	}
 	done := make(chan struct{})
@@ -198,9 +191,15 @@ func snapshotBytesFor(permission string) []byte {
 	return payload
 }
 
-// buildAndCacheSnapshotBytes 构建一份快照并 marshal 成 notification 帧，写入缓存。
+// buildAndCacheSnapshotBytes 构建一份快照并 marshal 成 notification 帧，
+// 写入 snapshotBytesLatest 供 singleflight 等待方读取。
+// 快照构建失败时返回 nil（guest 路径 aux 数据不可用时 fail-closed，M-3）。
 func buildAndCacheSnapshotBytes(permission string) []byte {
-	snapshot, _ := buildLatestStatusSnapshot(permission)
+	snapshot, jerr := buildLatestStatusSnapshot(permission)
+	if jerr != nil {
+		log.Printf("[broadcast] skip dashboard notification for %s: %v", permission, jerr)
+		return nil
+	}
 	frame := map[string]any{
 		"jsonrpc": "2.0",
 		"method":  dashboardMethodName,
@@ -217,7 +216,7 @@ func buildAndCacheSnapshotBytes(permission string) []byte {
 		})
 	}
 	snapshotBytesMu.Lock()
-	snapshotBytesCache[permission] = snapshotBytesEntry{payload: raw, expiresAt: time.Now().Add(snapshotBytesCacheTTL)}
+	snapshotBytesLatest[permission] = raw
 	snapshotBytesMu.Unlock()
 	return raw
 }

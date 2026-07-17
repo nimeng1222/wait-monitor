@@ -106,4 +106,20 @@ func TestGetOnlineUUIDsReadOnly(t *testing.T) {
 	if !found {
 		t.Error("expected read-only-uuid in online list")
 	}
+
+	// 过期 presence 应按 TTL 过滤掉（僵尸在线，M-1），但条目本身不被删除（只读语义）
+	KeepAlivePresence("read-only-expired", 2, 20*time.Millisecond)
+	time.Sleep(35 * time.Millisecond)
+	online = GetOnlineUUIDsReadOnly()
+	for _, uuid := range online {
+		if uuid == "read-only-expired" {
+			t.Error("expected expired presence entry to be filtered out")
+		}
+	}
+	mu.RLock()
+	_, stillThere := presenceOnly["read-only-expired"]
+	mu.RUnlock()
+	if !stillThere {
+		t.Error("expected read-only path to keep (not delete) the expired entry")
+	}
 }

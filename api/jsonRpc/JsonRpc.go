@@ -46,6 +46,11 @@ func init() {
 type queuedRPCWriter struct {
 	conn *ws.SafeConn
 	ch   chan interface{}
+	// stop 由 close() 关闭，通知写 goroutine 退出。ch 永不关闭：
+	// 广播 goroutine 先快照订阅者、锁外 enqueue，若连接在快照后断开，
+	// close(ch) 会让 enqueue 的 ch<-payload 触发 send-on-closed panic（S-1）。
+	// 改为 stop 信号后，enqueue 对已停止 writer 只会写进无人读的缓冲或走 default 丢弃。
+	stop chan struct{}
 	done chan struct{}
 }
 
@@ -53,28 +58,34 @@ func newQueuedRPCWriter(conn *ws.SafeConn, queueSize int) *queuedRPCWriter {
 	writer := &queuedRPCWriter{
 		conn: conn,
 		ch:   make(chan interface{}, queueSize),
+		stop: make(chan struct{}),
 		done: make(chan struct{}),
 	}
 	go func() {
 		defer close(writer.done)
-		for payload := range writer.ch {
-			if payload == nil {
-				continue
-			}
-			// 预 marshal 的帧（[]byte / json.RawMessage）直接走 WriteMessage，
-			// 跳过再次 marshal——广播路径据此让 admin/guest 各 marshal 一次、广播给任意多订阅者。
-			switch raw := payload.(type) {
-			case json.RawMessage:
-				if err := writer.conn.WriteMessage(websocket.TextMessage, raw); err != nil {
-					return
+		for {
+			select {
+			case <-writer.stop:
+				return
+			case payload := <-writer.ch:
+				if payload == nil {
+					continue
 				}
-			case []byte:
-				if err := writer.conn.WriteMessage(websocket.TextMessage, raw); err != nil {
-					return
-				}
-			default:
-				if err := writer.conn.WriteJSON(payload); err != nil {
-					return
+				// 预 marshal 的帧（[]byte / json.RawMessage）直接走 WriteMessage，
+				// 跳过再次 marshal——广播路径据此让 admin/guest 各 marshal 一次、广播给任意多订阅者。
+				switch raw := payload.(type) {
+				case json.RawMessage:
+					if err := writer.conn.WriteMessage(websocket.TextMessage, raw); err != nil {
+						return
+					}
+				case []byte:
+					if err := writer.conn.WriteMessage(websocket.TextMessage, raw); err != nil {
+						return
+					}
+				default:
+					if err := writer.conn.WriteJSON(payload); err != nil {
+						return
+					}
 				}
 			}
 		}
@@ -101,8 +112,11 @@ func (w *queuedRPCWriter) write(payload interface{}) {
 	}
 }
 
+// close 停止写 goroutine 并等它退出。语义：发停止信号 + 等待退出，
+// 不关闭 ch，因此与并发 enqueue 完全安全（enqueue 永不会打在已关闭 channel 上）。
+// 最多调用一次；退出后 ch 中残留的帧被丢弃。
 func (w *queuedRPCWriter) close() {
-	close(w.ch)
+	close(w.stop)
 	<-w.done
 }
 
@@ -181,9 +195,11 @@ func OnRpcRequest(c *gin.Context) {
 		// 订阅仪表盘推送：连接存活期间，agent 上报/上下线变化会经此 writer 推送。
 		RegisterSubscriber(writer, permissionGroup)
 		inFlight := make(chan struct{}, rpcMaxInFlightCalls)
-		defer UnregisterSubscriber(writer) // 先注销推送，再关闭 writer
-		defer writer.close()
+		// defer LIFO：连接退出时先 UnregisterSubscriber 摘掉推送订阅，
+		// 再 close writer 停止写 goroutine，最后关闭底层连接。
 		defer conn.Close()
+		defer writer.close()
+		defer UnregisterSubscriber(writer)
 		for {
 			var req rpc.JsonRpcRequest
 			err := conn.ReadJSON(&req)
