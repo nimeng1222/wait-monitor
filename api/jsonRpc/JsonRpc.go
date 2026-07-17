@@ -34,6 +34,14 @@ func LegacyQueryTokenTransportEnabled() bool {
 	return allowLegacyJSONRPCQueryToken()
 }
 
+func init() {
+	// 启动仪表盘推送的合并节流 goroutine（幂等）。
+	startBroadcaster()
+	// 注入钩子：ws 包在 agent 上报 / 上下线变化时回调 NotifyDashboardUpdate。
+	// 反向依赖（ws ← jsonRpc）通过钩子注入实现，避免 ws 直接 import jsonRpc 造成循环导入。
+	ws.SetDashboardUpdateHook(NotifyDashboardUpdate)
+}
+
 type queuedRPCWriter struct {
 	conn *ws.SafeConn
 	ch   chan interface{}
@@ -156,7 +164,10 @@ func OnRpcRequest(c *gin.Context) {
 		permissionGroup := detectPermissionGroup(c)
 		meta := buildContextMeta(c, permissionGroup)
 		writer := newQueuedRPCWriter(conn, rpcResponseQueueSize)
+		// 订阅仪表盘推送：连接存活期间，agent 上报/上下线变化会经此 writer 推送。
+		RegisterSubscriber(writer, permissionGroup)
 		inFlight := make(chan struct{}, rpcMaxInFlightCalls)
+		defer UnregisterSubscriber(writer) // 先注销推送，再关闭 writer
 		defer writer.close()
 		defer conn.Close()
 		for {

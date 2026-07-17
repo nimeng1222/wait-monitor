@@ -14,6 +14,27 @@ var (
 	latestReport     = make(map[string]*common.Report)
 )
 
+// onDashboardUpdate 是“仪表盘需要刷新”的钩子，由 jsonRpc 包通过
+// SetDashboardUpdateHook 注入（避免 ws → jsonRpc 的循环导入）。
+// 调用方必须保证 hook 非阻塞（jsonRpc.NotifyDashboardUpdate 用 select-default 丢弃）。
+// nil 表示尚未注入，直接跳过。
+var onDashboardUpdate func()
+
+// SetDashboardUpdateHook 注入仪表盘刷新回调。由 jsonRpc 包在启动时调用一次。
+// 传 nil 可清除钩子（测试隔离用）。
+func SetDashboardUpdateHook(fn func()) {
+	mu.Lock()
+	defer mu.Unlock()
+	onDashboardUpdate = fn
+}
+
+// notifyDashboardLocked 在已持有 mu 的情况下安全触发钩子。
+func notifyDashboardLocked() {
+	if onDashboardUpdate != nil {
+		onDashboardUpdate()
+	}
+}
+
 type presenceState struct {
 	id     int64
 	seenAt time.Time
@@ -50,6 +71,8 @@ func SetConnectedClients(uuid string, conn *SafeConn) {
 	mu.Lock()
 	defer mu.Unlock()
 	connectedClients[uuid] = conn
+	// WS agent 上线：仪表盘需要把它显示为在线
+	notifyDashboardLocked()
 }
 func DeleteClientConditionally(uuid string, connToRemove *SafeConn) {
 	mu.Lock()
@@ -58,13 +81,19 @@ func DeleteClientConditionally(uuid string, connToRemove *SafeConn) {
 	// 检查当前 map 里的 conn 是否就是要删除的这一个
 	if currentConn, exists := connectedClients[uuid]; exists && currentConn == connToRemove {
 		delete(connectedClients, uuid)
+		// WS agent 下线：仪表盘需要把它显示为离线
+		notifyDashboardLocked()
 	}
 }
 func DeleteConnectedClients(uuid string) {
 	mu.Lock()
 	defer mu.Unlock()
 	// 只从 map 中删除，不再负责关闭连接
-	delete(connectedClients, uuid)
+	if _, exists := connectedClients[uuid]; exists {
+		delete(connectedClients, uuid)
+		// WS agent 下线：仪表盘需要把它显示为离线
+		notifyDashboardLocked()
+	}
 }
 
 // SetPresence sets or clears presence for non-WebSocket agents.
@@ -84,10 +113,14 @@ func SetPresence(uuid string, connectionID int64, present bool) {
 	defer mu.Unlock()
 	if present {
 		presenceOnly[uuid] = presenceState{id: connectionID, seenAt: time.Now(), ttl: defaultPresenceTTL}
+		// 上线：仪表盘需要反映新节点为在线
+		notifyDashboardLocked()
 		return
 	}
 	if cur, ok := presenceOnly[uuid]; ok && cur.id == connectionID {
 		delete(presenceOnly, uuid)
+		// 下线：仪表盘需要把该节点置为离线
+		notifyDashboardLocked()
 	}
 }
 
@@ -183,9 +216,13 @@ func SetLatestReport(uuid string, report *common.Report) {
 	mu.Lock()
 	defer mu.Unlock()
 	latestReport[uuid] = report
+	// 仪表盘推送：agent 上报新数据，触发一次合并刷新
+	notifyDashboardLocked()
 }
 func DeleteLatestReport(uuid string) {
 	mu.Lock()
 	defer mu.Unlock()
 	delete(latestReport, uuid)
+	// 仪表盘推送：节点被删除，需要让卡片消失
+	notifyDashboardLocked()
 }

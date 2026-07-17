@@ -593,6 +593,74 @@ func getNodesLatestStatus(ctx context.Context, req *rpc.JsonRpcRequest) (any, *r
 	req.BindParams(&params)
 
 	meta := rpc.MetaFromContext(ctx)
+	snapshot, err := buildLatestStatusSnapshot(meta.Permission)
+	if err != nil {
+		return nil, err
+	}
+
+	// 如果指定 uuid 但找不到，直接返回 not found
+	if params.UUID != "" {
+		if _, ok := snapshot[params.UUID]; !ok {
+			return nil, rpc.MakeError(rpc.InvalidParams, "Node not found", params.UUID)
+		}
+	}
+
+	// 选择逻辑：单个 / 子集 / 全量
+	if params.UUID != "" {
+		return snapshot[params.UUID], nil
+	}
+	if len(params.UUIDs) > 0 {
+		selected := make(map[string]bool, len(params.UUIDs))
+		for _, id := range params.UUIDs {
+			selected[id] = true
+		}
+		filtered := make(map[string]RecordLike, len(params.UUIDs))
+		for uuid, rl := range snapshot {
+			if selected[uuid] {
+				filtered[uuid] = rl
+			}
+		}
+		return filtered, nil
+	}
+	return snapshot, nil
+}
+
+// RecordLike 是单个节点最新状态的结构，getNodesLatestStatus RPC 与仪表盘推送共用。
+// 提升为包级类型，便于广播器（broadcast.go）复用同一份序列化结构。
+type RecordLike struct {
+	Client         string              `json:"client"`
+	Time           models.LocalTime    `json:"time"`
+	Cpu            float32             `json:"cpu"`
+	Gpu            float32             `json:"gpu"`
+	Ram            int64               `json:"ram"`
+	RamTotal       int64               `json:"ram_total"`
+	Swap           int64               `json:"swap"`
+	SwapTotal      int64               `json:"swap_total"`
+	Load           float32             `json:"load"`
+	Load5          float32             `json:"load5"`
+	Load15         float32             `json:"load15"`
+	Temp           float32             `json:"temp"`
+	Disk           int64               `json:"disk"`
+	DiskTotal      int64               `json:"disk_total"`
+	NetIn          int64               `json:"net_in"`
+	NetOut         int64               `json:"net_out"`
+	NetTotalUp     int64               `json:"net_total_up"`
+	NetTotalDown   int64               `json:"net_total_down"`
+	NetCycleUp     int64               `json:"net_cycle_up"`
+	NetCycleDown   int64               `json:"net_cycle_down"`
+	Process        int                 `json:"process"`
+	Connections    int                 `json:"connections"`
+	ConnectionsUdp int                 `json:"connections_udp"`
+	Online         bool                `json:"online"`
+	Uptime         int64               `json:"uptime"`
+	Ping           map[string]pingStat `json:"ping"`
+}
+
+// buildLatestStatusSnapshot 构造一份全量最新状态快照。
+// permission != "admin" 时按隐藏节点过滤（guest/client 看不到 hidden 节点）。
+// 被 getNodesLatestStatus RPC handler 与仪表盘推送广播器（broadcast.go）共用，
+// 保证两条路径返回的数据形状与脱敏逻辑完全一致。
+func buildLatestStatusSnapshot(permission string) (map[string]RecordLike, *rpc.JsonRpcError) {
 	latest := ws.GetLatestReport() // map[string]*common.Report (copy)
 	onlineUUIDs := ws.GetAllOnlineUUIDs()
 	onlineSet := make(map[string]bool, len(onlineUUIDs))
@@ -600,8 +668,8 @@ func getNodesLatestStatus(ctx context.Context, req *rpc.JsonRpcRequest) (any, *r
 		onlineSet[uuid] = true
 	}
 
-	// Hidden 过滤
-	if meta.Permission != "admin" {
+	// Hidden 过滤（仅非 admin）
+	if permission != "admin" {
 		cinfo, err := clients.GetAllClientBasicInfo()
 		if err != nil {
 			return nil, rpc.MakeError(rpc.InternalError, "Failed to get client info", err.Error())
@@ -619,43 +687,7 @@ func getNodesLatestStatus(ctx context.Context, req *rpc.JsonRpcRequest) (any, *r
 		}
 	}
 
-	// 如果指定 uuid 但找不到，直接返回 not found
-	if params.UUID != "" {
-		if _, ok := latest[params.UUID]; !ok {
-			return nil, rpc.MakeError(rpc.InvalidParams, "Node not found", params.UUID)
-		}
-	}
-
-	type recordLike struct {
-		Client         string              `json:"client"`
-		Time           models.LocalTime    `json:"time"`
-		Cpu            float32             `json:"cpu"`
-		Gpu            float32             `json:"gpu"`
-		Ram            int64               `json:"ram"`
-		RamTotal       int64               `json:"ram_total"`
-		Swap           int64               `json:"swap"`
-		SwapTotal      int64               `json:"swap_total"`
-		Load           float32             `json:"load"`
-		Load5          float32             `json:"load5"`
-		Load15         float32             `json:"load15"`
-		Temp           float32             `json:"temp"`
-		Disk           int64               `json:"disk"`
-		DiskTotal      int64               `json:"disk_total"`
-		NetIn          int64               `json:"net_in"`
-		NetOut         int64               `json:"net_out"`
-		NetTotalUp     int64               `json:"net_total_up"`
-		NetTotalDown   int64               `json:"net_total_down"`
-		NetCycleUp     int64               `json:"net_cycle_up"`
-		NetCycleDown   int64               `json:"net_cycle_down"`
-		Process        int                 `json:"process"`
-		Connections    int                 `json:"connections"`
-		ConnectionsUdp int                 `json:"connections_udp"`
-		Online         bool                `json:"online"`
-		Uptime         int64               `json:"uptime"`
-		Ping           map[string]pingStat `json:"ping"`
-	}
-
-	respMap := make(map[string]recordLike, len(latest))
+	respMap := make(map[string]RecordLike, len(latest))
 	clientList, err := clients.GetClientsByUUIDs(mapKeys(latest))
 	if err != nil {
 		return nil, rpc.MakeError(rpc.InternalError, "Failed to get client settings", err.Error())
@@ -671,9 +703,9 @@ func getNodesLatestStatus(ctx context.Context, req *rpc.JsonRpcRequest) (any, *r
 	// 批量获取所有节点的 ping stats（一次 DB 查询）
 	batchPingStats := getPingStatsForClients(mapKeys(latest), pingTasks)
 
-	appendOne := func(uuid string, rep *common.Report) {
+	for uuid, rep := range latest {
 		if rep == nil {
-			return
+			continue
 		}
 		var stats map[string]pingStat
 		if batch, ok := batchPingStats[uuid]; ok {
@@ -682,7 +714,7 @@ func getNodesLatestStatus(ctx context.Context, req *rpc.JsonRpcRequest) (any, *r
 			stats = map[string]pingStat{}
 		}
 		cycleUp, cycleDown := cycleTrafficTotals(uuid, clientByUUID[uuid], rep)
-		rl := recordLike{
+		respMap[uuid] = RecordLike{
 			Client:         uuid,
 			Time:           models.FromTime(rep.UpdatedAt),
 			Cpu:            float32(rep.CPU.Usage),
@@ -710,28 +742,6 @@ func getNodesLatestStatus(ctx context.Context, req *rpc.JsonRpcRequest) (any, *r
 			Uptime:         rep.Uptime,
 			Ping:           stats,
 		}
-		respMap[uuid] = rl
-	}
-
-	// 选择逻辑
-	if params.UUID != "" { // 单个
-		appendOne(params.UUID, latest[params.UUID])
-		return respMap[params.UUID], nil
-	}
-	selected := map[string]bool{}
-	if len(params.UUIDs) > 0 {
-		for _, id := range params.UUIDs {
-			selected[id] = true
-		}
-		for uuid, rep := range latest {
-			if selected[uuid] {
-				appendOne(uuid, rep)
-			}
-		}
-		return respMap, nil
-	}
-	for uuid, rep := range latest {
-		appendOne(uuid, rep)
 	}
 	return respMap, nil
 }
