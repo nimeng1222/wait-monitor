@@ -181,6 +181,7 @@ func RemoveClient(c *gin.Context) {
 	auditlog.Log(c.ClientIP(), requesterUUID, "delete client:"+uuid, "warn")
 	c.JSON(200, gin.H{"status": "success"})
 	ws.DeleteConnectedClients(uuid)
+	ws.ClearPresence(uuid)        // 清理非 WS agent（gRPC/HTTP POST）的在线状态残留
 	ws.DeleteLatestReport(uuid)
 }
 

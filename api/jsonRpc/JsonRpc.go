@@ -13,6 +13,7 @@ import (
 	"sync"
 
 	"github.com/gin-gonic/gin"
+	"github.com/gorilla/websocket"
 	"github.com/wait/wait/api"
 	"github.com/wait/wait/config"
 	"github.com/wait/wait/database/accounts"
@@ -34,6 +35,14 @@ func LegacyQueryTokenTransportEnabled() bool {
 	return allowLegacyJSONRPCQueryToken()
 }
 
+func init() {
+	// 启动仪表盘推送的合并节流 goroutine（幂等）。
+	startBroadcaster()
+	// 注入钩子：ws 包在 agent 上报 / 上下线变化时回调 NotifyDashboardUpdate。
+	// 反向依赖（ws ← jsonRpc）通过钩子注入实现，避免 ws 直接 import jsonRpc 造成循环导入。
+	ws.SetDashboardUpdateHook(NotifyDashboardUpdate)
+}
+
 type queuedRPCWriter struct {
 	conn *ws.SafeConn
 	ch   chan interface{}
@@ -52,8 +61,21 @@ func newQueuedRPCWriter(conn *ws.SafeConn, queueSize int) *queuedRPCWriter {
 			if payload == nil {
 				continue
 			}
-			if err := writer.conn.WriteJSON(payload); err != nil {
-				return
+			// 预 marshal 的帧（[]byte / json.RawMessage）直接走 WriteMessage，
+			// 跳过再次 marshal——广播路径据此让 admin/guest 各 marshal 一次、广播给任意多订阅者。
+			switch raw := payload.(type) {
+			case json.RawMessage:
+				if err := writer.conn.WriteMessage(websocket.TextMessage, raw); err != nil {
+					return
+				}
+			case []byte:
+				if err := writer.conn.WriteMessage(websocket.TextMessage, raw); err != nil {
+					return
+				}
+			default:
+				if err := writer.conn.WriteJSON(payload); err != nil {
+					return
+				}
 			}
 		}
 	}()
@@ -156,7 +178,10 @@ func OnRpcRequest(c *gin.Context) {
 		permissionGroup := detectPermissionGroup(c)
 		meta := buildContextMeta(c, permissionGroup)
 		writer := newQueuedRPCWriter(conn, rpcResponseQueueSize)
+		// 订阅仪表盘推送：连接存活期间，agent 上报/上下线变化会经此 writer 推送。
+		RegisterSubscriber(writer, permissionGroup)
 		inFlight := make(chan struct{}, rpcMaxInFlightCalls)
+		defer UnregisterSubscriber(writer) // 先注销推送，再关闭 writer
 		defer writer.close()
 		defer conn.Close()
 		for {

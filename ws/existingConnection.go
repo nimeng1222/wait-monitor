@@ -14,6 +14,27 @@ var (
 	latestReport     = make(map[string]*common.Report)
 )
 
+// onDashboardUpdate 是“仪表盘需要刷新”的钩子，由 jsonRpc 包通过
+// SetDashboardUpdateHook 注入（避免 ws → jsonRpc 的循环导入）。
+// 调用方必须保证 hook 非阻塞（jsonRpc.NotifyDashboardUpdate 用 select-default 丢弃）。
+// nil 表示尚未注入，直接跳过。
+var onDashboardUpdate func()
+
+// SetDashboardUpdateHook 注入仪表盘刷新回调。由 jsonRpc 包在启动时调用一次。
+// 传 nil 可清除钩子（测试隔离用）。
+func SetDashboardUpdateHook(fn func()) {
+	mu.Lock()
+	defer mu.Unlock()
+	onDashboardUpdate = fn
+}
+
+// notifyDashboardLocked 在已持有 mu 的情况下安全触发钩子。
+func notifyDashboardLocked() {
+	if onDashboardUpdate != nil {
+		onDashboardUpdate()
+	}
+}
+
 type presenceState struct {
 	id     int64
 	seenAt time.Time
@@ -50,6 +71,8 @@ func SetConnectedClients(uuid string, conn *SafeConn) {
 	mu.Lock()
 	defer mu.Unlock()
 	connectedClients[uuid] = conn
+	// WS agent 上线：仪表盘需要把它显示为在线
+	notifyDashboardLocked()
 }
 func DeleteClientConditionally(uuid string, connToRemove *SafeConn) {
 	mu.Lock()
@@ -58,13 +81,19 @@ func DeleteClientConditionally(uuid string, connToRemove *SafeConn) {
 	// 检查当前 map 里的 conn 是否就是要删除的这一个
 	if currentConn, exists := connectedClients[uuid]; exists && currentConn == connToRemove {
 		delete(connectedClients, uuid)
+		// WS agent 下线：仪表盘需要把它显示为离线
+		notifyDashboardLocked()
 	}
 }
 func DeleteConnectedClients(uuid string) {
 	mu.Lock()
 	defer mu.Unlock()
 	// 只从 map 中删除，不再负责关闭连接
-	delete(connectedClients, uuid)
+	if _, exists := connectedClients[uuid]; exists {
+		delete(connectedClients, uuid)
+		// WS agent 下线：仪表盘需要把它显示为离线
+		notifyDashboardLocked()
+	}
 }
 
 // SetPresence sets or clears presence for non-WebSocket agents.
@@ -84,10 +113,28 @@ func SetPresence(uuid string, connectionID int64, present bool) {
 	defer mu.Unlock()
 	if present {
 		presenceOnly[uuid] = presenceState{id: connectionID, seenAt: time.Now(), ttl: defaultPresenceTTL}
+		// 上线：仪表盘需要反映新节点为在线
+		notifyDashboardLocked()
 		return
 	}
 	if cur, ok := presenceOnly[uuid]; ok && cur.id == connectionID {
 		delete(presenceOnly, uuid)
+		// 下线：仪表盘需要把该节点置为离线
+		notifyDashboardLocked()
+	}
+}
+
+// ClearPresence 无条件移除一个 uuid 的非 WS 在线状态（presenceOnly）。
+// 用于 admin 删除 agent 时清理残留 —— 否则 gRPC/HTTP POST 类 agent 删除后
+// 其 presence 条目会残留到 TTL 过期（默认 20s），期间仪表盘仍把它显示为在线。
+// 与 SetPresence(uuid, id, false) 的区别：后者需匹配 connectionID，删除场景下
+// 调用方并不知道该 agent 当前的 connectionID，需要无条件清除。
+func ClearPresence(uuid string) {
+	mu.Lock()
+	defer mu.Unlock()
+	if _, ok := presenceOnly[uuid]; ok {
+		delete(presenceOnly, uuid)
+		notifyDashboardLocked()
 	}
 }
 
@@ -183,9 +230,13 @@ func SetLatestReport(uuid string, report *common.Report) {
 	mu.Lock()
 	defer mu.Unlock()
 	latestReport[uuid] = report
+	// 仪表盘推送：agent 上报新数据，触发一次合并刷新
+	notifyDashboardLocked()
 }
 func DeleteLatestReport(uuid string) {
 	mu.Lock()
 	defer mu.Unlock()
 	delete(latestReport, uuid)
+	// 仪表盘推送：节点被删除，需要让卡片消失
+	notifyDashboardLocked()
 }

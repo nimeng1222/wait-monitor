@@ -6,6 +6,7 @@ import (
 	"math"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/wait/wait/api"
@@ -29,6 +30,71 @@ var pingStatsCache = cache.New(1*time.Minute, 2*time.Minute)
 // cycleTraffic:<uuid>:<resetWindowStartUnix>
 // value = (cycleUp, cycleDown) as comma-separated string
 var cycleTrafficCache = cache.New(1*time.Minute, 2*time.Minute)
+
+// snapshot 辅助缓存：仪表盘推送（broadcast）与 RPC 都会高频构建全量快照，
+// 这三类慢变化数据每帧都查 DB 是主要开销。短 TTL 缓存把每帧的 DB 查询压到接近 0。
+//
+// - snapshotHiddenMap:    hidden 节点 uuid 集合（admin 不需要，非 admin 用来过滤）
+// - snapshotClientMap:    uuid → Client（只取 traffic reset 相关字段，cycleTrafficTotals 用）
+// - snapshotPingTasks:    所有 ping 任务（ping stats 计算用）
+//
+// TTL 取 5s：这些字段改动频率远低于推送频率（推送合并窗口 250ms），
+// 5s 足以把每秒数帧的 DB 压力降到每 5s 一次，同时不至于让刚改的 hidden/traffic 配置长时间不生效。
+const snapshotAuxCacheTTL = 5 * time.Second
+
+var (
+	snapshotAuxMu        sync.RWMutex
+	snapshotHiddenMap    map[string]bool
+	snapshotClientMap    map[string]models.Client
+	snapshotPingTasks    []models.PingTask
+	snapshotAuxExpiresAt time.Time
+)
+
+// loadSnapshotAuxLocked（调用方持有 snapshotAuxMu 写锁）按需刷新三类辅助数据。
+// hidden map 是 clientList 的子集，所以一次 GetAllClientBasicInfo 同时产出两者，
+// 省掉单独的 GetHiddenClientUUIDMap 查询。
+func refreshSnapshotAux() error {
+	clientList, err := clients.GetAllClientBasicInfo()
+	if err != nil {
+		return err
+	}
+	clientMap := make(map[string]models.Client, len(clientList))
+	hidden := make(map[string]bool, len(clientList))
+	for _, c := range clientList {
+		clientMap[c.UUID] = c
+		if c.Hidden {
+			hidden[c.UUID] = true
+		}
+	}
+	pingTasks, _ := tasks.GetAllPingTasks()
+
+	snapshotAuxMu.Lock()
+	snapshotHiddenMap = hidden
+	snapshotClientMap = clientMap
+	snapshotPingTasks = pingTasks
+	snapshotAuxExpiresAt = time.Now().Add(snapshotAuxCacheTTL)
+	snapshotAuxMu.Unlock()
+	return nil
+}
+
+// snapshotAux 返回（hiddenMap, clientMap, pingTasks）的快照副本引用。
+// 若缓存过期则同步刷新；刷新失败时返回过期数据（若有）并带 error，调用方可选择降级。
+func snapshotAux() (hidden map[string]bool, clients_ map[string]models.Client, pingTasks []models.PingTask, err error) {
+	snapshotAuxMu.RLock()
+	fresh := snapshotHiddenMap != nil && time.Now().Before(snapshotAuxExpiresAt)
+	if fresh {
+		hidden, clients_, pingTasks = snapshotHiddenMap, snapshotClientMap, snapshotPingTasks
+	}
+	snapshotAuxMu.RUnlock()
+	if fresh {
+		return hidden, clients_, pingTasks, nil
+	}
+	refreshErr := refreshSnapshotAux()
+	snapshotAuxMu.RLock()
+	hidden, clients_, pingTasks = snapshotHiddenMap, snapshotClientMap, snapshotPingTasks
+	snapshotAuxMu.RUnlock()
+	return hidden, clients_, pingTasks, refreshErr
+}
 
 const apiKeyAdminUUID = "00000000-0000-0000-0000-000000000000"
 
@@ -593,25 +659,89 @@ func getNodesLatestStatus(ctx context.Context, req *rpc.JsonRpcRequest) (any, *r
 	req.BindParams(&params)
 
 	meta := rpc.MetaFromContext(ctx)
+	snapshot, err := buildLatestStatusSnapshot(meta.Permission)
+	if err != nil {
+		return nil, err
+	}
+
+	// 如果指定 uuid 但找不到，直接返回 not found
+	if params.UUID != "" {
+		if _, ok := snapshot[params.UUID]; !ok {
+			return nil, rpc.MakeError(rpc.InvalidParams, "Node not found", params.UUID)
+		}
+	}
+
+	// 选择逻辑：单个 / 子集 / 全量
+	if params.UUID != "" {
+		return snapshot[params.UUID], nil
+	}
+	if len(params.UUIDs) > 0 {
+		selected := make(map[string]bool, len(params.UUIDs))
+		for _, id := range params.UUIDs {
+			selected[id] = true
+		}
+		filtered := make(map[string]RecordLike, len(params.UUIDs))
+		for uuid, rl := range snapshot {
+			if selected[uuid] {
+				filtered[uuid] = rl
+			}
+		}
+		return filtered, nil
+	}
+	return snapshot, nil
+}
+
+// RecordLike 是单个节点最新状态的结构，getNodesLatestStatus RPC 与仪表盘推送共用。
+// 提升为包级类型，便于广播器（broadcast.go）复用同一份序列化结构。
+type RecordLike struct {
+	Client         string              `json:"client"`
+	Time           models.LocalTime    `json:"time"`
+	Cpu            float32             `json:"cpu"`
+	Gpu            float32             `json:"gpu"`
+	Ram            int64               `json:"ram"`
+	RamTotal       int64               `json:"ram_total"`
+	Swap           int64               `json:"swap"`
+	SwapTotal      int64               `json:"swap_total"`
+	Load           float32             `json:"load"`
+	Load5          float32             `json:"load5"`
+	Load15         float32             `json:"load15"`
+	Temp           float32             `json:"temp"`
+	Disk           int64               `json:"disk"`
+	DiskTotal      int64               `json:"disk_total"`
+	NetIn          int64               `json:"net_in"`
+	NetOut         int64               `json:"net_out"`
+	NetTotalUp     int64               `json:"net_total_up"`
+	NetTotalDown   int64               `json:"net_total_down"`
+	NetCycleUp     int64               `json:"net_cycle_up"`
+	NetCycleDown   int64               `json:"net_cycle_down"`
+	Process        int                 `json:"process"`
+	Connections    int                 `json:"connections"`
+	ConnectionsUdp int                 `json:"connections_udp"`
+	Online         bool                `json:"online"`
+	Uptime         int64               `json:"uptime"`
+	Ping           map[string]pingStat `json:"ping"`
+}
+
+// buildLatestStatusSnapshot 构造一份全量最新状态快照。
+// permission != "admin" 时按隐藏节点过滤（guest/client 看不到 hidden 节点）。
+// 被 getNodesLatestStatus RPC handler 与仪表盘推送广播器（broadcast.go）共用，
+// 保证两条路径返回的数据形状与脱敏逻辑完全一致。
+func buildLatestStatusSnapshot(permission string) (map[string]RecordLike, *rpc.JsonRpcError) {
 	latest := ws.GetLatestReport() // map[string]*common.Report (copy)
-	onlineUUIDs := ws.GetAllOnlineUUIDs()
+	// 用 ReadOnly 版本（RLock，不 purge）——避免读快照路径升级为写锁，
+	// 与 SetLatestReport 的写锁互斥阻塞上报（P-3）。purge 由其它路径负责。
+	onlineUUIDs := ws.GetOnlineUUIDsReadOnly()
 	onlineSet := make(map[string]bool, len(onlineUUIDs))
 	for _, uuid := range onlineUUIDs {
 		onlineSet[uuid] = true
 	}
 
-	// Hidden 过滤
-	if meta.Permission != "admin" {
-		cinfo, err := clients.GetAllClientBasicInfo()
-		if err != nil {
-			return nil, rpc.MakeError(rpc.InternalError, "Failed to get client info", err.Error())
-		}
-		hidden := make(map[string]bool, len(cinfo))
-		for _, c := range cinfo {
-			if c.Hidden {
-				hidden[c.UUID] = true
-			}
-		}
+	// 复用 5s TTL 的辅助缓存（hidden map / clientMap / pingTasks），
+	// 避免每帧都全表查 clients + ping_tasks（P-2）。
+	hidden, clientByUUID, pingTasks, auxErr := snapshotAux()
+
+	// Hidden 过滤（仅非 admin）
+	if permission != "admin" {
 		for uuid := range latest {
 			if hidden[uuid] {
 				delete(latest, uuid)
@@ -619,61 +749,14 @@ func getNodesLatestStatus(ctx context.Context, req *rpc.JsonRpcRequest) (any, *r
 		}
 	}
 
-	// 如果指定 uuid 但找不到，直接返回 not found
-	if params.UUID != "" {
-		if _, ok := latest[params.UUID]; !ok {
-			return nil, rpc.MakeError(rpc.InvalidParams, "Node not found", params.UUID)
-		}
-	}
-
-	type recordLike struct {
-		Client         string              `json:"client"`
-		Time           models.LocalTime    `json:"time"`
-		Cpu            float32             `json:"cpu"`
-		Gpu            float32             `json:"gpu"`
-		Ram            int64               `json:"ram"`
-		RamTotal       int64               `json:"ram_total"`
-		Swap           int64               `json:"swap"`
-		SwapTotal      int64               `json:"swap_total"`
-		Load           float32             `json:"load"`
-		Load5          float32             `json:"load5"`
-		Load15         float32             `json:"load15"`
-		Temp           float32             `json:"temp"`
-		Disk           int64               `json:"disk"`
-		DiskTotal      int64               `json:"disk_total"`
-		NetIn          int64               `json:"net_in"`
-		NetOut         int64               `json:"net_out"`
-		NetTotalUp     int64               `json:"net_total_up"`
-		NetTotalDown   int64               `json:"net_total_down"`
-		NetCycleUp     int64               `json:"net_cycle_up"`
-		NetCycleDown   int64               `json:"net_cycle_down"`
-		Process        int                 `json:"process"`
-		Connections    int                 `json:"connections"`
-		ConnectionsUdp int                 `json:"connections_udp"`
-		Online         bool                `json:"online"`
-		Uptime         int64               `json:"uptime"`
-		Ping           map[string]pingStat `json:"ping"`
-	}
-
-	respMap := make(map[string]recordLike, len(latest))
-	clientList, err := clients.GetClientsByUUIDs(mapKeys(latest))
-	if err != nil {
-		return nil, rpc.MakeError(rpc.InternalError, "Failed to get client settings", err.Error())
-	}
-	clientByUUID := make(map[string]models.Client, len(clientList))
-	for _, client := range clientList {
-		clientByUUID[client.UUID] = client
-	}
-
-	// 预取所有 ping 任务
-	pingTasks, _ := tasks.GetAllPingTasks()
+	respMap := make(map[string]RecordLike, len(latest))
 
 	// 批量获取所有节点的 ping stats（一次 DB 查询）
 	batchPingStats := getPingStatsForClients(mapKeys(latest), pingTasks)
 
-	appendOne := func(uuid string, rep *common.Report) {
+	for uuid, rep := range latest {
 		if rep == nil {
-			return
+			continue
 		}
 		var stats map[string]pingStat
 		if batch, ok := batchPingStats[uuid]; ok {
@@ -682,7 +765,7 @@ func getNodesLatestStatus(ctx context.Context, req *rpc.JsonRpcRequest) (any, *r
 			stats = map[string]pingStat{}
 		}
 		cycleUp, cycleDown := cycleTrafficTotals(uuid, clientByUUID[uuid], rep)
-		rl := recordLike{
+		respMap[uuid] = RecordLike{
 			Client:         uuid,
 			Time:           models.FromTime(rep.UpdatedAt),
 			Cpu:            float32(rep.CPU.Usage),
@@ -710,28 +793,11 @@ func getNodesLatestStatus(ctx context.Context, req *rpc.JsonRpcRequest) (any, *r
 			Uptime:         rep.Uptime,
 			Ping:           stats,
 		}
-		respMap[uuid] = rl
 	}
-
-	// 选择逻辑
-	if params.UUID != "" { // 单个
-		appendOne(params.UUID, latest[params.UUID])
-		return respMap[params.UUID], nil
-	}
-	selected := map[string]bool{}
-	if len(params.UUIDs) > 0 {
-		for _, id := range params.UUIDs {
-			selected[id] = true
-		}
-		for uuid, rep := range latest {
-			if selected[uuid] {
-				appendOne(uuid, rep)
-			}
-		}
+	if auxErr != nil {
+		// 辅助数据刷新失败：仍返回尽力而为的快照（用过期数据或空值），
+		// 不阻断推送——dashboard 仍能显示实时指标，只是 hidden 过滤可能短暂不准。
 		return respMap, nil
-	}
-	for uuid, rep := range latest {
-		appendOne(uuid, rep)
 	}
 	return respMap, nil
 }
