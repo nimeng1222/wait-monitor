@@ -25,8 +25,10 @@ import (
 
 	"github.com/wait/wait/compat/nezha/proto"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 	"gorm.io/gorm"
 )
 
@@ -76,17 +78,13 @@ func StartNezhaCompatServer(addr string) error {
 	}
 	srv := &nezhaCompatServer{bootTime: boot}
 
-	// Interceptors for metadata auth presence (lightweight; validation is inside handlers too)
-	unary := func(ctx context.Context, req interface{}, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {
-		return handler(ctx, req)
-	}
-	stream := func(srvIface interface{}, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
-		return handler(srvIface, ss)
-	}
-	// Enable gRPC keepalive to tolerate long-idle streams
+	// Enable gRPC keepalive to tolerate long-idle streams.
+	// Auth is enforced once in the interceptors below (see authUnaryInterceptor /
+	// authStreamInterceptor) so every method — including future implementations
+	// of IOStream — is gated, not just the ones that remember to call getAuth.
 	gs := grpc.NewServer(
-		grpc.UnaryInterceptor(unary),
-		grpc.StreamInterceptor(stream),
+		grpc.UnaryInterceptor(authUnaryInterceptor),
+		grpc.StreamInterceptor(authStreamInterceptor),
 		// Keepalive: allow client pings and keep connections stable without app traffic
 		grpc.KeepaliveParams(keepalive.ServerParameters{
 			Time:    2 * time.Minute,
@@ -130,15 +128,9 @@ func StartNezhaCompat(addr string) error {
 	boot := uint64(time.Now().Unix())
 	sImpl := &nezhaCompatServer{bootTime: boot}
 
-	unary := func(ctx context.Context, req interface{}, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {
-		return handler(ctx, req)
-	}
-	stream := func(srvIface interface{}, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
-		return handler(srvIface, ss)
-	}
 	gs := grpc.NewServer(
-		grpc.UnaryInterceptor(unary),
-		grpc.StreamInterceptor(stream),
+		grpc.UnaryInterceptor(authUnaryInterceptor),
+		grpc.StreamInterceptor(authStreamInterceptor),
 		grpc.KeepaliveParams(keepalive.ServerParameters{Time: 2 * time.Minute, Timeout: 20 * time.Second}),
 		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{MinTime: 20 * time.Second, PermitWithoutStream: true}),
 	)
@@ -224,12 +216,85 @@ func getAuth(ctx context.Context) (uuid string, secret string, err error) {
 	return uuid, secret, nil
 }
 
-// ReportSystemInfo: upsert static host info
-func (s *nezhaCompatServer) ReportSystemInfo(ctx context.Context, host *proto.Host) (*proto.Receipt, error) {
+// validateClientToken confirms the caller's (uuid, secret) maps to a
+// pre-registered client whose stored token matches the supplied secret.
+// This is the full auth check (credential presence + token match) that every
+// gRPC method must pass before its handler runs.
+func validateClientToken(uuid, secret string) error {
+	db := nezhaDB()
+	if db == nil {
+		return status.Error(codes.Unavailable, "database not initialized")
+	}
+	var exist models.Client
+	if err := db.Where("uuid = ?", uuid).First(&exist).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return status.Error(codes.Unauthenticated, "client is not pre-registered")
+		}
+		return status.Error(codes.Internal, err.Error())
+	}
+	if strings.TrimSpace(exist.Token) == "" {
+		return status.Error(codes.Unauthenticated, "pre-registered client token is empty")
+	}
+	// token 以 sha256 哈希存储（audit-M1），比对时同时接受哈希形式和存量明文形式。
+	if !clients.TokenMatches(exist.Token, secret) {
+		return status.Error(codes.Unauthenticated, "token mismatch")
+	}
+	return nil
+}
+
+// authCtxKey carries the authenticated (uuid, secret) from the interceptor
+// into handlers, so they no longer need to call getAuth themselves.
+type authCtxKey struct{}
+
+func withAuth(ctx context.Context, uuid, secret string) context.Context {
+	return context.WithValue(ctx, authCtxKey{}, [2]string{uuid, secret})
+}
+
+// authFromContext returns the (uuid, secret) injected by the auth interceptor.
+// ok is false if the context was not produced by the interceptor (programmer error).
+func authFromContext(ctx context.Context) (uuid, secret string, ok bool) {
+	v, _ := ctx.Value(authCtxKey{}).([2]string)
+	return v[0], v[1], v[0] != ""
+}
+
+// authUnaryInterceptor authenticates every unary RPC once, up front, and
+// injects the validated credentials into the handler's context.
+func authUnaryInterceptor(ctx context.Context, req interface{}, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {
 	uuid, secret, err := getAuth(ctx)
 	if err != nil {
+		return nil, status.Error(codes.Unauthenticated, err.Error())
+	}
+	if err := validateClientToken(uuid, secret); err != nil {
 		return nil, err
 	}
+	return handler(withAuth(ctx, uuid, secret), req)
+}
+
+// authStreamInterceptor authenticates every streaming RPC once, up front.
+func authStreamInterceptor(srvIface interface{}, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+	ctx := ss.Context()
+	uuid, secret, err := getAuth(ctx)
+	if err != nil {
+		return status.Error(codes.Unauthenticated, err.Error())
+	}
+	if err := validateClientToken(uuid, secret); err != nil {
+		return err
+	}
+	return handler(srvIface, &authedServerStream{ServerStream: ss, ctx: withAuth(ctx, uuid, secret)})
+}
+
+// authedServerStream wraps a grpc.ServerStream so that Context() returns the
+// auth-injected context set by the stream interceptor.
+type authedServerStream struct {
+	grpc.ServerStream
+	ctx context.Context
+}
+
+func (s *authedServerStream) Context() context.Context { return s.ctx }
+
+// ReportSystemInfo: upsert static host info
+func (s *nezhaCompatServer) ReportSystemInfo(ctx context.Context, host *proto.Host) (*proto.Receipt, error) {
+	uuid, secret, _ := authFromContext(ctx)
 	if err := upsertClientFromHost(uuid, secret, host); err != nil {
 		return nil, err
 	}
@@ -238,10 +303,7 @@ func (s *nezhaCompatServer) ReportSystemInfo(ctx context.Context, host *proto.Ho
 
 // ReportSystemInfo2: same as above but returns dashboard boot time
 func (s *nezhaCompatServer) ReportSystemInfo2(ctx context.Context, host *proto.Host) (*proto.Uint64Receipt, error) {
-	uuid, secret, err := getAuth(ctx)
-	if err != nil {
-		return nil, err
-	}
+	uuid, secret, _ := authFromContext(ctx)
 	if err := upsertClientFromHost(uuid, secret, host); err != nil {
 		return nil, err
 	}
@@ -251,10 +313,7 @@ func (s *nezhaCompatServer) ReportSystemInfo2(ctx context.Context, host *proto.H
 // ReportSystemState: ingest time-series records
 func (s *nezhaCompatServer) ReportSystemState(stream proto.NezhaService_ReportSystemStateServer) error {
 	ctx := stream.Context()
-	uuid, _, err := getAuth(ctx)
-	if err != nil {
-		return err
-	}
+	uuid, _, _ := authFromContext(ctx)
 	// presence start
 	connID := time.Now().UnixNano()
 	ws.SetPresence(uuid, connID, true)
@@ -286,10 +345,7 @@ func (s *nezhaCompatServer) ReportSystemState(stream proto.NezhaService_ReportSy
 // RequestTask: do not dispatch tasks, just drain results to avoid Unimplemented
 func (s *nezhaCompatServer) RequestTask(stream proto.NezhaService_RequestTaskServer) error {
 	ctx := stream.Context()
-	uuid, _, err := getAuth(ctx)
-	if err != nil {
-		return err
-	}
+	uuid, _, _ := authFromContext(ctx)
 	ticker := time.NewTicker(10 * time.Second)
 	defer ticker.Stop()
 	connID := time.Now().UnixNano()
@@ -421,10 +477,7 @@ func ingestState(uuid string, st *proto.State) error {
 
 // ReportGeoIP: 保存 Agent 上报的 IP，并回填国家码/面板启动时间
 func (s *nezhaCompatServer) ReportGeoIP(ctx context.Context, in *proto.GeoIP) (*proto.GeoIP, error) {
-	uuid, _, err := getAuth(ctx)
-	if err != nil {
-		return nil, err
-	}
+	uuid, _, _ := authFromContext(ctx)
 	updates := map[string]interface{}{
 		"updated_at": time.Now(),
 	}

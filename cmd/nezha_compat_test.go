@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"context"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -11,6 +12,10 @@ import (
 	"github.com/wait/wait/database/clients"
 	"github.com/wait/wait/database/dbcore"
 	"github.com/wait/wait/database/models"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 )
@@ -282,5 +287,159 @@ func TestValidateNezhaCompatListenAddrAllowsExplicitInsecureOverride(t *testing.
 	}
 	if err := validateNezhaCompatListenAddr("192.0.2.10:5555"); err != nil {
 		t.Fatalf("expected insecure override to allow public bind, got %v", err)
+	}
+}
+
+// withNezhaMemDB wires a fresh in-memory sqlite Client table into the package-level
+// nezhaDB indirection and returns the handle plus a restore func. Keeps each
+// validateClientToken / interceptor test hermetic and fast.
+func withNezhaMemDB(t *testing.T) (*gorm.DB, func()) {
+	t.Helper()
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("failed to open sqlite db: %v", err)
+	}
+	if err := db.AutoMigrate(&models.Client{}); err != nil {
+		t.Fatalf("failed to migrate client model: %v", err)
+	}
+	original := nezhaDB
+	nezhaDB = func() *gorm.DB { return db }
+	return db, func() { nezhaDB = original }
+}
+
+func TestValidateClientTokenAcceptsMatchingSecret(t *testing.T) {
+	db, restore := withNezhaMemDB(t)
+	defer restore()
+	seedNezhaClient(t, db, "client-1", "secret-1")
+
+	if err := validateClientToken("client-1", "secret-1"); err != nil {
+		t.Fatalf("expected matching secret to pass, got %v", err)
+	}
+}
+
+func TestValidateClientTokenRejectsUnregistered(t *testing.T) {
+	_, restore := withNezhaMemDB(t)
+	defer restore()
+
+	err := validateClientToken("missing", "secret")
+	if err == nil {
+		t.Fatal("expected unregistered client to be rejected")
+	}
+	if st, ok := status.FromError(err); !ok || st.Code() != codes.Unauthenticated {
+		t.Fatalf("expected Unauthenticated, got %v", err)
+	}
+}
+
+func TestValidateClientTokenRejectsMismatchedSecret(t *testing.T) {
+	db, restore := withNezhaMemDB(t)
+	defer restore()
+	seedNezhaClient(t, db, "client-1", "correct")
+
+	err := validateClientToken("client-1", "wrong")
+	if err == nil {
+		t.Fatal("expected mismatched secret to be rejected")
+	}
+	if st, ok := status.FromError(err); !ok || st.Code() != codes.Unauthenticated {
+		t.Fatalf("expected Unauthenticated, got %v", err)
+	}
+}
+
+func TestValidateClientTokenRejectsEmptyStoredToken(t *testing.T) {
+	db, restore := withNezhaMemDB(t)
+	defer restore()
+	// 落一条 token 为空的预注册记录，模拟异常数据。
+	if err := db.Create(&models.Client{UUID: "client-empty", Token: ""}).Error; err != nil {
+		t.Fatalf("failed to seed empty-token client: %v", err)
+	}
+
+	err := validateClientToken("client-empty", "anything")
+	if err == nil {
+		t.Fatal("expected empty stored token to be rejected")
+	}
+	if st, ok := status.FromError(err); !ok || st.Code() != codes.Unauthenticated {
+		t.Fatalf("expected Unauthenticated, got %v", err)
+	}
+}
+
+func TestValidateClientTokenAcceptsHashedToken(t *testing.T) {
+	// 走真实生产路径：CreateClient 落 sha256 哈希，agent 出示明文 secret 必须通过。
+	oldDatabaseFile := flags.DatabaseFile
+	flags.DatabaseFile = filepath.Join(t.TempDir(), "wait.db")
+	t.Cleanup(func() { flags.DatabaseFile = oldDatabaseFile })
+
+	db := dbcore.GetDBInstance()
+	originalNezhaDB := nezhaDB
+	t.Cleanup(func() { nezhaDB = originalNezhaDB })
+	nezhaDB = func() *gorm.DB { return db }
+
+	clientUUID, plainToken, err := clients.CreateClient()
+	if err != nil {
+		t.Fatalf("failed to create client: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Delete(&models.Client{}, "uuid = ?", clientUUID).Error })
+
+	if err := validateClientToken(clientUUID, plainToken); err != nil {
+		t.Fatalf("expected hashed-token match to pass, got %v", err)
+	}
+}
+
+// TestAuthUnaryInterceptorDeniesMissingMetadata 验证：缺少 client_uuid/client_secret
+// 的请求在进入 handler 之前就被拦截，返回 Unauthenticated。
+func TestAuthUnaryInterceptorDeniesMissingMetadata(t *testing.T) {
+	_, restore := withNezhaMemDB(t)
+	defer restore()
+
+	ctx := context.Background()
+	handlerCalled := false
+	_, err := authUnaryInterceptor(ctx, nil, &grpc.UnaryServerInfo{FullMethod: "/x"}, func(context.Context, interface{}) (interface{}, error) {
+		handlerCalled = true
+		return nil, nil
+	})
+	if handlerCalled {
+		t.Fatal("handler must not be called when auth fails")
+	}
+	if st, ok := status.FromError(err); !ok || st.Code() != codes.Unauthenticated {
+		t.Fatalf("expected Unauthenticated, got %v", err)
+	}
+}
+
+// TestAuthUnaryInterceptorDeniesBadToken 验证：凭证齐全但 token 不匹配时仍被拦截。
+func TestAuthUnaryInterceptorDeniesBadToken(t *testing.T) {
+	db, restore := withNezhaMemDB(t)
+	defer restore()
+	seedNezhaClient(t, db, "client-1", "correct")
+
+	ctx := metadata.NewIncomingContext(context.Background(), metadata.Pairs("client_uuid", "client-1", "client_secret", "wrong"))
+	handlerCalled := false
+	_, err := authUnaryInterceptor(ctx, nil, &grpc.UnaryServerInfo{FullMethod: "/x"}, func(context.Context, interface{}) (interface{}, error) {
+		handlerCalled = true
+		return nil, nil
+	})
+	if handlerCalled {
+		t.Fatal("handler must not be called when token mismatches")
+	}
+	if st, ok := status.FromError(err); !ok || st.Code() != codes.Unauthenticated {
+		t.Fatalf("expected Unauthenticated, got %v", err)
+	}
+}
+
+// TestAuthUnaryInterceptorPassesAuthIntoContext 验证：校验通过后 handler 的 context
+// 里能取到 uuid/secret（即 context 注入生效）。
+func TestAuthUnaryInterceptorPassesAuthIntoContext(t *testing.T) {
+	db, restore := withNezhaMemDB(t)
+	defer restore()
+	seedNezhaClient(t, db, "client-1", "secret-1")
+
+	ctx := metadata.NewIncomingContext(context.Background(), metadata.Pairs("client_uuid", "client-1", "client_secret", "secret-1"))
+	var gotUUID, gotSecret string
+	_, err := authUnaryInterceptor(ctx, nil, &grpc.UnaryServerInfo{FullMethod: "/x"}, func(hctx context.Context, _ interface{}) (interface{}, error) {
+		gotUUID, gotSecret, _ = authFromContext(hctx)
+		return "ok", nil
+	})
+	if err != nil {
+		t.Fatalf("expected auth to pass, got %v", err)
+	}
+	if gotUUID != "client-1" || gotSecret != "secret-1" {
+		t.Fatalf("expected injected creds client-1/secret-1, got %q/%q", gotUUID, gotSecret)
 	}
 }
