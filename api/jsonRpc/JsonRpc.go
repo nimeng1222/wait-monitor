@@ -13,6 +13,7 @@ import (
 	"sync"
 
 	"github.com/gin-gonic/gin"
+	"github.com/gorilla/websocket"
 	"github.com/wait/wait/api"
 	"github.com/wait/wait/config"
 	"github.com/wait/wait/database/accounts"
@@ -60,8 +61,21 @@ func newQueuedRPCWriter(conn *ws.SafeConn, queueSize int) *queuedRPCWriter {
 			if payload == nil {
 				continue
 			}
-			if err := writer.conn.WriteJSON(payload); err != nil {
-				return
+			// 预 marshal 的帧（[]byte / json.RawMessage）直接走 WriteMessage，
+			// 跳过再次 marshal——广播路径据此让 admin/guest 各 marshal 一次、广播给任意多订阅者。
+			switch raw := payload.(type) {
+			case json.RawMessage:
+				if err := writer.conn.WriteMessage(websocket.TextMessage, raw); err != nil {
+					return
+				}
+			case []byte:
+				if err := writer.conn.WriteMessage(websocket.TextMessage, raw); err != nil {
+					return
+				}
+			default:
+				if err := writer.conn.WriteJSON(payload); err != nil {
+					return
+				}
 			}
 		}
 	}()

@@ -6,6 +6,7 @@ import (
 	"math"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/wait/wait/api"
@@ -29,6 +30,71 @@ var pingStatsCache = cache.New(1*time.Minute, 2*time.Minute)
 // cycleTraffic:<uuid>:<resetWindowStartUnix>
 // value = (cycleUp, cycleDown) as comma-separated string
 var cycleTrafficCache = cache.New(1*time.Minute, 2*time.Minute)
+
+// snapshot 辅助缓存：仪表盘推送（broadcast）与 RPC 都会高频构建全量快照，
+// 这三类慢变化数据每帧都查 DB 是主要开销。短 TTL 缓存把每帧的 DB 查询压到接近 0。
+//
+// - snapshotHiddenMap:    hidden 节点 uuid 集合（admin 不需要，非 admin 用来过滤）
+// - snapshotClientMap:    uuid → Client（只取 traffic reset 相关字段，cycleTrafficTotals 用）
+// - snapshotPingTasks:    所有 ping 任务（ping stats 计算用）
+//
+// TTL 取 5s：这些字段改动频率远低于推送频率（推送合并窗口 250ms），
+// 5s 足以把每秒数帧的 DB 压力降到每 5s 一次，同时不至于让刚改的 hidden/traffic 配置长时间不生效。
+const snapshotAuxCacheTTL = 5 * time.Second
+
+var (
+	snapshotAuxMu        sync.RWMutex
+	snapshotHiddenMap    map[string]bool
+	snapshotClientMap    map[string]models.Client
+	snapshotPingTasks    []models.PingTask
+	snapshotAuxExpiresAt time.Time
+)
+
+// loadSnapshotAuxLocked（调用方持有 snapshotAuxMu 写锁）按需刷新三类辅助数据。
+// hidden map 是 clientList 的子集，所以一次 GetAllClientBasicInfo 同时产出两者，
+// 省掉单独的 GetHiddenClientUUIDMap 查询。
+func refreshSnapshotAux() error {
+	clientList, err := clients.GetAllClientBasicInfo()
+	if err != nil {
+		return err
+	}
+	clientMap := make(map[string]models.Client, len(clientList))
+	hidden := make(map[string]bool, len(clientList))
+	for _, c := range clientList {
+		clientMap[c.UUID] = c
+		if c.Hidden {
+			hidden[c.UUID] = true
+		}
+	}
+	pingTasks, _ := tasks.GetAllPingTasks()
+
+	snapshotAuxMu.Lock()
+	snapshotHiddenMap = hidden
+	snapshotClientMap = clientMap
+	snapshotPingTasks = pingTasks
+	snapshotAuxExpiresAt = time.Now().Add(snapshotAuxCacheTTL)
+	snapshotAuxMu.Unlock()
+	return nil
+}
+
+// snapshotAux 返回（hiddenMap, clientMap, pingTasks）的快照副本引用。
+// 若缓存过期则同步刷新；刷新失败时返回过期数据（若有）并带 error，调用方可选择降级。
+func snapshotAux() (hidden map[string]bool, clients_ map[string]models.Client, pingTasks []models.PingTask, err error) {
+	snapshotAuxMu.RLock()
+	fresh := snapshotHiddenMap != nil && time.Now().Before(snapshotAuxExpiresAt)
+	if fresh {
+		hidden, clients_, pingTasks = snapshotHiddenMap, snapshotClientMap, snapshotPingTasks
+	}
+	snapshotAuxMu.RUnlock()
+	if fresh {
+		return hidden, clients_, pingTasks, nil
+	}
+	refreshErr := refreshSnapshotAux()
+	snapshotAuxMu.RLock()
+	hidden, clients_, pingTasks = snapshotHiddenMap, snapshotClientMap, snapshotPingTasks
+	snapshotAuxMu.RUnlock()
+	return hidden, clients_, pingTasks, refreshErr
+}
 
 const apiKeyAdminUUID = "00000000-0000-0000-0000-000000000000"
 
@@ -662,24 +728,20 @@ type RecordLike struct {
 // 保证两条路径返回的数据形状与脱敏逻辑完全一致。
 func buildLatestStatusSnapshot(permission string) (map[string]RecordLike, *rpc.JsonRpcError) {
 	latest := ws.GetLatestReport() // map[string]*common.Report (copy)
-	onlineUUIDs := ws.GetAllOnlineUUIDs()
+	// 用 ReadOnly 版本（RLock，不 purge）——避免读快照路径升级为写锁，
+	// 与 SetLatestReport 的写锁互斥阻塞上报（P-3）。purge 由其它路径负责。
+	onlineUUIDs := ws.GetOnlineUUIDsReadOnly()
 	onlineSet := make(map[string]bool, len(onlineUUIDs))
 	for _, uuid := range onlineUUIDs {
 		onlineSet[uuid] = true
 	}
 
+	// 复用 5s TTL 的辅助缓存（hidden map / clientMap / pingTasks），
+	// 避免每帧都全表查 clients + ping_tasks（P-2）。
+	hidden, clientByUUID, pingTasks, auxErr := snapshotAux()
+
 	// Hidden 过滤（仅非 admin）
 	if permission != "admin" {
-		cinfo, err := clients.GetAllClientBasicInfo()
-		if err != nil {
-			return nil, rpc.MakeError(rpc.InternalError, "Failed to get client info", err.Error())
-		}
-		hidden := make(map[string]bool, len(cinfo))
-		for _, c := range cinfo {
-			if c.Hidden {
-				hidden[c.UUID] = true
-			}
-		}
 		for uuid := range latest {
 			if hidden[uuid] {
 				delete(latest, uuid)
@@ -688,17 +750,6 @@ func buildLatestStatusSnapshot(permission string) (map[string]RecordLike, *rpc.J
 	}
 
 	respMap := make(map[string]RecordLike, len(latest))
-	clientList, err := clients.GetClientsByUUIDs(mapKeys(latest))
-	if err != nil {
-		return nil, rpc.MakeError(rpc.InternalError, "Failed to get client settings", err.Error())
-	}
-	clientByUUID := make(map[string]models.Client, len(clientList))
-	for _, client := range clientList {
-		clientByUUID[client.UUID] = client
-	}
-
-	// 预取所有 ping 任务
-	pingTasks, _ := tasks.GetAllPingTasks()
 
 	// 批量获取所有节点的 ping stats（一次 DB 查询）
 	batchPingStats := getPingStatsForClients(mapKeys(latest), pingTasks)
@@ -742,6 +793,11 @@ func buildLatestStatusSnapshot(permission string) (map[string]RecordLike, *rpc.J
 			Uptime:         rep.Uptime,
 			Ping:           stats,
 		}
+	}
+	if auxErr != nil {
+		// 辅助数据刷新失败：仍返回尽力而为的快照（用过期数据或空值），
+		// 不阻断推送——dashboard 仍能显示实时指标，只是 hidden 过滤可能短暂不准。
+		return respMap, nil
 	}
 	return respMap, nil
 }

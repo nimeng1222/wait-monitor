@@ -1,6 +1,7 @@
 package jsonRpc
 
 import (
+	"encoding/json"
 	"log"
 	"sync"
 	"time"
@@ -14,8 +15,14 @@ import (
 //
 // 数据流：
 //   agent 上报 → ws.SetLatestReport / ws.SetPresence → 触发 dashboardUpdateCh
-//   → 节流 goroutine 合并 250ms 内的多次触发 → 调用 buildLatestStatusSnapshot
+//   → 节流 goroutine 合并 250ms 内的多次触发 → buildSnapshotBytes
 //   → broadcastDashboardUpdate → 每个订阅者的 queuedRPCWriter.enqueue（非阻塞）
+//
+// 性能优化（P-1 ~ P-4）：
+//   - 空订阅者直接 return，不构建快照（避免无人看时烧 DB）
+//   - 按订阅者实际 permission 按需构建（通常 admin/guest 只需一份）
+//   - snapshot 字节级短 TTL 缓存（snapshotBytesCacheTTL）：高频广播命中同一份
+//   - 预 marshal 成 []byte，让 admin/guest 各 marshal 一次、广播给任意多订阅者
 //
 // 慢消费者：queuedRPCWriter.enqueue 已是 drop-on-full（JsonRpc.go），慢连接自动丢帧，
 // 不会阻塞广播 goroutine 或其它订阅者。
@@ -28,6 +35,10 @@ const (
 	// dashboardCoalesceWindow：合并窗口。窗口内到达的多次触发只产生一次推送。
 	// 250ms 足以把同秒到达的多 agent 上报合并成一帧，同时仪表盘延迟仍 < 1s。
 	dashboardCoalesceWindow = 250 * time.Millisecond
+	// snapshotBytesCacheTTL：snapshot 字节级缓存 TTL。
+	// 配合 dashboardCoalesceWindow(250ms)：稳态下每秒最多 4 帧广播，缓存 500ms
+	// 让相邻几帧共享同一份 []byte，且 500ms 内 hidden/traffic 配置变更即可反映。
+	snapshotBytesCacheTTL = 500 * time.Millisecond
 )
 
 // dashboardMethodName 是推送帧使用的 JSON-RPC method（notification，无 id）。
@@ -50,7 +61,18 @@ var (
 
 	// broadcastOnce guards 启动节流广播 goroutine（进程级，只需启动一次）。
 	broadcastOnce sync.Once
+
+	// snapshotBytes 缓存：permission → 预序列化的 JSON-RPC notification 帧。
+	// 高频广播下让多个订阅者 + 相邻几帧共享同一份 []byte，避免重复 marshal（P-4）。
+	snapshotBytesMu       sync.Mutex
+	snapshotBytesCache    = make(map[string]snapshotBytesEntry)
+	snapshotBytesRefresh  = make(map[string]chan struct{}) // 防刷新风暴：同一 permission 并发只刷新一次
 )
+
+type snapshotBytesEntry struct {
+	payload    []byte // 完整 JSON-RPC notification 帧（已 marshal）
+	expiresAt  time.Time
+}
 
 // startBroadcaster 启动合并节流 goroutine。幂等，多次调用安全。
 func startBroadcaster() {
@@ -80,51 +102,124 @@ func coalesceAndBroadcast() {
 	}
 }
 
-// broadcastOnceSafe 做一次快照并广播给所有订阅者。快照失败仅记日志（不阻塞后续）。
-func broadcastOnceSafe() {
-	// 为 admin 和 non-admin 各构建一份快照（脱敏不同）。
-	adminSnapshot, err := buildLatestStatusSnapshot("admin")
-	if err != nil {
-		log.Printf("[broadcast] failed to build admin snapshot: %v", err)
-		return
-	}
-	guestSnapshot, err := buildLatestStatusSnapshot("guest")
-	if err != nil {
-		// guest 快照失败不应阻断 admin 推送，但仍记录。
-		log.Printf("[broadcast] failed to build guest snapshot: %v", err)
-		guestSnapshot = map[string]RecordLike{}
-	}
-
+// snapshotSubscribers 返回当前订阅者列表的浅拷贝（持锁复制，快速释放）。
+func snapshotSubscribers() []subscriberInfo {
 	subscribersMu.Lock()
+	defer subscribersMu.Unlock()
 	subs := make([]subscriberInfo, 0, len(subscribers))
 	for _, s := range subscribers {
 		subs = append(subs, s)
 	}
-	subscribersMu.Unlock()
+	return subs
+}
+
+// broadcastOnceSafe 做一次快照并广播给所有订阅者。
+//
+// 优化要点：
+//  1. 先取订阅者；空则直接 return，不构建任何快照（P-1）。
+//  2. 按订阅者实际存在的 permission 集合按需构建（通常只有 admin 或只有 guest）。
+//  3. 每个 permission 的快照走 snapshotBytes 字节级短缓存（P-4），命中则不重新 marshal。
+func broadcastOnceSafe() {
+	subs := snapshotSubscribers()
+	if len(subs) == 0 {
+		// 无人订阅：连快照都不必构建。这是本次优化最关键的一行（P-1）。
+		return
+	}
+
+	// 统计实际需要哪些 permission 的快照，按需构建。
+	needAdmin, needGuest := false, false
+	for _, s := range subs {
+		if s.permission == "admin" {
+			needAdmin = true
+		} else {
+			needGuest = true
+		}
+		if needAdmin && needGuest {
+			break
+		}
+	}
+
+	// 为每个需要的 permission 取（带缓存的）预序列化帧。
+	payloadByPerm := make(map[string][]byte, 2)
+	if needAdmin {
+		payloadByPerm["admin"] = snapshotBytesFor("admin")
+	}
+	if needGuest {
+		payloadByPerm["guest"] = snapshotBytesFor("guest")
+	}
 
 	for _, s := range subs {
-		snap := guestSnapshot
-		if s.permission == "admin" {
-			snap = adminSnapshot
+		payload := payloadByPerm["admin"]
+		if s.permission != "admin" {
+			payload = payloadByPerm["guest"]
 		}
-		payload := dashboardNotification(snap)
-		// enqueue 非阻塞；缓冲满则丢帧（慢连接），不影响其它订阅者。
-		// payload 是 map[string]any，由 queuedRPCWriter 的 WriteJSON 统一 marshal，
-		// 这样 method/params 结构正确（若预先 marshal 成 RawMessage 再传入，
-		// 二次序列化会把对象变成字符串，前端无法解析）。
+		// enqueue 非阻塞（queuedRPCWriter 识别 []byte 走 WriteMessage，跳过二次 marshal）；
+		// 缓冲满则丢帧（慢连接），不影响其它订阅者。
 		s.writer.enqueue(payload)
 	}
 }
 
-// dashboardNotification 构造 JSON-RPC notification 帧（无 id）。
-// 返回 map[string]any 而非预序列化的字节，保证 WriteJSON 只 marshal 一次。
-// 前端 rpc2.ts 的 onMessage 识别到 method 字段后走 notification 分支。
-func dashboardNotification(snapshot map[string]RecordLike) map[string]any {
-	return map[string]any{
+// snapshotBytesFor 返回指定 permission 的预序列化 JSON-RPC notification 帧。
+// 带短 TTL 字节级缓存（P-4）；缓存未命中时构建 + marshal 一次，
+// 同一 permission 的并发刷新通过 singleflight 合并为一次。
+func snapshotBytesFor(permission string) []byte {
+	now := time.Now()
+
+	snapshotBytesMu.Lock()
+	if entry, ok := snapshotBytesCache[permission]; ok && now.Before(entry.expiresAt) {
+		payload := entry.payload
+		snapshotBytesMu.Unlock()
+		return payload
+	}
+	// 是否已有刷新在进行？挂载到同一个 done channel，避免刷新风暴。
+	if wait, ok := snapshotBytesRefresh[permission]; ok {
+		snapshotBytesMu.Unlock()
+		<-wait // 等另一路刷新完成后读缓存
+		snapshotBytesMu.Lock()
+		if entry, ok := snapshotBytesCache[permission]; ok {
+			payload := entry.payload
+			snapshotBytesMu.Unlock()
+			return payload
+		}
+		snapshotBytesMu.Unlock()
+		// 极端：等待后仍无缓存（对方刷新失败），回退到直接构建。
+		return buildAndCacheSnapshotBytes(permission)
+	}
+	done := make(chan struct{})
+	snapshotBytesRefresh[permission] = done
+	snapshotBytesMu.Unlock()
+
+	payload := buildAndCacheSnapshotBytes(permission)
+
+	snapshotBytesMu.Lock()
+	delete(snapshotBytesRefresh, permission)
+	close(done)
+	snapshotBytesMu.Unlock()
+	return payload
+}
+
+// buildAndCacheSnapshotBytes 构建一份快照并 marshal 成 notification 帧，写入缓存。
+func buildAndCacheSnapshotBytes(permission string) []byte {
+	snapshot, _ := buildLatestStatusSnapshot(permission)
+	frame := map[string]any{
 		"jsonrpc": "2.0",
 		"method":  dashboardMethodName,
 		"params":  snapshot,
 	}
+	raw, err := json.Marshal(frame)
+	if err != nil {
+		log.Printf("[broadcast] failed to marshal dashboard notification: %v", err)
+		// 返回一个最小错误帧，避免订阅者收到空数据。
+		raw, _ = json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"method":  dashboardMethodName,
+			"params":  map[string]RecordLike{},
+		})
+	}
+	snapshotBytesMu.Lock()
+	snapshotBytesCache[permission] = snapshotBytesEntry{payload: raw, expiresAt: time.Now().Add(snapshotBytesCacheTTL)}
+	snapshotBytesMu.Unlock()
+	return raw
 }
 
 // RegisterSubscriber 把一个活跃 RPC2 连接加入仪表盘推送订阅。

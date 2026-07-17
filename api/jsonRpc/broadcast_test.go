@@ -4,13 +4,24 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/wait/wait/database/dbcore"
 	"github.com/wait/wait/ws"
 )
+
+// TestMain 在所有测试前同步初始化 DB（触发 models.GetAppLocation 的 sync.Once，
+// 它会写全局 time.Local）。广播测试会起后台 goroutine 调 GetAllClientBasicInfo，
+// 若不在测试开始前完成这一次性初始化，后台 goroutine 的 DB init 会与测试主
+// goroutine 的 time.Now() 产生 data race（存量 time.Local 写入问题）。
+func TestMain(m *testing.M) {
+	_ = dbcore.GetDBInstance()
+	os.Exit(m.Run())
+}
 
 // startWSPair 建立一对互联的 WebSocket 连接：返回 server 端的 *websocket.Conn
 // （可包装成 SafeConn + queuedRPCWriter 模拟订阅者）和 client 端的 *websocket.Conn
