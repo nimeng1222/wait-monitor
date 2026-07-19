@@ -4,13 +4,11 @@ import (
 	"sync"
 	"time"
 
-	"github.com/gorilla/websocket"
 	"github.com/wait/wait/common"
 )
 
 var (
 	connectedClients = make(map[string]*SafeConn)
-	ConnectedUsers   = []*websocket.Conn{}
 	latestReport     = make(map[string]*common.Report)
 )
 

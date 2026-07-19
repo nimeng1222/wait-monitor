@@ -102,8 +102,17 @@ func UpdatePingTaskOrder(order map[uint]int) error {
 	return nil
 }
 
+// SavePingRecord 写入一条 ping 结果。HTTP（UploadPingResult）与 WS（ping_result）
+// 两条上报路径都经过此函数。
+// FinishedAt 来自 agent 上报，时钟异常/恶意的 agent 可写入未来时间戳，导致记录
+// 永远清不掉（清理用 time < cutoff）且污染统计（review-P2 #41）。这里统一把
+// 未来时间戳 clamp 到服务端 now，两处调用方不再各自重复 clamp。
+// 注：task_id 无对应 PingTask 时记录仍会写入（SQLite 未启用外键约束），与历史行为一致。
 func SavePingRecord(record models.PingRecord) error {
 	db := dbcore.GetDBInstance()
+	if now := time.Now(); record.Time.ToTime().After(now) {
+		record.Time = models.FromTime(now)
+	}
 	return db.Create(&record).Error
 }
 

@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -63,7 +64,14 @@ func downloadCloudflared(downloadURL, filePath string) error {
 	return nil
 }
 
-var cloudflaredCmd *exec.Cmd
+// cloudflaredCmd 受 cloudflaredMu 保护（review-P2 #37）。
+// 原本是裸全局变量：RunCloudflared 写入与 Kill（OnShutdown 触发）读写无锁，
+// 存在数据竞争。Kill 通常在优雅关闭时被调用，Run 在启动阶段，并发窗口小但
+// 必须保证 happens-before。
+var (
+	cloudflaredCmd *exec.Cmd
+	cloudflaredMu  sync.Mutex
+)
 
 func isGzipArchive(filePath string) bool {
 	file, err := os.Open(filePath)
@@ -243,7 +251,9 @@ func RunCloudflared() error {
 	args = append(args, token)
 
 	cmd := execCommand(filePath, args...)
+	cloudflaredMu.Lock()
 	cloudflaredCmd = cmd
+	cloudflaredMu.Unlock()
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return err
@@ -281,7 +291,9 @@ func RunCloudflared() error {
 		startupComplete.Store(true)
 	case err := <-waitErr:
 		startupComplete.Store(true)
+		cloudflaredMu.Lock()
 		cloudflaredCmd = nil
+		cloudflaredMu.Unlock()
 		if err != nil {
 			return fmt.Errorf("cloudflared exited during startup: %w", err)
 		}
@@ -296,6 +308,8 @@ func RunCloudflared() error {
 }
 
 func Kill() {
+	cloudflaredMu.Lock()
+	defer cloudflaredMu.Unlock()
 	if cloudflaredCmd != nil && cloudflaredCmd.Process != nil {
 		err := cloudflaredCmd.Process.Kill()
 		if err != nil {

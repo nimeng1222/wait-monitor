@@ -194,6 +194,15 @@ func DeleteAllSessions() error {
 	return nil
 }
 
+// DeleteExpiredSessions 删除所有已过期的 session。
+// 历史上过期 session 只在被访问时（GetSession）才删，长期运行的实例 sessions 表
+// 会持续堆积（review-P1 #12）。由 cmd/scheduled.go 的重清理循环定期调用。
+// 用 expires < now 而非 latest_online，与 GetSession 的过期判断语义一致。
+func DeleteExpiredSessions() error {
+	db := dbcore.GetDBInstance()
+	return db.Where("expires < ?", time.Now()).Delete(&models.Session{}).Error
+}
+
 func UpdateLatestOnline(session string) error {
 	db := dbcore.GetDBInstance()
 	return db.Model(&models.Session{}).Where("session = ?", SessionPublicID(session)).Update("latest_online", time.Now()).Error

@@ -69,6 +69,21 @@ func EditLoadNotification(c *gin.Context) {
 		return
 	}
 
+	// interval 校验（review-P1 #15）：EditLoadNotification 原先不校验 Interval，
+	// 传 0 会在 ReloadLoadNotificationSchedule → time.NewTicker(0) panic（utils/notifier/load.go:60）。
+	// 这里复用 AddLoadNotification 的同一规则（1-240 分钟），任何一条违规即整批拒绝，
+	// 避免部分写入导致调度器状态不一致。
+	for _, n := range req.Notifications {
+		if n == nil {
+			api.RespondError(c, http.StatusBadRequest, "Notification entry must not be null")
+			return
+		}
+		if n.Interval > 4*60 || n.Interval <= 0 {
+			api.RespondError(c, http.StatusBadRequest, "Interval must be between 1 and 240 minutes")
+			return
+		}
+	}
+
 	if err := notification.EditLoadNotification(req.Notifications); err != nil {
 		api.RespondError(c, http.StatusInternalServerError, err.Error())
 	} else {

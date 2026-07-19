@@ -441,17 +441,25 @@ func upsertClientFromHost(uuid, secret string, h *proto.Host) error {
 
 // ingestState maps Nezha State into common.Report then saves a Record
 func ingestState(uuid string, st *proto.State) error {
-	// we may need totals from client
-	db := nezhaDB()
-	if db == nil {
-		return errors.New("database not initialized")
+	// 用 clients 包的 TTL 缓存（review-P1 #13）：Nezha agent 通常 1s 一帧，
+	// 原来每帧 db.Where("uuid = ?", uuid).First(&client) 是每秒 N 次纯冗余读
+	// （mem/swap/disk total 变化频率是天级）。改成在 30s 缓存的全量列表里查 uuid，
+	// 避免抢 SQLite 单写连接。
+	allClients, cerr := clients.GetAllClientBasicInfoCached()
+	if cerr != nil {
+		return cerr
 	}
 	var client models.Client
-	if err := db.Where("uuid = ?", uuid).First(&client).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return errors.New("unauthorized: client is not pre-registered")
+	found := false
+	for _, c := range allClients {
+		if c.UUID == uuid {
+			client = c
+			found = true
+			break
 		}
-		return err
+	}
+	if !found {
+		return errors.New("unauthorized: client is not pre-registered")
 	}
 	rep := common.Report{
 		CPU:  common.CPUReport{Usage: st.Cpu},

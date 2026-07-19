@@ -4,6 +4,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -21,6 +22,18 @@ import (
 var (
 	Records = cache.New(1*time.Minute, 1*time.Minute)
 )
+
+// RecordsRMWMu 串行化对 Records 的 read-modify-write（review-P0 #3 / review 返工 #4）。
+// go-cache 的 Get/Set/Delete 各自线程安全，但「读出切片→改→写回」这个复合操作没有锁
+// 保护，并发 RMW 会互相覆盖丢数据。所有对 Records 的 RMW 都必须持有此锁：
+//   - api/client.SaveClientReport：Get → trim → append → Set
+//   - 本文件 SaveClientReportToDB：Items → per-uuid filter → Set/Delete
+//
+// 锁约定：锁内只做缓存操作与内存计算，禁止在锁内写 DB 或获取其他锁；
+// 两边都只有「单层 RecordsRMWMu」这一把锁，不存在嵌套，故无 ABBA 死锁风险。
+// 粒度是全局而非 per-uuid：hotspot 是「同一 uuid 的 HTTP+WS 并发上报」，
+// 全局锁的竞争窗口很短（只保护 Get/Items+trim/filter+Set/Delete），开销可接受。
+var RecordsRMWMu sync.Mutex
 
 const defaultRequestBodyLimitBytes int64 = 1 << 20
 
@@ -81,9 +94,17 @@ func SaveClientReportToDB() error {
 	now := time.Now()
 	lastMinuteUnix := now.Add(-time.Minute).Unix()
 
+	// drain 的「Items 快照 → per-uuid filter → Set/Delete」整体也是 RMW，必须与
+	// SaveClientReport 共用同一把 RecordsRMWMu（review 返工 #4）：否则 report 在
+	// 快照与 Set 之间到达时会被过期快照覆盖丢失。锁内只做缓存操作和内存过滤；
+	// 聚合与 DB 批量插入放在锁外，避免阻塞上报路径。
+	RecordsRMWMu.Lock()
 	items := Records.Items()
-	records := make([]models.Record, 0, len(items))
-	gpuRecords := make([]models.GPURecord, 0, len(items))
+	type drainedReports struct {
+		uuid     string
+		filtered []common.Report
+	}
+	drained := make([]drainedReports, 0, len(items))
 
 	// 遍历所有客户端记录
 	for uuid, x := range items {
@@ -113,13 +134,19 @@ func SaveClientReportToDB() error {
 			continue
 		}
 		Records.Set(uuid, filtered, cache.DefaultExpiration)
+		drained = append(drained, drainedReports{uuid: uuid, filtered: filtered})
+	}
+	RecordsRMWMu.Unlock()
 
+	records := make([]models.Record, 0, len(drained))
+	gpuRecords := make([]models.GPURecord, 0, len(drained))
+	for _, d := range drained {
 		// 计算平均报告并添加到记录列表（使用统一的 now）
-		r := utils.AverageReport(uuid, now, filtered, 0.3)
+		r := utils.AverageReport(d.uuid, now, d.filtered, 0.3)
 		records = append(records, r)
 
 		// 使用与其他数据相同的聚合逻辑处理GPU数据
-		gpuAggregated := utils.AverageGPUReports(uuid, now, filtered, 0.3)
+		gpuAggregated := utils.AverageGPUReports(d.uuid, now, d.filtered, 0.3)
 		gpuRecords = append(gpuRecords, gpuAggregated...)
 	}
 

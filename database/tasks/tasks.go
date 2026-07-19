@@ -172,3 +172,12 @@ func SaveTaskResult(taskId, clientId, result string, exitCode int, timestamp mod
 func ClearTaskResultsByTimeBefore(before time.Time) error {
 	return dbcore.GetDBInstance().Where("created_at < ?", before).Delete(&models.TaskResult{}).Error
 }
+
+// ClearTasksByTimeBefore 清理创建时间早于 before 的 Task 记录。
+// 历史上只清理了 task_results，tasks 表本身会无限堆积（review-P0 #4）。
+// 用与 ClearTaskResultsByTimeBefore 一致的 created_at 维度，语义对齐。
+// 注意：分批删除由 DeleteRecordBefore 类的策略负责，这里仍走 GORM 单条 Delete
+// （Task 表数据量通常远小于 records，单事务删除可接受）。
+func ClearTasksByTimeBefore(before time.Time) error {
+	return dbcore.GetDBInstance().Where("created_at < ?", before).Delete(&models.Task{}).Error
+}

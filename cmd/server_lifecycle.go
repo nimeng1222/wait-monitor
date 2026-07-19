@@ -43,14 +43,20 @@ func listenAndServe(r *gin.Engine, stopCtx context.Context, stop context.CancelF
 	OnShutdown()
 	ctx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer shutdownCancel()
-	if err := srv.Shutdown(ctx); err != nil {
-		return fmt.Errorf("server forced to shutdown: %w", err)
+	shutdownErr := srv.Shutdown(ctx)
+	// 在 HTTP 完全停止后再关闭审计队列：in-flight 请求在优雅关闭窗口内产生的
+	// 审计条目也能被 drain 落盘（auditlog.Log 异步化后，不 Close 会丢队列残留）。
+	auditlog.Close()
+	if shutdownErr != nil {
+		return fmt.Errorf("server forced to shutdown: %w", shutdownErr)
 	}
 	return nil
 }
 
 // OnShutdown is called during graceful server shutdown. It flushes pending
 // client reports to the database and kills the cloudflared tunnel process.
+// 审计队列的 drain 由调用方（listenAndServe）在 srv.Shutdown 完成后通过
+// auditlog.Close 完成，这里只需先把 shutdown 事件本身入队。
 func OnShutdown() {
 	auditlog.Log("", "", "server is shutting down", "info")
 	if err := api.SaveClientReportToDB(); err != nil {
@@ -63,5 +69,7 @@ func OnShutdown() {
 // event and kills the cloudflared tunnel process.
 func OnFatal(err error) {
 	auditlog.Log("", "", "server encountered a fatal error: "+err.Error(), "error")
+	// fatal 路径不走优雅关闭，直接在此 drain 审计队列，保证错误事件落盘。
+	auditlog.Close()
 	cloudflared.Kill()
 }

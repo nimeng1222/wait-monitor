@@ -572,6 +572,23 @@ func sendFrame(w http.ResponseWriter, ctx context.Context, lang string, tzOffset
 	}
 	frameCacheMu.Unlock()
 
+	// 顺带清理 cacheRenderMu（review-P2 #42）：原实现只清 frameCache，
+	// cacheRenderMu 只增不删，每个新 tz_offset 都会留下一个 *cacheRenderMutex。
+	// 这里在 frameCache 清理后，去掉 cacheRenderMu 里 frameCache 已不存在的 key。
+	// 两个 map 的 key 集合应该一致（同一 cacheKey），所以以 frameCache 为准。
+	cacheKeysMu.Lock()
+	for k := range cacheRenderMu {
+		if _, ok := frameCache[k]; !ok {
+			// 还要确认没有其他 goroutine 正在用这个 mutex（renderMu 锁未占用）。
+			// 用 TryLock 避免阻塞：拿不到说明正在渲染，跳过本次清理。
+			if mu := cacheRenderMu[k]; mu != nil && mu.mu.TryLock() {
+				mu.mu.Unlock()
+				delete(cacheRenderMu, k)
+			}
+		}
+	}
+	cacheKeysMu.Unlock()
+
 	writeMJPEGFrame(w, jpegData)
 }
 

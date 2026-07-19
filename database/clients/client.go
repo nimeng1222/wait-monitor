@@ -127,6 +127,7 @@ func DeleteClient(clientUuid string) error {
 	if err != nil {
 		return err
 	}
+	InvalidateClientCache()
 	return nil
 }
 
@@ -144,7 +145,9 @@ func UpdateOrInsertBasicInfo(cbi common.ClientInfo) error {
 	if cbi.Arch != "" {
 		updates["arch"] = cbi.Arch
 	}
-	if cbi.CpuCores > 0 || cbi.CpuCores < math.MaxInt-1 {
+	// 原实现 cbi.CpuCores > 0 || cbi.CpuCores < math.MaxInt-1 是恒真条件
+	// （任何 int 都满足），等价于总是写入。改为只在校验通过时写入（review-P3 #57）。
+	if cbi.CpuCores > 0 {
 		updates["cpu_cores"] = cbi.CpuCores
 	}
 	if cbi.OS != "" {
@@ -377,6 +380,7 @@ func EditClientName(clientUUID, clientName string) error {
 	if err != nil {
 		return err
 	}
+	InvalidateClientCache()
 	return nil
 }
 
@@ -404,6 +408,7 @@ func EditClientToken(clientUUID, token string) error {
 	}
 	invalidateTokenCacheByClientUUID(clientUUID)
 	invalidateTokenCache(token)
+	InvalidateClientCache()
 	return nil
 }
 
@@ -417,6 +422,7 @@ func ResetClientToken(clientUUID string) (string, error) {
 		return "", err
 	}
 	invalidateTokenCacheByClientUUID(clientUUID)
+	InvalidateClientCache()
 	return plainToken, nil
 }
 
@@ -438,6 +444,7 @@ func CreateClient() (clientUUID, token string, err error) {
 	if err != nil {
 		return "", "", err
 	}
+	InvalidateClientCache()
 	return clientUUID, token, nil
 }
 
@@ -460,6 +467,7 @@ func CreateClientWithName(name string) (clientUUID, token string, err error) {
 	if err != nil {
 		return "", "", err
 	}
+	InvalidateClientCache()
 	return clientUUID, token, nil
 }
 
@@ -808,5 +816,6 @@ func SaveClient(updates map[string]interface{}) error {
 			invalidateTokenCache(plainTokenForCache)
 		}
 	}
+	InvalidateClientCache()
 	return nil
 }

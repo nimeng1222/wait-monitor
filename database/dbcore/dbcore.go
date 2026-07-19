@@ -513,6 +513,20 @@ func GetDBInstance() *gorm.DB {
 	return instance
 }
 
+// RunIncrementalVacuum 触发一次 SQLite incremental_vacuum，回收 DELETE 留下的空闲页。
+// 仅对 auto_vacuum=INCREMENTAL 的库生效；对老库（NONE）是 no-op，无副作用。
+// 每次最多回收 1000 页（约 4MB），避免一次性 vacuum 长时间阻塞写。
+// 放在定时清理任务后调用（review-P1 #11）。
+func RunIncrementalVacuum() {
+	db := GetDBInstance()
+	if db == nil {
+		return
+	}
+	if err := db.Exec("PRAGMA incremental_vacuum(1000);").Error; err != nil {
+		log.Printf("incremental_vacuum failed: %v", err)
+	}
+}
+
 func GetDB() (*gorm.DB, error) {
 	db := GetDBInstance()
 	if initErr != nil {
@@ -623,6 +637,13 @@ func initializeDatabase() (*gorm.DB, error) {
 			return nil, fmt.Errorf("failed to connect to SQLite3 database: %w", err)
 		}
 		log.Printf("Using SQLite database file: %s", flags.DatabaseFile)
+		// auto_vacuum=INCREMENTAL：删数据后能通过 incremental_vacuum 回收磁盘空间，
+		// 避免 DB 文件只涨不缩（review-P1 #11）。注意：auto_vacuum 只能在数据库
+		// 首次创建（空文件）时设置；对已有库改 PRAGMA 不会改变模式。但启动时的
+		// incremental_vacuum 调用对 INCREMENTAL 模式的库仍然有效，配合下方的
+		// scheduled.go 定期 incremental_vacuum 可以逐步回收空间。
+		// 对老库（auto_vacuum=NONE）这是 no-op，不会破坏数据。
+		db.Exec("PRAGMA auto_vacuum = INCREMENTAL;")
 		db.Exec("PRAGMA wal = ON;")
 		if err := db.Exec("PRAGMA journal_mode = WAL;").Error; err != nil {
 			log.Printf("Failed to enable WAL mode for SQLite: %v", err)
@@ -642,6 +663,10 @@ func initializeDatabase() (*gorm.DB, error) {
 		sqlDB.SetConnMaxLifetime(5 * time.Minute)
 		sqlDB.SetConnMaxIdleTime(5 * time.Minute)
 		db.Exec("PRAGMA wal_checkpoint(TRUNCATE);")
+		// 启动时跑一次 incremental_vacuum：对 INCREMENTAL 模式的库，这会回收上次以来
+		// 由 DELETE 产生的空闲页（最多 1000 页 ≈ 4MB 一次）。对 NONE 模式库是 no-op。
+		// 放启动而非热路径，避免影响请求处理。
+		db.Exec("PRAGMA incremental_vacuum(1000);")
 	default:
 		// MySQL/其它数据库后端曾经在此分支，但对应实现从未完成（gorm.io/driver/mysql 从未加入 go.mod）。
 		// 保留显式报错，避免用户被 --db-type/WAIT_DB_TYPE 误导后才发现不可用。仅 sqlite 受支持。

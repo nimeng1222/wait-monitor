@@ -33,7 +33,7 @@ wait-main/
 - DB access: GORM with `database/models/` structs, services in `database/{subdomain}/`
 - Middleware: `utils/gin.go` exports `Auth()` and `CSRF()` middleware
 - gRPC: `utils/rpc/` uses protobuf in `compat/nezha/proto/`
-- `SafeMap[K,V]` = thread-safe generic map (see `utils/safeMap.go`)
+- `ws/` 并发状态（connectedClients/presenceOnly/latestReport）用包级 `sync.RWMutex` 保护普通 map（见 `ws/existingConnection.go`）；原 `utils/safeMap.go` 的泛型 SafeMap 已删除
 - Go module: `github.com/wait/wait` (see root for details)
 
 ## ANTI-PATTERNS
@@ -42,7 +42,7 @@ wait-main/
 
 ## COMMANDS
 ```bash
-go run . server              # Start Gin server (port 8080 default)
-go test ./...                # Run 53 tests
+go run . server              # Start Gin server (port 25774 default)
+go test ./...                # Run all tests
 go build -o wait .           # Build binary
 ```

@@ -280,6 +280,8 @@ func processMessage(conn *ws.SafeConn, message []byte, uuid string) {
 			conn.WriteJSON(gin.H{"status": "error", "message": "Invalid ping result format"})
 			return
 		}
+		// FinishedAt 的「未来时间戳 clamp」已下沉到 tasks.SavePingRecord（review-P2 #41），
+		// HTTP/WS 两条路径共用一份逻辑，此处不再重复 clamp。
 		pingResult := models.PingRecord{
 			Client: uuid,
 			TaskId: reqBody.PingTaskID,
@@ -301,7 +303,10 @@ func trimRecentReports(reports []common.Report, now time.Time) []common.Report {
 		return nil
 	}
 	cutoff := now.Add(-time.Minute).Unix()
-	trimmed := reports[:0]
+	// 必须分配新切片（reports[:0] 会改写缓存里共享的底层数组，
+	// 导致 getNodeRecentStatus / SaveClientReportToDB 等读取侧并发 range 时读到被改写的元素，
+	// 触发 data race。review-P0 #3。
+	trimmed := make([]common.Report, 0, len(reports))
 	for _, report := range reports {
 		if report.UpdatedAt.Unix() >= cutoff {
 			trimmed = append(trimmed, report)
@@ -310,7 +315,13 @@ func trimRecentReports(reports []common.Report, now time.Time) []common.Report {
 	return trimmed
 }
 
+// SaveClientReport 对 api.Records 做「读出切片→trim→append→写回」的 RMW，
+// 必须持有 api.RecordsRMWMu（锁定义与约定见 api/Common.go），与
+// SaveClientReportToDB 的 drain 互斥，否则并发下会互相覆盖丢数据。
 func SaveClientReport(uuid string, report common.Report) error {
+	api.RecordsRMWMu.Lock()
+	defer api.RecordsRMWMu.Unlock()
+
 	existing, _ := api.Records.Get(uuid)
 	reports, _ := existing.([]common.Report)
 	if reports == nil {
@@ -320,6 +331,7 @@ func SaveClientReport(uuid string, report common.Report) error {
 	if report.CPU.Usage < 0.01 {
 		report.CPU.Usage = 0.01
 	}
+	// 这里赋值的是 trimRecentReports 新分配的切片，不再是缓存里的旧底层数组。
 	reports = append(reports, report)
 	api.Records.Set(uuid, reports, cache.DefaultExpiration)
 

@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
@@ -188,6 +189,16 @@ func OnRpcRequest(c *gin.Context) {
 			api.RespondError(c, http.StatusBadRequest, "Failed to upgrade to WebSocket."+err.Error())
 			return
 		}
+		// 读上限 + 读超时（review-P1 #14）：
+		// 原实现无 SetReadLimit / SetReadDeadline，超大帧可任意大、半死连接的 ReadJSON
+		// 永久阻塞，goroutine 和订阅条目永久占用内存。
+		// - SetReadLimit：单帧上限 1MB（与 adminJSON 的 body 限制一致），防止超大帧放大。
+		// - SetReadDeadline：设一个宽松的 10 分钟上限。正常活跃的 rpc2 连接每秒都有
+		//   请求/推送，会在 ReadJSON 返回后由下一轮重新设置；只有完全静默的假死连接
+		//   才会触发超时 → ReadJSON 报错 → 连接退出，goroutine 和订阅被回收。
+		//   （不加 Ping/Pong 调度是为了最小化改动；未来要更早发现假死可再加 ping ticker。）
+		_conn.SetReadLimit(1024 * 1024)
+		_ = _conn.SetReadDeadline(time.Now().Add(10 * time.Minute))
 		conn := ws.NewSafeConn(_conn)
 		permissionGroup := detectPermissionGroup(c)
 		meta := buildContextMeta(c, permissionGroup)
@@ -209,11 +220,15 @@ func OnRpcRequest(c *gin.Context) {
 				var ute *json.UnmarshalTypeError
 				if errors.As(err, &se) || errors.As(err, &ute) {
 					writer.write(rpc.ErrorResponse(nil, rpc.InvalidRequest, "bad request: "+err.Error(), nil))
+					// 解析错误也要续期：客户端发了数据（只是格式不对），连接是活跃的。
+					_ = _conn.SetReadDeadline(time.Now().Add(10 * time.Minute))
 					continue
 				}
 				// 其它视为连接/IO 错误
 				break
 			}
+			// 成功读取一帧，续期读超时：活跃连接不应被 10 分钟 deadline 误杀。
+			_ = _conn.SetReadDeadline(time.Now().Add(10 * time.Minute))
 			if jerr := req.Validate(); jerr != nil {
 				writer.write(jerr.ResponseWithID(req.ID))
 				continue

@@ -54,7 +54,9 @@ var (
 // hidden map 是 clientList 的子集，所以一次 GetAllClientBasicInfo 同时产出两者，
 // 省掉单独的 GetHiddenClientUUIDMap 查询。
 func refreshSnapshotAux() error {
-	clientList, err := clients.GetAllClientBasicInfo()
+	// 用 TTL 缓存版本（review-P1 #9）：dashboard 广播高频调用，全表扫描是 SQLite 主要压力。
+	// 30s 一致性窗口对节点元数据（慢变化）可接受。
+	clientList, err := clients.GetAllClientBasicInfoCached()
 	if err != nil {
 		return err
 	}
@@ -594,7 +596,7 @@ func getNodes(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcEr
 		UUID string `json:"uuid"`
 	}
 	req.BindParams(&params)
-	cinfo, err := clients.GetAllClientBasicInfo()
+	cinfo, err := clients.GetAllClientBasicInfoCached()
 	if err != nil {
 		return nil, rpc.MakeError(rpc.InternalError, "Failed to get client info", cinfo)
 	}

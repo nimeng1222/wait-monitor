@@ -86,6 +86,14 @@ func OfflineNotification(clientID string, endedConnectionID int64) {
 	state.mu.Unlock()
 
 	// 新建协程，等待宽限期后判断是否需要发送通知。
+	//
+	// 关于 time.Sleep 的取舍（review-P2 #39）：
+	// 更优的做法是 time.AfterFunc + 存 timer 到 state，重连时 Stop 旧 timer，
+	// 避免 grace period 内的 goroutine 堆积。但当前实现已有 connectionID 兜底
+	// （重连后旧 goroutine 跑完 Sleep 会发现 connectionID 变了直接 return），
+	// goroutine 不会永久泄漏，只是宽限期内的瞬时占用。考虑到改 state 结构
+	// （加 timer 字段、处理并发取消）的复杂度和风险，暂保留现状，后续如果出现
+	// 大规模抖动导致 goroutine 堆积的真实问题再升级。
 	go func(startTime time.Time, expectedConnectionID int64) {
 		time.Sleep(gracePeriod)
 

@@ -120,25 +120,60 @@ func GetFirstRecordAtOrAfter(uuid string, start, end time.Time) (models.Record, 
 }
 
 // DeleteRecordBefore 删除所有早于 before 的监控记录（recent + long_term + GPU）。
-// 使用事务确保四张表的删除要么全部成功、要么回滚；任一失败都返回错误（audit-P2），
-// 避免之前前 3 个删除的错误被静默吞掉。
+//
+// 历史实现是单事务内 4 张表各一条无 LIMIT 的 DELETE，在保留期数据量大时会
+// 形成单事务几十万行的巨型 DELETE，长时间阻塞 WAL 单写者，导致全站读写卡顿
+// （review-P0 #2）。现改为分批删除：每张表按 deletionBatchSize 循环 LIMIT 删除，
+// 每批一个独立事务（释放写锁），直到没有可删行；任一批失败即返回错误。
+//
+// 之所以不放在单事务里：单写者 SQLite 下长事务会阻塞 drain 等高频写入，
+// 反而引发 SaveClientReportToDB 错过 60s 缓存窗口。分批后每批 < 1s，
+// 中间能让出连接给 drain。
 func DeleteRecordBefore(before time.Time) error {
-	db := dbcore.GetDBInstance()
-	return db.Transaction(func(tx *gorm.DB) error {
-		if err := tx.Where("time < ?", before).Delete(&models.Record{}).Error; err != nil {
-			return fmt.Errorf("delete records: %w", err)
+	const deletionBatchSize = 1000
+
+	type target struct {
+		label string
+		del   func(tx *gorm.DB) (int64, error)
+	}
+	targets := []target{
+		{"records", func(tx *gorm.DB) (int64, error) {
+			r := tx.Where("time < ?", before).Limit(deletionBatchSize).Delete(&models.Record{})
+			return r.RowsAffected, r.Error
+		}},
+		{"gpu_records", func(tx *gorm.DB) (int64, error) {
+			r := tx.Where("time < ?", before).Limit(deletionBatchSize).Delete(&models.GPURecord{})
+			return r.RowsAffected, r.Error
+		}},
+		{"records_long_term", func(tx *gorm.DB) (int64, error) {
+			r := tx.Table("records_long_term").Where("time < ?", before).Limit(deletionBatchSize).Delete(&models.Record{})
+			return r.RowsAffected, r.Error
+		}},
+		{"gpu_records_long_term", func(tx *gorm.DB) (int64, error) {
+			r := tx.Table("gpu_records_long_term").Where("time < ?", before).Limit(deletionBatchSize).Delete(&models.GPURecord{})
+			return r.RowsAffected, r.Error
+		}},
+	}
+
+	for _, t := range targets {
+		for {
+			var affected int64
+			err := dbcore.GetDBInstance().Transaction(func(tx *gorm.DB) error {
+				n, derr := t.del(tx)
+				affected = n
+				return derr
+			})
+			if err != nil {
+				return fmt.Errorf("delete %s (batch): %w", t.label, err)
+			}
+			// 没删到一批说明这张表清完了；继续下一张。
+			if affected < deletionBatchSize {
+				break
+			}
+			// 删满一批，说明可能还有更多，继续循环。
 		}
-		if err := tx.Where("time < ?", before).Delete(&models.GPURecord{}).Error; err != nil {
-			return fmt.Errorf("delete gpu_records: %w", err)
-		}
-		if err := tx.Table("records_long_term").Where("time < ?", before).Delete(&models.Record{}).Error; err != nil {
-			return fmt.Errorf("delete records_long_term: %w", err)
-		}
-		if err := tx.Table("gpu_records_long_term").Where("time < ?", before).Delete(&models.GPURecord{}).Error; err != nil {
-			return fmt.Errorf("delete gpu_records_long_term: %w", err)
-		}
-		return nil
-	})
+	}
+	return nil
 }
 
 func GetRecordsByClientAndTime(uuid string, start, end time.Time) ([]models.Record, error) {
