@@ -18,15 +18,26 @@ When redistributing this project or derivative builds, keep the applicable copyr
 
 wait-monitor 是一个轻量级、自托管的服务器监控系统，由服务端与 Agent 组成。你可以通过 Web 界面查看服务器状态、资源使用情况与在线状态。
 
+### 功能特性
+
+- **实时监控**：CPU、内存、磁盘、网络流量、在线状态，服务端主动推送，秒级刷新
+- **远程终端**：浏览器直连节点终端，支持断线重连与剪贴板
+- **告警通知**：离线、负载、到期续费提醒，可配置通知渠道
+- **账单管理**：节点价格、计费周期、剩余价值与续费提醒
+- **Ping 拨测**：ICMP / TCP / HTTP 任务与网络质量图表
+- **账户安全**：登录限流、2FA、OAuth SSO、审计日志
+- **安装安全**：安装脚本对二进制做 SHA-256 + ECDSA 签名校验，校验失败拒绝安装
+
 ### 部署教程
 
-#### 1) 一键脚本部署（原版）
+#### 1) 一键脚本部署（推荐）
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/nimeng1222/wait-monitor/main/install-wait.sh -o install-wait.sh
-chmod +x install-wait.sh
-sudo ./install-wait.sh
+curl -fsSL https://raw.githubusercontent.com/nimeng1222/wait-release/main/install-wait.sh -o install-wait.sh
+sudo bash install-wait.sh
 ```
+
+脚本提供交互菜单：安装 / 升级 / 卸载 / 查看状态与日志 / 重启 / 停止。
 
 #### 2) Docker 部署（原版）
 
@@ -67,6 +78,8 @@ chmod +x wait
 | `WAIT_LISTEN` | 服务端监听地址 | `0.0.0.0:25774` |
 | `WAIT_CORS_ALLOWLIST` | 允许跨域访问的 Origin 列表，逗号分隔，例如 `https://panel.example.com,https://ops.example.com`。仅在面板设置中开启 CORS 时生效。未设置时，所有跨域请求均被拒绝。 | 空（拒绝所有跨域） |
 | `WAIT_WS_DISABLE_ORIGIN` | 设为 `true` 可禁用所有 WebSocket Origin 校验（仅限调试） | `false` |
+| `WAIT_ENABLE_CLOUDFLARED` | 设为 `true` 随服务启动 Cloudflare Tunnel（需配合 `WAIT_CLOUDFLARED_TOKEN`） | `false` |
+| `WAIT_CLOUDFLARED_TOKEN` | Cloudflare Tunnel 的 token，`WAIT_ENABLE_CLOUDFLARED=true` 时必填 | 空 |
 
 ### Agent 心跳间隔兼容行为
 
@@ -93,15 +106,26 @@ Agent 上报数据时可携带 `heartbeat_interval` 字段（单位秒），服�
 
 wait-monitor is a lightweight, self-hosted server monitoring system composed of a server and agents. It provides a Web dashboard for status, resource usage, and availability.
 
+### Features
+
+- **Real-time monitoring** — CPU, memory, disk, network traffic and online status, pushed by the server with sub-second refresh
+- **Remote terminal** — browser-based terminal to your nodes, with reconnection and clipboard support
+- **Alerting** — offline, load and renewal-due notifications with configurable channels
+- **Billing** — node pricing, billing cycles, remaining value and renewal reminders
+- **Ping probes** — ICMP / TCP / HTTP tasks with network-quality charts
+- **Account security** — login rate-limiting, 2FA, OAuth SSO, audit logs
+- **Install security** — the installer verifies SHA-256 checksums and ECDSA signatures, refusing to install on mismatch
+
 ### Deployment Guide
 
-#### 1) One-click install script (original)
+#### 1) One-click install script (recommended)
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/nimeng1222/wait-monitor/main/install-wait.sh -o install-wait.sh
-chmod +x install-wait.sh
-sudo ./install-wait.sh
+curl -fsSL https://raw.githubusercontent.com/nimeng1222/wait-release/main/install-wait.sh -o install-wait.sh
+sudo bash install-wait.sh
 ```
+
+The script opens an interactive menu: install / upgrade / uninstall / status & logs / restart / stop.
 
 #### 2) Docker deployment (original)
 
@@ -142,6 +166,8 @@ Open: `http://<your_server_ip>:25774`
 | `WAIT_LISTEN` | Server listen address | `0.0.0.0:25774` |
 | `WAIT_CORS_ALLOWLIST` | Comma-separated allowed origins for cross-origin browser access, e.g. `https://panel.example.com,https://ops.example.com`. Only effective when CORS is enabled in panel settings. When unset, all cross-origin requests are rejected. | empty (reject all cross-origin) |
 | `WAIT_WS_DISABLE_ORIGIN` | Set to `true` to disable all WebSocket Origin validation (debug only) | `false` |
+| `WAIT_ENABLE_CLOUDFLARED` | Set to `true` to start a Cloudflare Tunnel alongside the server (requires `WAIT_CLOUDFLARED_TOKEN`) | `false` |
+| `WAIT_CLOUDFLARED_TOKEN` | Cloudflare Tunnel token, required when `WAIT_ENABLE_CLOUDFLARED=true` | empty |
 
 ### Agent Heartbeat Interval Compatibility
 
