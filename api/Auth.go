@@ -73,7 +73,9 @@ func IdentityMiddleware() gin.HandlerFunc {
 				c.Set("role", RoleAdmin)
 				c.Set("session", session)
 				c.Set("uuid", uuid)
-				accounts.UpdateLatest(session, c.Request.UserAgent(), c.ClientIP())
+				// 异步批写（review High）：原同步 UpdateLatest 每请求一次 UPDATE，
+				// 挤在 SQLite 单写者连接上。改为入队由 latest_worker 批量落库。
+				accounts.EnqueueUpdateLatest(session, c.Request.UserAgent(), c.ClientIP())
 				c.Next()
 				return
 			}
@@ -283,16 +285,24 @@ func extractBearerAPIKey(header string) (string, bool) {
 	return value, true
 }
 
+// validateAPIKeyFunc 是 config.ValidateAPIKey 的测试 seam（与 websocketConnector 同模式）。
+// 生产代码使用真实实现，测试可替换为返回 (true,false,err) 来验证 fail-closed 行为。
+var validateAPIKeyFunc = config.ValidateAPIKey
+
 func validateAPIKeyHeader(header string) (string, bool) {
 	candidate, ok := extractBearerAPIKey(header)
 	if !ok {
 		return "", false
 	}
-	valid, migrated, err := config.ValidateAPIKey(candidate)
+	valid, migrated, err := validateAPIKeyFunc(candidate)
 	if err != nil {
-		logutil.Warn("AUTH", "api key validation encountered a storage error",
+		// fail-closed（review）：ValidateAPIKey 在迁移写库失败时返回 (valid=true, err)，
+		// 若按 valid 放行则构成 fail-open（认证通过 + 错误被静默降级）。
+		// 这里改为拒绝请求：迁移是幂等的，下次请求成功写库后仍能正常迁移。
+		logutil.Error("AUTH", "api key validation storage error; rejecting request",
 			slog.String("error", err.Error()),
 		)
+		return "", false
 	}
 	if migrated {
 		logutil.Info("AUTH", "migrated legacy plaintext api key to hashed storage")

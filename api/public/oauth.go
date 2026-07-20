@@ -65,7 +65,7 @@ func OAuthCallback(c *gin.Context) {
 	}
 	oidcUser, err := oauth.CurrentProvider().OnCallback(c, state, queries, utils.GetCallbackURL(c))
 	if err != nil {
-		api.RespondError(c, http.StatusInternalServerError, "Failed to get user info: "+err.Error())
+		api.RespondErrorInternal(c, http.StatusInternalServerError, "Failed to get user info", err)
 		return
 	}
 
@@ -104,7 +104,7 @@ func OAuthCallback(c *gin.Context) {
 	// 创建会话
 	session, err := accounts.CreateSession(user.UUID, 2592000, c.Request.UserAgent(), c.ClientIP(), "oauth")
 	if err != nil {
-		api.RespondError(c, http.StatusInternalServerError, err.Error())
+		api.RespondErrorInternal(c, http.StatusInternalServerError, "Request failed", err)
 		return
 	}
 

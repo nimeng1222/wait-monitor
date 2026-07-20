@@ -9,7 +9,7 @@ import (
 func GetNodesInformation(c *gin.Context) {
 	clientList, err := clients.GetAllClientBasicInfo()
 	if err != nil {
-		api.RespondError(c, 500, "Failed to retrieve client information: "+err.Error())
+		api.RespondErrorInternal(c, 500, "Failed to retrieve client information", err)
 		return
 	}
 	canViewHiddenClients := requesterCanViewHiddenClients(c)

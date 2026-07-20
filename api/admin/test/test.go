@@ -17,7 +17,7 @@ func TestSendMessage(c *gin.Context) {
 		Message: "This is a test message from wait.",
 	})
 	if err != nil {
-		api.RespondError(c, 500, "Failed to send message: "+err.Error())
+		api.RespondErrorInternal(c, 500, "Failed to send message", err)
 		return
 	}
 	api.RespondSuccess(c, nil)
@@ -34,7 +34,7 @@ func TestGeoIp(c *gin.Context) {
 	}
 	cfg, err := config.GetAs[bool](config.GeoIpEnabledKey, false)
 	if err != nil {
-		api.RespondError(c, 500, "Failed to get configuration: "+err.Error())
+		api.RespondErrorInternal(c, 500, "Failed to get configuration", err)
 		return
 	}
 	if !cfg {
@@ -43,7 +43,7 @@ func TestGeoIp(c *gin.Context) {
 	}
 	GeoIpRecord, err := geoip.GetGeoInfo(net.ParseIP(ip))
 	if err != nil {
-		api.RespondError(c, 500, "Failed to get GeoIP record: "+err.Error())
+		api.RespondErrorInternal(c, 500, "Failed to get GeoIP record", err)
 		return
 	}
 	api.RespondSuccess(c, GeoIpRecord)

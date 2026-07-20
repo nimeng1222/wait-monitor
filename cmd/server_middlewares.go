@@ -7,6 +7,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/wait/wait/database/dbcore"
+	"github.com/wait/wait/utils"
 	"github.com/wait/wait/ws"
 )
 
@@ -44,13 +45,23 @@ func DynamicCORSMiddleware() gin.HandlerFunc {
 }
 
 // SecurityHeadersMiddleware sets Cache-Control for /api paths and Content-Security-Policy
-// for all responses.
+// for all responses, plus baseline security headers (HSTS / nosniff / Referrer-Policy /
+// X-Frame-Options) that were previously missing (review M3).
 func SecurityHeadersMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		if len(c.Request.URL.Path) >= 4 && c.Request.URL.Path[:4] == "/api" {
 			c.Header("Cache-Control", "no-store")
 		}
 		c.Header("Content-Security-Policy", defaultContentSecurityPolicy)
+		// HSTS 仅在 https 链路下发，避免 HTTP 下把用户锁死。
+		if utils.IsSecure(c) {
+			c.Header("Strict-Transport-Security", "max-age=63072000; includeSubDomains; preload")
+		}
+		// 无条件 baseline 头，与 CSP frame-ancestors 'self' 配套兜底。
+		c.Header("X-Content-Type-Options", "nosniff")
+		c.Header("Referrer-Policy", "strict-origin-when-cross-origin")
+		// SAMEORIGIN 与 CSP frame-ancestors 'self' 对齐（DENY 会连 self-framing 也禁掉）。
+		c.Header("X-Frame-Options", "SAMEORIGIN")
 		c.Next()
 	}
 }

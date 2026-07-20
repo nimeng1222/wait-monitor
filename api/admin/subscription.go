@@ -24,7 +24,7 @@ func daysInYear(t time.Time) float64 {
 func AddSubscription(c *gin.Context) {
 	var req models.Subscription
 	if err := c.ShouldBindJSON(&req); err != nil {
-		api.RespondError(c, http.StatusBadRequest, "请求参数无效: "+err.Error())
+		api.RespondErrorInternal(c, http.StatusBadRequest, "请求参数无效", err)
 		return
 	}
 	if req.SubscriptionName == "" {
@@ -34,7 +34,7 @@ func AddSubscription(c *gin.Context) {
 
 	id, err := subscriptions.CreateSubscription(req)
 	if err != nil {
-		api.RespondError(c, http.StatusInternalServerError, "创建订阅失败: "+err.Error())
+		api.RespondErrorInternal(c, http.StatusInternalServerError, "创建订阅失败", err)
 		return
 	}
 
@@ -51,7 +51,7 @@ func AddSubscription(c *gin.Context) {
 func ListSubscriptions(c *gin.Context) {
 	subs, err := subscriptions.GetAllSubscriptions()
 	if err != nil {
-		api.RespondError(c, http.StatusInternalServerError, "获取订阅列表失败: "+err.Error())
+		api.RespondErrorInternal(c, http.StatusInternalServerError, "获取订阅列表失败", err)
 		return
 	}
 	api.RespondSuccess(c, subs)
@@ -68,7 +68,7 @@ func EditSubscription(c *gin.Context) {
 
 	var updates map[string]interface{}
 	if err := c.ShouldBindJSON(&updates); err != nil {
-		api.RespondError(c, http.StatusBadRequest, "请求参数无效: "+err.Error())
+		api.RespondErrorInternal(c, http.StatusBadRequest, "请求参数无效", err)
 		return
 	}
 
@@ -77,7 +77,7 @@ func EditSubscription(c *gin.Context) {
 	delete(updates, "created_at")
 
 	if err := subscriptions.UpdateSubscription(uint(id), updates); err != nil {
-		api.RespondError(c, http.StatusInternalServerError, "更新订阅失败: "+err.Error())
+		api.RespondErrorInternal(c, http.StatusInternalServerError, "更新订阅失败", err)
 		return
 	}
 
@@ -100,7 +100,7 @@ func RemoveSubscription(c *gin.Context) {
 	}
 
 	if err := subscriptions.DeleteSubscription(uint(id)); err != nil {
-		api.RespondError(c, http.StatusInternalServerError, "删除订阅失败: "+err.Error())
+		api.RespondErrorInternal(c, http.StatusInternalServerError, "删除订阅失败", err)
 		return
 	}
 
@@ -118,7 +118,7 @@ func RemoveSubscription(c *gin.Context) {
 func GetSubscriptionStats(c *gin.Context) {
 	subs, err := subscriptions.GetAllSubscriptions()
 	if err != nil {
-		api.RespondError(c, http.StatusInternalServerError, "获取统计数据失败: "+err.Error())
+		api.RespondErrorInternal(c, http.StatusInternalServerError, "获取统计数据失败", err)
 		return
 	}
 

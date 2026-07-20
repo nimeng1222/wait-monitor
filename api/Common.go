@@ -221,3 +221,20 @@ func RespondSuccessMessage(c *gin.Context, message string, data interface{}) {
 func RespondError(c *gin.Context, httpStatus int, message string) {
 	Respond(c, httpStatus, "error", message, nil)
 }
+
+// RespondErrorInternal 发送对外脱敏的错误响应，同时把内部 err 详情写入日志。
+// 用于替换散落各处的 RespondError(c, code, "..."+err.Error()) 写法（review Low）：
+// 原写法把底层错误（DB 路径、文件路径、栈信息）直接拼到响应体返给客户端，可能泄露内部细节。
+// 改用本 helper 后：客户端只看到 publicMsg，err 详情经 slog 落到日志便于排查。
+// publicMsg 应是面向用户的通用提示，不含敏感信息；err 为 nil 时退化为普通 RespondError。
+func RespondErrorInternal(c *gin.Context, httpStatus int, publicMsg string, err error) {
+	if err != nil {
+		logutil.Error("API", publicMsg,
+			slog.Int("status", httpStatus),
+			slog.String("method", c.Request.Method),
+			slog.String("path", c.Request.URL.Path),
+			slog.String("error", err.Error()),
+		)
+	}
+	Respond(c, httpStatus, "error", publicMsg, nil)
+}

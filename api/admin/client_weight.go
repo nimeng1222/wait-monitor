@@ -13,7 +13,7 @@ import (
 func OrderWeight(c *gin.Context) {
 	var req = make(map[string]int)
 	if err := c.ShouldBindJSON(&req); err != nil {
-		api.RespondError(c, 400, "Invalid or missing request body: "+err.Error())
+		api.RespondErrorInternal(c, 400, "Invalid or missing request body", err)
 		return
 	}
 	db := dbcore.GetDBInstance()
@@ -29,7 +29,7 @@ func OrderWeight(c *gin.Context) {
 		return nil
 	})
 	if err != nil {
-		api.RespondError(c, 500, "Failed to update client weight: "+err.Error())
+		api.RespondErrorInternal(c, 500, "Failed to update client weight", err)
 		return
 	}
 	// weight 在 clients 表的 30s TTL 缓存里（GetAllClientBasicInfoCached），

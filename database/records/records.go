@@ -63,8 +63,9 @@ func GetGPURecordsByClientAndTime(uuid string, start, end time.Time) ([]models.G
 	err := db.Table("gpu_records_long_term").Where("client = ? AND time >= ? AND time <= ?", uuid, start, end).
 		Order("time ASC, device_index ASC").Find(&longTermRecords).Error
 	if err != nil {
+		// review Low：同 GetRecordsByClientAndTime，不再静默返回 partial data。
 		log.Printf("Error fetching long-term GPU records for client %s between %s and %s: %v", uuid, start, end, err)
-		return recentRecords, nil
+		return nil, err
 	}
 
 	// 合并结果 - 不再需要类型转换
@@ -198,8 +199,11 @@ func GetRecordsByClientAndTime(uuid string, start, end time.Time) ([]models.Reco
 	var long_term []models.Record
 	err := db.Table("records_long_term").Where("client = ? AND time >= ? AND time <= ?", uuid, start, end).Order("time ASC").Find(&long_term).Error
 	if err != nil {
+		// review Low：原实现返回 (recentRecords, nil) 静默吞错，调用方拿到残缺历史
+		// 曲线却显示成"正常"，比直接 500 更糟（用户无法判断完整性）。改为返回 error，
+		// 与 191 行 recent 失败处理对齐。调用方 handler 已有 error → 500 的处理路径。
 		log.Printf("Error fetching long-term records for client %s between %s and %s: %v", uuid, start, end, err)
-		return recentRecords, nil
+		return nil, err
 	}
 
 	if len(long_term) == 0 {
@@ -224,24 +228,6 @@ func GetRecordsByClientAndTime(uuid string, start, end time.Time) ([]models.Reco
 		return groupedList[i].Time.ToTime().Before(groupedList[j].Time.ToTime())
 	})
 	records = append(records, groupedList...)
-	records = append(records, long_term...)
-	return records, nil
-}
-
-func GetAllRecords() ([]models.Record, error) {
-	db := dbcore.GetDBInstance()
-	var records []models.Record
-	var long_term []models.Record
-	err := db.Table("records").Order("time ASC").Find(&records).Error
-	if err != nil {
-		log.Printf("Error fetching all records: %v", err)
-		return nil, err
-	}
-	err = db.Table("records_long_term").Order("time ASC").Find(&long_term).Error
-	if err != nil {
-		log.Printf("Error fetching long-term records: %v", err)
-		return records, nil
-	}
 	records = append(records, long_term...)
 	return records, nil
 }

@@ -70,12 +70,12 @@ func GetLogs(c *gin.Context) {
 
 	var total int64
 	if err := baseQuery.Session(&gorm.Session{}).Count(&total).Error; err != nil {
-		api.RespondError(c, 500, "Failed to count logs: "+err.Error())
+		api.RespondErrorInternal(c, 500, "Failed to count logs", err)
 		return
 	}
 
 	if err := baseQuery.Session(&gorm.Session{}).Order("time desc").Limit(limitInt).Offset(offset).Find(&logs).Error; err != nil {
-		api.RespondError(c, 500, "Failed to retrieve logs: "+err.Error())
+		api.RespondErrorInternal(c, 500, "Failed to retrieve logs", err)
 		return
 	}
 	api.RespondSuccess(c, gin.H{"logs": logs, "total": total})

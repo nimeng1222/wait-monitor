@@ -14,7 +14,7 @@ import (
 func Generate2FA(c *gin.Context) {
 	secret, img, err := accounts.Generate2Fa()
 	if err != nil {
-		api.RespondError(c, 500, "Failed to generate 2FA: "+err.Error())
+		api.RespondErrorInternal(c, 500, "Failed to generate 2FA", err)
 		return
 	}
 	utils.SetCookieSameSite(c, "2fa_secret", secret, 1800, "/", "", true, http.SameSiteStrictMode)
@@ -48,7 +48,7 @@ func Enable2FA(c *gin.Context) {
 	}
 	err := accounts.Enable2Fa(requesterUUID, secret)
 	if err != nil {
-		api.RespondError(c, 500, "Failed to enable 2FA: "+err.Error())
+		api.RespondErrorInternal(c, 500, "Failed to enable 2FA", err)
 		return
 	}
 	utils.SetCookieSameSite(c, "2fa_secret", "", -1, "/", "", true, http.SameSiteStrictMode)
@@ -64,7 +64,7 @@ func Disable2FA(c *gin.Context) {
 	}
 	err := accounts.Disable2Fa(requesterUUID)
 	if err != nil {
-		api.RespondError(c, 500, "Failed to disable 2FA: "+err.Error())
+		api.RespondErrorInternal(c, 500, "Failed to disable 2FA", err)
 		return
 	}
 	api.RespondSuccess(c, "")

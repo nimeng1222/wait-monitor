@@ -21,7 +21,7 @@ func AddLoadNotification(c *gin.Context) {
 	}
 
 	if err := c.ShouldBindJSON(&req); err != nil {
-		api.RespondError(c, http.StatusBadRequest, err.Error())
+		api.RespondErrorInternal(c, http.StatusBadRequest, "Invalid request body", err)
 		return
 	}
 
@@ -35,7 +35,7 @@ func AddLoadNotification(c *gin.Context) {
 	}
 
 	if taskID, err := notification.AddLoadNotification(req.Clients, req.Name, req.Metric, req.Threshold, req.Ratio, req.Interval); err != nil {
-		api.RespondError(c, http.StatusInternalServerError, err.Error())
+		api.RespondErrorInternal(c, http.StatusInternalServerError, "Request failed", err)
 	} else {
 		api.RespondSuccess(c, gin.H{"task_id": taskID})
 	}
@@ -47,12 +47,12 @@ func DeleteLoadNotification(c *gin.Context) {
 		ID []uint `json:"id" binding:"required"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
-		api.RespondError(c, http.StatusBadRequest, err.Error())
+		api.RespondErrorInternal(c, http.StatusBadRequest, "Invalid request body", err)
 		return
 	}
 
 	if err := notification.DeleteLoadNotification(req.ID); err != nil {
-		api.RespondError(c, http.StatusInternalServerError, err.Error())
+		api.RespondErrorInternal(c, http.StatusInternalServerError, "Request failed", err)
 	} else {
 		api.RespondSuccess(c, nil)
 	}
@@ -85,7 +85,7 @@ func EditLoadNotification(c *gin.Context) {
 	}
 
 	if err := notification.EditLoadNotification(req.Notifications); err != nil {
-		api.RespondError(c, http.StatusInternalServerError, err.Error())
+		api.RespondErrorInternal(c, http.StatusInternalServerError, "Request failed", err)
 	} else {
 		// for _, notification := range req.Notifications {
 		// 	notification.DeleteLoadNotification([]uint{notification.Id})
@@ -97,7 +97,7 @@ func EditLoadNotification(c *gin.Context) {
 func GetAllLoadNotifications(c *gin.Context) {
 	notifications, err := notification.GetAllLoadNotifications()
 	if err != nil {
-		api.RespondError(c, http.StatusInternalServerError, err.Error())
+		api.RespondErrorInternal(c, http.StatusInternalServerError, "Request failed", err)
 		return
 	}
 

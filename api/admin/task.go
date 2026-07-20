@@ -19,14 +19,14 @@ func GetTasks(c *gin.Context) {
 		Keyword:     c.Query("keyword"),
 	})
 	if err != nil {
-		api.RespondError(c, 500, "Failed to retrieve tasks: "+err.Error())
+		api.RespondErrorInternal(c, 500, "Failed to retrieve tasks", err)
 		return
 	}
 	responseTasks := make([]gin.H, 0, len(dbTasks))
 	for _, t := range dbTasks {
 		results, err := tasks.GetTaskResultsByTaskId(t.TaskId)
 		if err != nil {
-			api.RespondError(c, 500, "Failed to retrieve task results: "+err.Error())
+			api.RespondErrorInternal(c, 500, "Failed to retrieve task results", err)
 			return
 		}
 
@@ -43,7 +43,7 @@ func GetTaskById(c *gin.Context) {
 	}
 	task, err := tasks.GetTaskByTaskId(taskId)
 	if err != nil {
-		api.RespondError(c, 500, "Failed to retrieve task: "+err.Error())
+		api.RespondErrorInternal(c, 500, "Failed to retrieve task", err)
 		return
 	}
 	if task == nil {
@@ -52,7 +52,7 @@ func GetTaskById(c *gin.Context) {
 	}
 	results, err := tasks.GetTaskResultsByTaskId(taskId)
 	if err != nil {
-		api.RespondError(c, 500, "Failed to retrieve task results: "+err.Error())
+		api.RespondErrorInternal(c, 500, "Failed to retrieve task results", err)
 		return
 	}
 	api.RespondSuccess(c, buildTaskResponse(*task, results))
@@ -66,7 +66,7 @@ func GetTasksByClientId(c *gin.Context) {
 	}
 	tasks, err := tasks.GetTasksByClientId(clientId)
 	if err != nil {
-		api.RespondError(c, 500, "Failed to retrieve tasks: "+err.Error())
+		api.RespondErrorInternal(c, 500, "Failed to retrieve tasks", err)
 		return
 	}
 	if len(tasks) == 0 {
@@ -85,7 +85,7 @@ func GetSpecificTaskResult(c *gin.Context) {
 	}
 	result, err := tasks.GetSpecificTaskResult(taskId, clientId)
 	if err != nil {
-		api.RespondError(c, 500, "Failed to retrieve task result: "+err.Error())
+		api.RespondErrorInternal(c, 500, "Failed to retrieve task result", err)
 		return
 	}
 	if result == nil {
@@ -104,7 +104,7 @@ func GetTaskResultsByTaskId(c *gin.Context) {
 	}
 	results, err := tasks.GetTaskResultsByTaskId(taskId)
 	if err != nil {
-		api.RespondError(c, 500, "Failed to retrieve task results: "+err.Error())
+		api.RespondErrorInternal(c, 500, "Failed to retrieve task results", err)
 		return
 	}
 	if len(results) == 0 {
@@ -201,7 +201,7 @@ func GetAllTaskResultByUUID(c *gin.Context) {
 	}
 	results, err := tasks.GetAllTasksResultByUUID(clientId)
 	if err != nil {
-		api.RespondError(c, 500, "Failed to retrieve tasks: "+err.Error())
+		api.RespondErrorInternal(c, 500, "Failed to retrieve tasks", err)
 		return
 	}
 	if len(results) == 0 {

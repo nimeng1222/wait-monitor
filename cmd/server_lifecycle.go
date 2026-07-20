@@ -10,6 +10,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/wait/wait/api"
 	"github.com/wait/wait/cmd/flags"
+	"github.com/wait/wait/database/accounts"
 	"github.com/wait/wait/database/auditlog"
 	"github.com/wait/wait/utils/cloudflared"
 )
@@ -44,9 +45,11 @@ func listenAndServe(r *gin.Engine, stopCtx context.Context, stop context.CancelF
 	ctx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer shutdownCancel()
 	shutdownErr := srv.Shutdown(ctx)
-	// 在 HTTP 完全停止后再关闭审计队列：in-flight 请求在优雅关闭窗口内产生的
-	// 审计条目也能被 drain 落盘（auditlog.Log 异步化后，不 Close 会丢队列残留）。
+	// 在 HTTP 完全停止后再关闭异步写入队列：in-flight 请求在优雅关闭窗口内产生的
+	// 审计条目 / session latest-online 更新也能被 drain 落库
+	// （两者异步化后，不 Close 会丢队列残留，review High）。
 	auditlog.Close()
+	accounts.CloseLatestWorker()
 	if shutdownErr != nil {
 		return fmt.Errorf("server forced to shutdown: %w", shutdownErr)
 	}

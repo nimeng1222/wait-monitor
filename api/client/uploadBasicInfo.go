@@ -81,10 +81,10 @@ func UploadBasicInfo(c *gin.Context) {
 
 	if err := clients.SaveClientInfo(cbi); err != nil {
 		if errors.Is(err, clients.ErrInvalidClientInfoInput) {
-			api.RespondError(c, http.StatusBadRequest, err.Error())
+			api.RespondErrorInternal(c, http.StatusBadRequest, "Invalid client info", err)
 			return
 		}
-		api.RespondError(c, http.StatusInternalServerError, err.Error())
+		api.RespondErrorInternal(c, http.StatusInternalServerError, "Request failed", err)
 		return
 	}
 

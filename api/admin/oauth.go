@@ -18,7 +18,7 @@ func BindingExternalAccount(c *gin.Context) {
 	session, _ := c.Cookie("session_token")
 	user, err := accounts.GetUserBySession(session)
 	if err != nil {
-		api.RespondError(c, 500, "No user found: "+err.Error())
+		api.RespondErrorInternal(c, 500, "No user found", err)
 		return
 	}
 
@@ -35,13 +35,13 @@ func UnbindExternalAccount(c *gin.Context) {
 	session, _ := c.Cookie("session_token")
 	user, err := accounts.GetUserBySession(session)
 	if err != nil {
-		api.RespondError(c, 500, "No user found: "+err.Error())
+		api.RespondErrorInternal(c, 500, "No user found", err)
 		return
 	}
 
 	err = accounts.UnbindExternalAccount(user.UUID)
 	if err != nil {
-		api.RespondError(c, 500, "Failed to unbind external account: "+err.Error())
+		api.RespondErrorInternal(c, 500, "Failed to unbind external account", err)
 		return
 	}
 
@@ -54,7 +54,7 @@ func GetOidcProvider(c *gin.Context) {
 		// 如果指定了provider，返回单个提供者的配置
 		config, err := database.GetOidcConfigByName(provider)
 		if err != nil {
-			api.RespondError(c, 404, "Provider not found: "+err.Error())
+			api.RespondErrorInternal(c, 404, "Provider not found", err)
 			return
 		}
 		api.RespondSuccess(c, config)
@@ -72,7 +72,7 @@ func GetOidcProvider(c *gin.Context) {
 func SetOidcProvider(c *gin.Context) {
 	var oidcConfig models.OidcProvider
 	if err := c.ShouldBindJSON(&oidcConfig); err != nil {
-		api.RespondError(c, 400, "Invalid configuration: "+err.Error())
+		api.RespondErrorInternal(c, 400, "Invalid configuration", err)
 		return
 	}
 	if oidcConfig.Name == "" {
@@ -86,7 +86,7 @@ func SetOidcProvider(c *gin.Context) {
 	}
 
 	if err := database.SaveOidcConfig(&oidcConfig); err != nil {
-		api.RespondError(c, 500, "Failed to save OIDC provider configuration: "+err.Error())
+		api.RespondErrorInternal(c, 500, "Failed to save OIDC provider configuration", err)
 		return
 	}
 	OAuthProvider, _ := config.GetAs[string](config.OAuthProviderKey, "github")
@@ -94,7 +94,7 @@ func SetOidcProvider(c *gin.Context) {
 	if OAuthProvider == oidcConfig.Name {
 		err := oauth.LoadProvider(oidcConfig.Name, oidcConfig.Addition)
 		if err != nil {
-			api.RespondError(c, 500, "Failed to load OIDC provider: "+err.Error())
+			api.RespondErrorInternal(c, 500, "Failed to load OIDC provider", err)
 			return
 		}
 	}

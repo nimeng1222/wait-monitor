@@ -94,7 +94,7 @@ func UploadTheme(c *gin.Context) {
 
 	tempFile, err := createUploadedThemeTempZip(data)
 	if err != nil {
-		api.RespondError(c, http.StatusInternalServerError, "保存文件失败: "+err.Error())
+		api.RespondErrorInternal(c, http.StatusInternalServerError, "保存文件失败", err)
 		return
 	}
 	defer os.Remove(tempFile)
@@ -108,6 +108,8 @@ func UploadTheme(c *gin.Context) {
 	// 解压ZIP文件并验证
 	themeInfo, err := extractAndValidateTheme(tempFile)
 	if err != nil {
+		// 主题校验错误是用户可见的业务反馈（如"主题配置文件 wait-theme.json 不存在"），
+		// 与 upload.go 的 ValidateBackupArchive 例外同类，不脱敏。
 		api.RespondError(c, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -127,7 +129,7 @@ func ListThemes(c *gin.Context) {
 
 	entries, err := os.ReadDir(dataDir)
 	if err != nil {
-		api.RespondError(c, http.StatusInternalServerError, "读取主题目录失败: "+err.Error())
+		api.RespondErrorInternal(c, http.StatusInternalServerError, "读取主题目录失败", err)
 		return
 	}
 
@@ -160,7 +162,7 @@ func DeleteTheme(c *gin.Context) {
 	}
 
 	if err := c.ShouldBindJSON(&req); err != nil {
-		api.RespondError(c, http.StatusBadRequest, "参数错误: "+err.Error())
+		api.RespondErrorInternal(c, http.StatusBadRequest, "参数错误", err)
 		return
 	}
 
@@ -179,7 +181,7 @@ func DeleteTheme(c *gin.Context) {
 
 	// 删除主题目录
 	if err := os.RemoveAll(themeDir); err != nil {
-		api.RespondError(c, http.StatusInternalServerError, "删除主题失败: "+err.Error())
+		api.RespondErrorInternal(c, http.StatusInternalServerError, "删除主题失败", err)
 		return
 	}
 
@@ -218,7 +220,7 @@ func SetTheme(c *gin.Context) {
 	}
 
 	if err := config.Set("theme", themeName); err != nil {
-		api.RespondError(c, http.StatusInternalServerError, "更新主题设置失败: "+err.Error())
+		api.RespondErrorInternal(c, http.StatusInternalServerError, "更新主题设置失败", err)
 		return
 	}
 
@@ -729,7 +731,7 @@ func UpdateTheme(c *gin.Context) {
 	}
 
 	if err := c.ShouldBindJSON(&req); err != nil {
-		api.RespondError(c, http.StatusBadRequest, "参数错误: "+err.Error())
+		api.RespondErrorInternal(c, http.StatusBadRequest, "参数错误", err)
 		return
 	}
 
@@ -745,7 +747,7 @@ func UpdateTheme(c *gin.Context) {
 	// 加载现有主题配置
 	themeInfo, err := loadThemeConfig(themeConfigPath)
 	if err != nil {
-		api.RespondError(c, http.StatusInternalServerError, "读取主题配置失败: "+err.Error())
+		api.RespondErrorInternal(c, http.StatusInternalServerError, "读取主题配置失败", err)
 		return
 	}
 
@@ -785,14 +787,14 @@ func UpdateTheme(c *gin.Context) {
 			// 相当于: DOWNLOAD_URL=$(curl -s https://api.github.com/repos/owner/repo/releases/latest | jq -r ".assets[0].browser_download_url")
 			gitHubURL, err := getGitHubReleaseDownloadURL(req.GitOwner, req.GitRepo)
 			if err != nil {
-				api.RespondError(c, http.StatusBadRequest, "从GitHub获取下载链接失败: "+err.Error())
+				api.RespondErrorInternal(c, http.StatusBadRequest, "从GitHub获取下载链接失败", err)
 				return
 			}
 
 			// 使用获取到的链接下载主题
 			themeData, err = downloadThemeFromURL(gitHubURL)
 			if err != nil {
-				api.RespondError(c, http.StatusBadRequest, "从GitHub下载主题失败: "+err.Error())
+				api.RespondErrorInternal(c, http.StatusBadRequest, "从GitHub下载主题失败", err)
 				return
 			}
 			// 保存下载链接，稍后更新到主题配置中
@@ -801,12 +803,12 @@ func UpdateTheme(c *gin.Context) {
 			// 方式2: 如果提供了新URL，尝试从新URL下载
 			resolvedURL, err := resolveThemeDownloadURL(req.URL)
 			if err != nil {
-				api.RespondError(c, http.StatusBadRequest, "从新URL下载主题失败: "+err.Error())
+				api.RespondErrorInternal(c, http.StatusBadRequest, "从新URL下载主题失败", err)
 				return
 			}
 			themeData, err = downloadThemeFromURL(resolvedURL)
 			if err != nil {
-				api.RespondError(c, http.StatusBadRequest, "从新URL下载主题失败: "+err.Error())
+				api.RespondErrorInternal(c, http.StatusBadRequest, "从新URL下载主题失败", err)
 				return
 			}
 		}
@@ -827,17 +829,17 @@ func UpdateTheme(c *gin.Context) {
 	// 临时文件名
 	tempThemeFile, err := os.CreateTemp("", "downloaded_theme-*.zip")
 	if err != nil {
-		api.RespondError(c, http.StatusInternalServerError, "创建临时文件失败: "+err.Error())
+		api.RespondErrorInternal(c, http.StatusInternalServerError, "创建临时文件失败", err)
 		return
 	}
 	tempFile := tempThemeFile.Name()
 	if _, err := tempThemeFile.Write(themeData); err != nil {
 		tempThemeFile.Close()
-		api.RespondError(c, http.StatusInternalServerError, "保存文件失败: "+err.Error())
+		api.RespondErrorInternal(c, http.StatusInternalServerError, "保存文件失败", err)
 		return
 	}
 	if err := tempThemeFile.Close(); err != nil {
-		api.RespondError(c, http.StatusInternalServerError, "保存文件失败: "+err.Error())
+		api.RespondErrorInternal(c, http.StatusInternalServerError, "保存文件失败", err)
 		return
 	}
 	defer os.Remove(tempFile)
@@ -845,6 +847,8 @@ func UpdateTheme(c *gin.Context) {
 	// 解压ZIP文件并验证
 	updatedThemeInfo, err := extractAndValidateTheme(tempFile)
 	if err != nil {
+		// 主题校验错误是用户可见的业务反馈（如"主题配置文件 wait-theme.json 不存在"），
+		// 与 upload.go 的 ValidateBackupArchive 例外同类，不脱敏。
 		api.RespondError(c, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -857,12 +861,12 @@ func UpdateTheme(c *gin.Context) {
 	// 	updatedConfigPath := filepath.Join("./data/theme", updatedThemeInfo.Short, "wait-theme.json")
 	// 	updatedConfigData, err := json.MarshalIndent(updatedThemeInfo, "", "  ")
 	// 	if err != nil {
-	// 		api.RespondError(c, http.StatusInternalServerError, "生成主题配置失败: "+err.Error())
+	// 		api.RespondErrorInternal(c, http.StatusInternalServerError, "生成主题配置失败", err)
 	// 		return
 	// 	}
 
 	// 	if err := os.WriteFile(updatedConfigPath, updatedConfigData, 0644); err != nil {
-	// 		api.RespondError(c, http.StatusInternalServerError, "更新主题配置文件失败: "+err.Error())
+	// 		api.RespondErrorInternal(c, http.StatusInternalServerError, "更新主题配置文件失败", err)
 	// 		return
 	// 	}
 	// }
@@ -929,38 +933,38 @@ func ImportTheme(c *gin.Context) {
 	}
 
 	if err := c.ShouldBindJSON(&req); err != nil {
-		api.RespondError(c, http.StatusBadRequest, "参数错误: "+err.Error())
+		api.RespondErrorInternal(c, http.StatusBadRequest, "参数错误", err)
 		return
 	}
 
 	// 解析下载链接
 	downloadURL, err := resolveThemeDownloadURL(req.URL)
 	if err != nil {
-		api.RespondError(c, http.StatusBadRequest, "下载主题失败: "+err.Error())
+		api.RespondErrorInternal(c, http.StatusBadRequest, "下载主题失败", err)
 		return
 	}
 
 	// 下载主题ZIP
 	themeData, err := downloadThemeFromURL(downloadURL)
 	if err != nil {
-		api.RespondError(c, http.StatusBadRequest, "下载主题失败: "+err.Error())
+		api.RespondErrorInternal(c, http.StatusBadRequest, "下载主题失败", err)
 		return
 	}
 
 	// 保存到临时文件
 	tempThemeFile, err := os.CreateTemp("", "import_theme-*.zip")
 	if err != nil {
-		api.RespondError(c, http.StatusInternalServerError, "创建临时文件失败: "+err.Error())
+		api.RespondErrorInternal(c, http.StatusInternalServerError, "创建临时文件失败", err)
 		return
 	}
 	tempFile := tempThemeFile.Name()
 	if _, err := tempThemeFile.Write(themeData); err != nil {
 		tempThemeFile.Close()
-		api.RespondError(c, http.StatusInternalServerError, "保存文件失败: "+err.Error())
+		api.RespondErrorInternal(c, http.StatusInternalServerError, "保存文件失败", err)
 		return
 	}
 	if err := tempThemeFile.Close(); err != nil {
-		api.RespondError(c, http.StatusInternalServerError, "保存文件失败: "+err.Error())
+		api.RespondErrorInternal(c, http.StatusInternalServerError, "保存文件失败", err)
 		return
 	}
 	defer os.Remove(tempFile)
@@ -970,6 +974,8 @@ func ImportTheme(c *gin.Context) {
 	if preview == "true" {
 		themeInfo, err := peekThemeFromZip(tempFile)
 		if err != nil {
+			// 主题校验错误是用户可见的业务反馈（如"主题配置文件 wait-theme.json 不存在"），
+			// 与 upload.go 的 ValidateBackupArchive 例外同类，不脱敏。
 			api.RespondError(c, http.StatusBadRequest, err.Error())
 			return
 		}
@@ -992,6 +998,8 @@ func ImportTheme(c *gin.Context) {
 	// 先peek一下获取short名称用于检测冲突
 	themeInfo, err := peekThemeFromZip(tempFile)
 	if err != nil {
+		// 主题校验错误是用户可见的业务反馈（如"主题配置文件 wait-theme.json 不存在"），
+		// 与 upload.go 的 ValidateBackupArchive 例外同类，不脱敏。
 		api.RespondError(c, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -1005,6 +1013,8 @@ func ImportTheme(c *gin.Context) {
 	// 解压安装
 	installedTheme, err := extractAndValidateTheme(tempFile)
 	if err != nil {
+		// 主题校验错误是用户可见的业务反馈（如"主题配置文件 wait-theme.json 不存在"），
+		// 与 upload.go 的 ValidateBackupArchive 例外同类，不脱敏。
 		api.RespondError(c, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -1028,14 +1038,14 @@ func UpdateThemeSettings(c *gin.Context) {
 
 	err := c.ShouldBindJSON(&req)
 	if err != nil {
-		api.RespondError(c, http.StatusBadRequest, "参数错误: "+err.Error())
+		api.RespondErrorInternal(c, http.StatusBadRequest, "参数错误", err)
 		return
 	}
 	db := dbcore.GetDBInstance()
 
 	data, err := json.Marshal(&req)
 	if err != nil {
-		api.RespondError(c, http.StatusInternalServerError, "生成主题配置失败: "+err.Error())
+		api.RespondErrorInternal(c, http.StatusInternalServerError, "生成主题配置失败", err)
 		return
 	}
 

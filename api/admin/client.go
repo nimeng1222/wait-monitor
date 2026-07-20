@@ -34,21 +34,21 @@ const (
 )
 
 var editableClientFields = map[string]struct{}{
-	"name":                {},
-	"remark":              {},
-	"public_remark":       {},
-	"weight":              {},
-	"price":               {},
-	"billing_cycle":       {},
-	"auto_renewal":        {},
-	"currency":            {},
-	"purchase_date":       {},
-	"expired_at":          {},
-	"group":               {},
-	"tags":                {},
-	"hidden":              {},
-	"traffic_limit":       {},
-	"traffic_limit_type":  {},
+	"name":               {},
+	"remark":             {},
+	"public_remark":      {},
+	"weight":             {},
+	"price":              {},
+	"billing_cycle":      {},
+	"auto_renewal":       {},
+	"currency":           {},
+	"purchase_date":      {},
+	"expired_at":         {},
+	"group":              {},
+	"tags":               {},
+	"hidden":             {},
+	"traffic_limit":      {},
+	"traffic_limit_type": {},
 	"traffic_reset_type": {},
 }
 
@@ -95,17 +95,17 @@ func AddClient(c *gin.Context) {
 		Name string `json:"name"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil || req.Name == "" {
-	uuid, token, err := clients.CreateClient()
-	if err != nil {
-		api.RespondError(c, http.StatusInternalServerError, err.Error())
+		uuid, token, err := clients.CreateClient()
+		if err != nil {
+			api.RespondErrorInternal(c, http.StatusInternalServerError, "Request failed", err)
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"status": "success", "uuid": uuid, "token": token})
 		return
-	}
-	c.JSON(http.StatusOK, gin.H{"status": "success", "uuid": uuid, "token": token})
-	return
 	}
 	uuid, token, err := clients.CreateClientWithName(req.Name)
 	if err != nil {
-		api.RespondError(c, http.StatusInternalServerError, err.Error())
+		api.RespondErrorInternal(c, http.StatusInternalServerError, "Request failed", err)
 		return
 	}
 	requesterUUID := api.RequesterUUIDFromContext(c)
@@ -134,7 +134,7 @@ func EditClient(c *gin.Context) {
 	var req = make(map[string]interface{})
 	uuid := c.Param("uuid")
 	if err := c.ShouldBindJSON(&req); err != nil {
-		api.RespondError(c, http.StatusBadRequest, err.Error())
+		api.RespondErrorInternal(c, http.StatusBadRequest, "Invalid request body", err)
 		return
 	}
 	if uuid == "" {
@@ -153,7 +153,7 @@ func EditClient(c *gin.Context) {
 	updates["uuid"] = uuid
 	err := clients.SaveClient(updates)
 	if err != nil {
-		api.RespondError(c, http.StatusInternalServerError, err.Error())
+		api.RespondErrorInternal(c, http.StatusInternalServerError, "Request failed", err)
 		return
 	}
 	requesterUUID := api.RequesterUUIDFromContext(c)
@@ -175,13 +175,13 @@ func RemoveClient(c *gin.Context) {
 	}
 	err := adminDeleteClient(uuid)
 	if err != nil {
-		api.RespondError(c, http.StatusInternalServerError, "Failed to delete client: "+err.Error())
+		api.RespondErrorInternal(c, http.StatusInternalServerError, "Failed to delete client", err)
 		return
 	}
 	auditlog.Log(c.ClientIP(), requesterUUID, "delete client:"+uuid, "warn")
 	c.JSON(200, gin.H{"status": "success"})
 	ws.DeleteConnectedClients(uuid)
-	ws.ClearPresence(uuid)        // 清理非 WS agent（gRPC/HTTP POST）的在线状态残留
+	ws.ClearPresence(uuid) // 清理非 WS agent（gRPC/HTTP POST）的在线状态残留
 	ws.DeleteLatestReport(uuid)
 }
 
@@ -195,7 +195,7 @@ func ForceRemoveClient(c *gin.Context) {
 
 	allowed, err := execAllowed()
 	if err != nil {
-		api.RespondError(c, 500, "Failed to read remote execution setting: "+err.Error())
+		api.RespondErrorInternal(c, 500, "Failed to read remote execution setting", err)
 		return
 	}
 	if !allowed {
@@ -208,28 +208,28 @@ func ForceRemoveClient(c *gin.Context) {
 		ConfirmPhrase string `json:"confirm_phrase"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
-		api.RespondError(c, 400, "Invalid or missing request body: "+err.Error())
+		api.RespondErrorInternal(c, 400, "Invalid or missing request body", err)
 		return
 	}
 
 	normalizedReason, err := normalizeExecReason(req.Reason)
 	if err != nil {
-		api.RespondError(c, 400, "Invalid request body: "+err.Error())
+		api.RespondErrorInternal(c, 400, "Invalid request body", err)
 		return
 	}
 	normalizedConfirmPhrase, err := normalizeExecConfirmPhrase(req.ConfirmPhrase)
 	if err != nil {
-		api.RespondError(c, 400, "Invalid request body: "+err.Error())
+		api.RespondErrorInternal(c, 400, "Invalid request body", err)
 		return
 	}
 	if err := validateExecApprovalForRisk(execRiskLevelHigh, normalizedReason, true, normalizedConfirmPhrase, 1); err != nil {
-		api.RespondError(c, 400, "Invalid request body: "+err.Error())
+		api.RespondErrorInternal(c, 400, "Invalid request body", err)
 		return
 	}
 
 	clientInfo, err := adminGetClientByUUID(uuid)
 	if err != nil {
-		api.RespondError(c, 500, "Failed to load client: "+err.Error())
+		api.RespondErrorInternal(c, 500, "Failed to load client", err)
 		return
 	}
 
@@ -252,7 +252,7 @@ func ForceRemoveClient(c *gin.Context) {
 			api.RespondError(c, 400, "Client is offline; use remove to delete the record only")
 			return
 		}
-		api.RespondError(c, 500, "Failed to create uninstall task: "+err.Error())
+		api.RespondErrorInternal(c, 500, "Failed to create uninstall task", err)
 		return
 	}
 
@@ -273,7 +273,7 @@ func usesWindowsShell(targetOS string) bool {
 
 func ClearRecord(c *gin.Context) {
 	if err := records.DeleteAll(); err != nil {
-		api.RespondError(c, http.StatusInternalServerError, "Failed to delete Record: "+err.Error())
+		api.RespondErrorInternal(c, http.StatusInternalServerError, "Failed to delete Record", err)
 		return
 	}
 	requesterUUID := api.RequesterUUIDFromContext(c)
@@ -294,7 +294,7 @@ func GetClient(c *gin.Context) {
 
 	result, err := adminGetClientByUUID(uuid)
 	if err != nil {
-		api.RespondError(c, http.StatusInternalServerError, err.Error())
+		api.RespondErrorInternal(c, http.StatusInternalServerError, "Request failed", err)
 		return
 	}
 
@@ -309,7 +309,7 @@ func ListClients(c *gin.Context) {
 
 	cls, filteredCount, totalCount, err := adminListClientBasicInfo(limit, offset, keyword)
 	if err != nil {
-		api.RespondError(c, http.StatusInternalServerError, err.Error())
+		api.RespondErrorInternal(c, http.StatusInternalServerError, "Request failed", err)
 		return
 	}
 
@@ -372,7 +372,7 @@ func GetClientToken(c *gin.Context) {
 
 	token, err := adminGetClientTokenByUUID(uuid)
 	if err != nil {
-		api.RespondError(c, http.StatusInternalServerError, err.Error())
+		api.RespondErrorInternal(c, http.StatusInternalServerError, "Request failed", err)
 		return
 	}
 

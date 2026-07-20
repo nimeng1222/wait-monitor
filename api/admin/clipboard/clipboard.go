@@ -45,7 +45,7 @@ func GetClipboard(c *gin.Context) {
 	}
 	cb, err := clipboardDB.GetClipboardByID(id)
 	if err != nil {
-		api.RespondError(c, http.StatusInternalServerError, "Failed to get clipboard: "+err.Error())
+		api.RespondErrorInternal(c, http.StatusInternalServerError, "Failed to get clipboard", err)
 		return
 	}
 	api.RespondSuccess(c, cb)
@@ -55,7 +55,7 @@ func GetClipboard(c *gin.Context) {
 func ListClipboard(c *gin.Context) {
 	list, err := clipboardDB.ListClipboard()
 	if err != nil {
-		api.RespondError(c, http.StatusInternalServerError, "Failed to list clipboard: "+err.Error())
+		api.RespondErrorInternal(c, http.StatusInternalServerError, "Failed to list clipboard", err)
 		return
 	}
 	api.RespondSuccess(c, list)
@@ -65,11 +65,11 @@ func ListClipboard(c *gin.Context) {
 func CreateClipboard(c *gin.Context) {
 	var req models.Clipboard
 	if err := c.ShouldBindJSON(&req); err != nil {
-		api.RespondError(c, http.StatusBadRequest, "Invalid request: "+err.Error())
+		api.RespondErrorInternal(c, http.StatusBadRequest, "Invalid request", err)
 		return
 	}
 	if err := clipboardDB.CreateClipboard(&req); err != nil {
-		api.RespondError(c, http.StatusInternalServerError, "Failed to create clipboard: "+err.Error())
+		api.RespondErrorInternal(c, http.StatusInternalServerError, "Failed to create clipboard", err)
 		return
 	}
 	requesterUUID := api.RequesterUUIDFromContext(c)
@@ -91,7 +91,7 @@ func UpdateClipboard(c *gin.Context) {
 	}
 	var fields map[string]interface{}
 	if err := c.ShouldBindJSON(&fields); err != nil {
-		api.RespondError(c, http.StatusBadRequest, "Invalid request: "+err.Error())
+		api.RespondErrorInternal(c, http.StatusBadRequest, "Invalid request", err)
 		return
 	}
 	updates, unsupported := filterEditableClipboardFields(fields)
@@ -104,7 +104,7 @@ func UpdateClipboard(c *gin.Context) {
 		return
 	}
 	if err := clipboardDB.UpdateClipboardFields(id, updates); err != nil {
-		api.RespondError(c, http.StatusInternalServerError, "Failed to update clipboard: "+err.Error())
+		api.RespondErrorInternal(c, http.StatusInternalServerError, "Failed to update clipboard", err)
 		return
 	}
 	requesterUUID := api.RequesterUUIDFromContext(c)
@@ -125,7 +125,7 @@ func DeleteClipboard(c *gin.Context) {
 		return
 	}
 	if err := clipboardDB.DeleteClipboard(id); err != nil {
-		api.RespondError(c, http.StatusInternalServerError, "Failed to delete clipboard: "+err.Error())
+		api.RespondErrorInternal(c, http.StatusInternalServerError, "Failed to delete clipboard", err)
 		return
 	}
 	requesterUUID := api.RequesterUUIDFromContext(c)
@@ -143,7 +143,7 @@ func BatchDeleteClipboard(c *gin.Context) {
 		IDs []int `json:"ids" binding:"required"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
-		api.RespondError(c, http.StatusBadRequest, "Invalid request: "+err.Error())
+		api.RespondErrorInternal(c, http.StatusBadRequest, "Invalid request", err)
 		return
 	}
 	if len(req.IDs) == 0 {
@@ -151,7 +151,7 @@ func BatchDeleteClipboard(c *gin.Context) {
 		return
 	}
 	if err := clipboardDB.DeleteClipboardBatch(req.IDs); err != nil {
-		api.RespondError(c, http.StatusInternalServerError, "Failed to batch delete clipboard: "+err.Error())
+		api.RespondErrorInternal(c, http.StatusInternalServerError, "Failed to batch delete clipboard", err)
 		return
 	}
 	requesterUUID := api.RequesterUUIDFromContext(c)

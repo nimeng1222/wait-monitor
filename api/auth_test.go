@@ -3,6 +3,7 @@ package api
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -190,5 +191,48 @@ func TestIdentityMiddlewareMigratesLegacyAPIKeyAndAcceptsHashedValue(t *testing.
 	second := requestOnce()
 	if second["role"] != RoleAdmin {
 		t.Fatalf("expected hashed api key auth to keep working, got %#v", second)
+	}
+}
+
+// TestValidateAPIKeyHeaderRejectsWhenStorageErrorsDuringMigration 验证 review B1
+// 的 fail-closed 修复：ValidateAPIKey 在迁移写库失败时返回 (valid=true, err)，
+// validateAPIKeyHeader 必须拒绝请求，不能按 valid 放行（构成 fail-open）。
+func TestValidateAPIKeyHeaderRejectsWhenStorageErrorsDuringMigration(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	originalValidate := validateAPIKeyFunc
+	defer func() { validateAPIKeyFunc = originalValidate }()
+
+	validateAPIKeyFunc = func(candidate string) (bool, bool, error) {
+		// 模拟迁移写库失败：ValidateAPIKey 在 config.StoreAPIKey 失败时
+		// 返回 (valid=true, migrated=false, err) —— 密码已比对成功但持久化失败。
+		return true, false, errors.New("simulated storage failure during migration")
+	}
+
+	// validateAPIKeyHeader 是被测函数（不依赖 gin context）。
+	_, ok := validateAPIKeyHeader("Bearer some-api-key-123456")
+	if ok {
+		t.Fatal("expected request to be rejected when ValidateAPIKey returns (true, err), got accepted (fail-open)")
+	}
+}
+
+// TestValidateAPIKeyHeaderAcceptsWhenNoStorageError 验证正常路径未被破坏：
+// ValidateAPIKey 返回 (valid=true, migrated=true, err=nil) 时请求放行。
+func TestValidateAPIKeyHeaderAcceptsWhenNoStorageError(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	originalValidate := validateAPIKeyFunc
+	defer func() { validateAPIKeyFunc = originalValidate }()
+
+	validateAPIKeyFunc = func(candidate string) (bool, bool, error) {
+		return true, true, nil
+	}
+
+	value, ok := validateAPIKeyHeader("Bearer some-api-key-123456")
+	if !ok {
+		t.Fatal("expected request to be accepted on clean validation")
+	}
+	if value != "some-api-key-123456" {
+		t.Fatalf("expected api key echoed back, got %q", value)
 	}
 }

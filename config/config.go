@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/sync/singleflight"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -42,6 +43,12 @@ var (
 
 	configCacheMu sync.RWMutex
 	configCache   = make(map[string]cachedConfigValue)
+
+	// configSF 防止缓存未命中时的 thundering herd（review Medium）：
+	// 5s TTL 失效瞬间，多个 goroutine 同时 miss 同一 key 会各自打一次 SQLite，
+	// 挤在单写者连接上。singleflight 按 key 合并并发 miss，同一 key 同时只有一次 DB 查询。
+	// Get 和 GetAs 共用同一 Group，保证同 key 上泛型/非泛型读也合并。
+	configSF singleflight.Group
 )
 
 func migrateInPlace() error {
@@ -146,8 +153,25 @@ func Get(key string, defaul ...any) (any, error) {
 		return cached, nil
 	}
 
-	var item ConfigItem
-	err := db.First(&item, "key = ?", key).Error
+	// singleflight 合并并发 miss：缓存失效瞬间多个 goroutine 同时 miss 同一 key，
+	// 只有一个真正打 DB，其余等结果。default 分支保持各 caller 独立（Set 幂等）。
+	result, err, _ := configSF.Do(key, func() (any, error) {
+		// 拿到锁后再次查缓存（其他 caller 可能刚写入）
+		if cached, ok := getCachedConfigValue(key); ok {
+			return cached, nil
+		}
+		var item ConfigItem
+		err := db.First(&item, "key = ?", key).Error
+		if err != nil {
+			return nil, err
+		}
+		var val any
+		if err := json.Unmarshal([]byte(item.Value), &val); err != nil {
+			return nil, err
+		}
+		setCachedConfigValue(key, val)
+		return val, nil
+	})
 	if err != nil {
 		if len(defaul) > 0 {
 			v := defaul[0]
@@ -156,13 +180,7 @@ func Get(key string, defaul ...any) (any, error) {
 		}
 		return nil, err
 	}
-
-	var val any
-	if err := json.Unmarshal([]byte(item.Value), &val); err != nil {
-		return nil, err
-	}
-	setCachedConfigValue(key, val)
-	return val, nil
+	return result, nil
 }
 
 // GetAs 获取并转换为指定类型 (泛型)，支持数值类型自动转换
@@ -178,8 +196,25 @@ func GetAs[T any](key string, defaul ...any) (T, error) {
 		}
 	}
 
-	var item ConfigItem
-	err := db.First(&item, "key = ?", key).Error
+	// singleflight 合并并发 miss：缓存失效瞬间多个 goroutine 同时 miss 同一 key，
+	// 只有一个真正打 DB。这里缓存反序列化后的 any 值（与 Get 共享同一 Group，
+	// 保证同 key 上泛型/非泛型读也合并）；类型转换在外层做，保留 invalidate 失败语义。
+	raw, err, _ := configSF.Do(key, func() (any, error) {
+		if cached, ok := getCachedConfigValue(key); ok {
+			return cached, nil
+		}
+		var item ConfigItem
+		if err := db.First(&item, "key = ?", key).Error; err != nil {
+			return nil, err
+		}
+		// 缓存通用 any 形态，让 Get 和 GetAs 共用同一份缓存项。
+		var generic any
+		if err := json.Unmarshal([]byte(item.Value), &generic); err != nil {
+			return nil, err
+		}
+		setCachedConfigValue(key, generic)
+		return generic, nil
+	})
 	if err != nil {
 		if len(defaul) > 0 {
 			// 尝试直接类型断言
@@ -198,19 +233,13 @@ func GetAs[T any](key string, defaul ...any) (T, error) {
 		return t, err
 	}
 
-	// 先尝试直接反序列化
-	if err = json.Unmarshal([]byte(item.Value), &t); err != nil {
-		// 尝试通用解析后转换
-		var generic any
-		if err := json.Unmarshal([]byte(item.Value), &generic); err != nil {
-			return t, err
-		}
-		val := reflect.ValueOf(&t).Elem()
-		if err := convertAndSet(generic, val); err != nil {
-			return t, err
-		}
+	// 缓存的是 any 形态，这里再做一次类型转换。
+	// 失败时 invalidate（与原实现语义一致：缓存值类型不匹配则清掉，下次重新加载）。
+	val := reflect.ValueOf(&t).Elem()
+	if err := convertAndSet(raw, val); err != nil {
+		invalidateConfigCacheKey(key)
+		return t, err
 	}
-	setCachedConfigValue(key, t)
 	return t, nil
 }
 

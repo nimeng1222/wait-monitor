@@ -186,7 +186,7 @@ func OnRpcRequest(c *gin.Context) {
 			return ws.CheckOriginWithCORS(r, AllowCors)
 		})
 		if err != nil {
-			api.RespondError(c, http.StatusBadRequest, "Failed to upgrade to WebSocket."+err.Error())
+			api.RespondErrorInternal(c, http.StatusBadRequest, "Failed to upgrade to WebSocket.", err)
 			return
 		}
 		// 读上限 + 读超时（review-P1 #14）：

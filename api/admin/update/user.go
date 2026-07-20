@@ -19,7 +19,7 @@ func UpdateUser(c *gin.Context) {
 		SsoType         *string `json:"sso_type"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
-		api.RespondError(c, 400, "Invalid or missing request body: "+err.Error())
+		api.RespondErrorInternal(c, 400, "Invalid or missing request body", err)
 		return
 	}
 	if req.Password == nil && req.Name == nil {
@@ -57,7 +57,7 @@ func UpdateUser(c *gin.Context) {
 		}
 	}
 	if err := accounts.UpdateUser(req.Uuid, req.Name, req.Password, req.SsoType); err != nil {
-		api.RespondError(c, 500, "Failed to update user: "+err.Error())
+		api.RespondErrorInternal(c, 500, "Failed to update user", err)
 		return
 	}
 	requesterUUID := api.RequesterUUIDFromContext(c)

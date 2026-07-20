@@ -314,7 +314,7 @@ func dispatchExecTask(req execDispatchRequest) (*execDispatchResult, error) {
 func Exec(c *gin.Context) {
 	allowed, err := execAllowed()
 	if err != nil {
-		api.RespondError(c, 500, "Failed to read remote execution setting: "+err.Error())
+		api.RespondErrorInternal(c, 500, "Failed to read remote execution setting", err)
 		return
 	}
 	if !allowed {
@@ -328,19 +328,19 @@ func Exec(c *gin.Context) {
 		Reason  string   `json:"reason"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
-		api.RespondError(c, 400, "Invalid or missing request body: "+err.Error())
+		api.RespondErrorInternal(c, 400, "Invalid or missing request body", err)
 		return
 	}
 	actionSpec, normalizedClients, err := normalizeExecRequest(req.Action, req.Clients)
 	if err != nil {
-		api.RespondError(c, 400, "Invalid request body: "+err.Error())
+		api.RespondErrorInternal(c, 400, "Invalid request body", err)
 		return
 	}
 	req.Clients = normalizedClients
 
 	normalizedReason, err := normalizeExecReason(req.Reason)
 	if err != nil {
-		api.RespondError(c, 400, "Invalid request body: "+err.Error())
+		api.RespondErrorInternal(c, 400, "Invalid request body", err)
 		return
 	}
 	req.Reason = normalizedReason
@@ -361,10 +361,10 @@ func Exec(c *gin.Context) {
 	})
 	if err != nil {
 		if errors.Is(err, errNoConnectedExecClients) {
-			api.RespondError(c, 400, err.Error())
+			api.RespondErrorInternal(c, 400, "No connected clients", err)
 			return
 		}
-		api.RespondError(c, 500, "Failed to create task: "+err.Error())
+		api.RespondErrorInternal(c, 500, "Failed to create task", err)
 		return
 	}
 

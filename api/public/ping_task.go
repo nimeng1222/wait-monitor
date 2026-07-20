@@ -19,13 +19,13 @@ type PublicPingTask struct {
 func GetPublicPingTasks(c *gin.Context) {
 	tasks, err := tasks.GetAllPingTasks()
 	if err != nil {
-		api.RespondError(c, http.StatusInternalServerError, err.Error())
+		api.RespondErrorInternal(c, http.StatusInternalServerError, "Request failed", err)
 		return
 	}
 
 	hiddenMap, err := loadHiddenClientMapForRequest(c)
 	if err != nil {
-		api.RespondError(c, http.StatusInternalServerError, "Failed to retrieve hidden client information: "+err.Error())
+		api.RespondErrorInternal(c, http.StatusInternalServerError, "Failed to retrieve hidden client information", err)
 		return
 	}
 

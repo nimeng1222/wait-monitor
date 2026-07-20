@@ -18,7 +18,7 @@ func RegisterClient(c *gin.Context) {
 	}
 	AutoDiscoveryKey, err := config.GetAs[string](config.AutoDiscoveryKeyKey, "")
 	if err != nil {
-		api.RespondError(c, 500, "Failed to get AutoDiscovery Key: "+err.Error())
+		api.RespondErrorInternal(c, 500, "Failed to get AutoDiscovery Key", err)
 		return
 	}
 	expectedAuth := "Bearer " + AutoDiscoveryKey
@@ -36,7 +36,7 @@ func RegisterClient(c *gin.Context) {
 	name = "Auto-" + name
 	uuid, token, err := clients.CreateClientWithName(name)
 	if err != nil {
-		api.RespondError(c, 500, "Failed to create client: "+err.Error())
+		api.RespondErrorInternal(c, 500, "Failed to create client", err)
 		return
 	}
 	api.RespondSuccess(c, gin.H{"uuid": uuid, "token": token})

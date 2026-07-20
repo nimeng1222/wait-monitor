@@ -11,6 +11,11 @@ func corsAllowlistRaw() string {
 	return os.Getenv("WAIT_CORS_ALLOWLIST")
 }
 
+// OriginCheckDisabled 报告是否完全跳过 WebSocket Origin 校验。
+// 设为 true 后 CheckOrigin/CheckAgentOrigin/CheckOriginWithCORS 三处都直接返回 true，
+// 失去对跨站 WebSocket 劫持（CSWSH）的防护，仅用于反代或特殊部署场景。
+// 启动时 cmd/server.go:176-177 检测到该变量为 true 会打 [DANGER] 级别告警日志
+// （并有 cmd/server_credentials_test.go 覆盖），运维务必确认部署环境可信后再启用。
 func OriginCheckDisabled() bool {
 	return strings.EqualFold(strings.TrimSpace(os.Getenv("WAIT_WS_DISABLE_ORIGIN")), "true")
 }

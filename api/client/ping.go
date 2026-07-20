@@ -36,7 +36,7 @@ func UploadPingResult(c *gin.Context) {
 	}
 	api.ApplyRequestBodyLimit(c, 1<<20)
 	if err := c.ShouldBindJSON(&req); err != nil {
-		api.RespondError(c, http.StatusBadRequest, "Invalid request: "+err.Error())
+		api.RespondErrorInternal(c, http.StatusBadRequest, "Invalid request", err)
 		return
 	}
 
@@ -47,7 +47,7 @@ func UploadPingResult(c *gin.Context) {
 		Time:   models.FromTime(req.FinishedAt),
 	}
 	if err := tasks.SavePingRecord(record); err != nil {
-		api.RespondError(c, http.StatusInternalServerError, "Failed to save ping result: "+err.Error())
+		api.RespondErrorInternal(c, http.StatusInternalServerError, "Failed to save ping result", err)
 		return
 	}
 

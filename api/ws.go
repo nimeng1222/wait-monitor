@@ -1,6 +1,7 @@
 package api
 
 import (
+	"log/slog"
 	"net/http"
 	"strings"
 	"sync"
@@ -11,6 +12,7 @@ import (
 	"github.com/wait/wait/common"
 	"github.com/wait/wait/config"
 	dbclients "github.com/wait/wait/database/clients"
+	logutil "github.com/wait/wait/utils/log"
 	"github.com/wait/wait/ws"
 )
 
@@ -95,7 +97,7 @@ func GetClients(c *gin.Context) {
 		var err error
 		hiddenMap, err = getHiddenClientUUIDMapCached()
 		if err != nil {
-			RespondError(c, http.StatusInternalServerError, "Failed to retrieve hidden client information: "+err.Error())
+			RespondErrorInternal(c, http.StatusInternalServerError, "Failed to retrieve hidden client information", err)
 			return
 		}
 	}
@@ -109,7 +111,7 @@ func GetClients(c *gin.Context) {
 	// Upgrade the HTTP connection to a WebSocket connection
 	conn, err := upgrader.Upgrade(c.Writer, c.Request, nil)
 	if err != nil {
-		RespondError(c, http.StatusBadRequest, "Failed to upgrade to WebSocket."+err.Error())
+		RespondErrorInternal(c, http.StatusBadRequest, "Failed to upgrade to WebSocket.", err)
 		return
 	}
 	defer conn.Close()
@@ -141,7 +143,11 @@ func GetClients(c *gin.Context) {
 		if !isAdmin {
 			currentHiddenMap, err = getHiddenClientUUIDMapCached()
 			if err != nil {
-				conn.WriteJSON(gin.H{"status": "error", "message": "Failed to retrieve hidden client information: " + err.Error()})
+				// review Low：err 详情落日志，WS 帧只返通用 message 避免泄露内部细节。
+				logutil.Error("WS", "failed to retrieve hidden client information",
+					slog.String("error", err.Error()),
+				)
+				conn.WriteJSON(gin.H{"status": "error", "message": "Failed to retrieve hidden client information"})
 				return
 			}
 			hiddenMap = currentHiddenMap

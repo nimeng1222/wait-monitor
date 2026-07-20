@@ -85,7 +85,7 @@ func validateSettingsUpdate(cfg map[string]interface{}) error {
 func GetSettings(c *gin.Context) {
 	cst, err := config.GetAll()
 	if err != nil {
-		api.RespondError(c, 500, "Failed to get settings: "+err.Error())
+		api.RespondErrorInternal(c, 500, "Failed to get settings", err)
 		return
 	}
 	delete(cst, config.ApiKeyHashKey)
@@ -97,7 +97,7 @@ func GetSettings(c *gin.Context) {
 func EditSettings(c *gin.Context) {
 	cfg := make(map[string]interface{})
 	if err := c.ShouldBindJSON(&cfg); err != nil {
-		api.RespondError(c, 400, "Invalid or missing request body: "+err.Error())
+		api.RespondErrorInternal(c, 400, "Invalid or missing request body", err)
 		return
 	}
 
@@ -108,18 +108,18 @@ func EditSettings(c *gin.Context) {
 			return
 		}
 		if err := config.StoreAPIKey(strings.TrimSpace(apiKey)); err != nil {
-			api.RespondError(c, 500, "Failed to update settings: "+err.Error())
+			api.RespondErrorInternal(c, 500, "Failed to update settings", err)
 			return
 		}
 		delete(cfg, config.ApiKeyKey)
 	}
 	if err := validateSettingsUpdate(cfg); err != nil {
-		api.RespondError(c, 400, "Invalid settings payload: "+err.Error())
+		api.RespondErrorInternal(c, 400, "Invalid settings payload", err)
 		return
 	}
 
 	if err := config.SetMany(cfg); err != nil {
-		api.RespondError(c, 500, "Failed to update settings: "+err.Error())
+		api.RespondErrorInternal(c, 500, "Failed to update settings", err)
 		return
 	}
 

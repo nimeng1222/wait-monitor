@@ -15,7 +15,7 @@ func GetClientRecentRecords(c *gin.Context) {
 
 	hiddenMap, err := loadHiddenClientMapForRequest(c)
 	if err != nil {
-		api.RespondError(c, 500, "Failed to retrieve hidden client information: "+err.Error())
+		api.RespondErrorInternal(c, 500, "Failed to retrieve hidden client information", err)
 		return
 	}
 	if hiddenMap[uuid] {

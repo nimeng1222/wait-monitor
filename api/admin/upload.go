@@ -80,6 +80,9 @@ func UploadBackup(c *gin.Context) {
 	tempFile.Close() // 关闭文件以便后续操作
 
 	if err := dbcore.ValidateBackupArchive(tempFilePath); err != nil {
+		// 保留原始 message：ValidateBackupArchive 返回的是用户可见的业务校验反馈
+		//（如 "missing wait.db"），用户上传不合规 zip 时需要知道具体原因，
+		// 不属于内部信息泄露范畴，不走 RespondErrorInternal 脱敏。
 		api.RespondError(c, http.StatusBadRequest, err.Error())
 		return
 	}

@@ -35,7 +35,7 @@ func TaskResult(c *gin.Context) {
 			c.JSON(http.StatusNotFound, gin.H{"status": "error", "message": "Task result record not found"})
 			return
 		}
-		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Failed to update task result: " + err.Error()})
+		api.RespondErrorInternal(c, http.StatusInternalServerError, "Failed to update task result", err)
 		return
 	}
 

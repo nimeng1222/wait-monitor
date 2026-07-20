@@ -179,3 +179,68 @@ func TestPublishEventRecoversFromSubscriberPanic(t *testing.T) {
 		t.Fatal("second subscriber was not called; panic in first subscriber may have propagated")
 	}
 }
+
+// TestGetAsConcurrentMissesCollapsedBySingleflight 验证 review C1：缓存未命中时，
+// 多个 goroutine 同时请求同一 key 应被 singleflight 合并为一次 DB 查询，
+// 而非各自打一次（thundering herd）。
+//
+// 通过 GORM query callback 计数 SELECT 次数，并发 50 goroutine 请求同一 key，
+// 断言实际 SELECT 次数远小于 goroutine 数（被 singleflight 合并）。
+func TestGetAsConcurrentMissesCollapsedBySingleflight(t *testing.T) {
+	testDB, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	if err := testDB.AutoMigrate(&ConfigItem{}); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	key := "singleflight-test-key-" + time.Now().Format("150405.000000")
+	if err := testDB.Create(&ConfigItem{Key: key, Value: `"singleflight-value"`}).Error; err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	// 用 query callback 计数针对 configs 表的 SELECT。
+	var selectCount int64
+	var countMu sync.Mutex
+	cbName := "count_selects_for_test_" + key
+	testDB.Callback().Query().Before("gorm:query").Register(cbName, func(d *gorm.DB) {
+		if d.Statement.Table == "configs" {
+			countMu.Lock()
+			selectCount++
+			countMu.Unlock()
+		}
+	})
+
+	// 把测试 db 装进全局包级变量 db（测试同包可直接访问），跑完恢复。
+	// 不走 SetDb 以避免触发 migrateInPlace 副作用。
+	savedDB := db
+	db = testDB
+	defer func() {
+		testDB.Callback().Query().Remove(cbName)
+		db = savedDB
+	}()
+	clearConfigCache()
+
+	const goroutines = 50
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	wg.Add(goroutines)
+	for i := 0; i < goroutines; i++ {
+		go func() {
+			defer wg.Done()
+			<-start
+			_, _ = GetAs[string](key, "fallback")
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	countMu.Lock()
+	got := selectCount
+	countMu.Unlock()
+	// 50 个并发 miss 应被 singleflight 合并为个位数查询。允许 <=10 容忍
+	// callback 注册时机、缓存写入与读取边界的少量重复。
+	if got > 10 {
+		t.Fatalf("expected singleflight to collapse concurrent misses to <=10 DB queries, got %d (out of %d goroutines)", got, goroutines)
+	}
+}

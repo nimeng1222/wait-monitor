@@ -168,7 +168,7 @@ func WebSocketReport(c *gin.Context) {
 	// Upgrade the HTTP connection to a WebSocket connection
 	unsafeConn, err := upgrader.Upgrade(c.Writer, c.Request, nil)
 	if err != nil {
-		api.RespondError(c, http.StatusBadRequest, "Failed to upgrade to WebSocket."+err.Error())
+		api.RespondErrorInternal(c, http.StatusBadRequest, "Failed to upgrade to WebSocket.", err)
 		return
 	}
 	conn := ws.NewSafeConn(unsafeConn)

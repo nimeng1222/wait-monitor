@@ -48,6 +48,13 @@ jobs:
   deploy-to-production:
     needs: build-binaries
     runs-on: ubuntu-latest
+    # review M5：原实现 push 到 dev 即直接部署生产、无审批、TOFU known_hosts。
+    # environment 字段会让本 job 走 GitHub environment protection（需在 repo
+    # Settings → Environments 新建 "production"，开启 required reviewers 与
+    # deployment branch policy=dev）。审批通过前不会下载二进制也不会连 SSH。
+    environment:
+      name: production
+      url: https://${{ vars.PRODUCTION_SERVER }}
     env:
       PRODUCTION_SERVER: ${{ vars.PRODUCTION_SERVER }}
     if: github.ref == 'refs/heads/dev'
@@ -63,10 +70,21 @@ jobs:
         with:
           ssh-private-key: ${{ secrets.PRODUCTION_SSH_KEY }}
 
-      - name: Add host to known hosts
+      - name: Pin production host key
+        env:
+          # 运维一次性 ssh-keyscan -H <host> 离线取得主机公钥指纹后录入为 secret，
+          # 替代原 ssh-keyscan 运行时获取（TOFU，存在 MITM 风险）。
+          PRODUCTION_HOST_KEY: ${{ secrets.PRODUCTION_HOST_KEY }}
         run: |
+          set -euo pipefail
+          if [ -z "${PRODUCTION_HOST_KEY}" ]; then
+            echo "Missing secret PRODUCTION_HOST_KEY (precomputed ssh-keyscan -H output)" >&2
+            exit 1
+          fi
           mkdir -p ~/.ssh
-          ssh-keyscan -H ${{ env.PRODUCTION_SERVER }} >> ~/.ssh/known_hosts 2>/dev/null
+          chmod 700 ~/.ssh
+          printf '%s\n' "${PRODUCTION_HOST_KEY}" >> ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
 
       - name: Deploy to production
         run: |

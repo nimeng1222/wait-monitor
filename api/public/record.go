@@ -28,7 +28,7 @@ func GetRecordsByUUID(c *gin.Context) {
 
 	hiddenMap, err := loadHiddenClientMapForRequest(c)
 	if err != nil {
-		api.RespondError(c, 500, "Failed to retrieve hidden client information: "+err.Error())
+		api.RespondErrorInternal(c, 500, "Failed to retrieve hidden client information", err)
 		return
 	}
 	if hiddenMap[uuid] {
@@ -67,7 +67,7 @@ func GetRecordsByUUID(c *gin.Context) {
 
 	clientRecords, err := records.GetRecordsByClientAndTime(uuid, time.Now().Add(-time.Duration(hoursInt)*time.Hour), time.Now())
 	if err != nil {
-		api.RespondError(c, 500, "Failed to fetch records: "+err.Error())
+		api.RespondErrorInternal(c, 500, "Failed to fetch records", err)
 		return
 	}
 
@@ -282,7 +282,7 @@ func GetPingRecords(c *gin.Context) {
 
 	hiddenMap, err := loadHiddenClientMapForRequest(c)
 	if err != nil {
-		api.RespondError(c, 500, "Failed to retrieve hidden client information: "+err.Error())
+		api.RespondErrorInternal(c, 500, "Failed to retrieve hidden client information", err)
 		return
 	}
 	if uuid != "" && hiddenMap[uuid] {
@@ -323,7 +323,7 @@ func GetPingRecords(c *gin.Context) {
 	// 查询记录，现在支持 uuid + task_id 组合查询
 	records, err = tasks.GetPingRecords(uuid, taskId, startTime, endTime)
 	if err != nil {
-		api.RespondError(c, 500, "Failed to fetch ping records: "+err.Error())
+		api.RespondErrorInternal(c, 500, "Failed to fetch ping records", err)
 		return
 	}
 
@@ -401,7 +401,7 @@ func GetPingRecords(c *gin.Context) {
 		// 获取所有 pingTasks
 		pingTasks, err := tasks.GetAllPingTasks()
 		if err != nil {
-			api.RespondError(c, 500, "Failed to fetch ping tasks: "+err.Error())
+			api.RespondErrorInternal(c, 500, "Failed to fetch ping tasks", err)
 			return
 		}
 

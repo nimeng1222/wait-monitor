@@ -21,12 +21,12 @@ func AddPingTask(c *gin.Context) {
 	}
 
 	if err := c.ShouldBindJSON(&req); err != nil {
-		api.RespondError(c, http.StatusBadRequest, err.Error())
+		api.RespondErrorInternal(c, http.StatusBadRequest, "Invalid request body", err)
 		return
 	}
 
 	if taskID, err := tasks.AddPingTask(req.Clients, req.Name, req.Target, req.TaskType, req.Interval); err != nil {
-		api.RespondError(c, http.StatusInternalServerError, err.Error())
+		api.RespondErrorInternal(c, http.StatusInternalServerError, "Request failed", err)
 	} else {
 		api.RespondSuccess(c, gin.H{"task_id": taskID})
 	}
@@ -38,12 +38,12 @@ func DeletePingTask(c *gin.Context) {
 		ID []uint `json:"id" binding:"required"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
-		api.RespondError(c, http.StatusBadRequest, err.Error())
+		api.RespondErrorInternal(c, http.StatusBadRequest, "Invalid request body", err)
 		return
 	}
 
 	if err := tasks.DeletePingTask(req.ID); err != nil {
-		api.RespondError(c, http.StatusInternalServerError, err.Error())
+		api.RespondErrorInternal(c, http.StatusInternalServerError, "Request failed", err)
 	} else {
 		api.RespondSuccess(c, nil)
 	}
@@ -61,7 +61,7 @@ func EditPingTask(c *gin.Context) {
 	}
 
 	if err := tasks.EditPingTask(req.Tasks); err != nil {
-		api.RespondError(c, http.StatusInternalServerError, err.Error())
+		api.RespondErrorInternal(c, http.StatusInternalServerError, "Request failed", err)
 	} else {
 		// for _, task := range req.Tasks {
 		// 	tasks.DeletePingRecords([]uint{task.Id})
@@ -73,7 +73,7 @@ func EditPingTask(c *gin.Context) {
 func GetAllPingTasks(c *gin.Context) {
 	tasks, err := tasks.GetAllPingTasks()
 	if err != nil {
-		api.RespondError(c, http.StatusInternalServerError, err.Error())
+		api.RespondErrorInternal(c, http.StatusInternalServerError, "Request failed", err)
 		return
 	}
 
@@ -83,7 +83,7 @@ func GetAllPingTasks(c *gin.Context) {
 func OrderPingTask(c *gin.Context) {
 	var req map[string]int
 	if err := c.ShouldBindJSON(&req); err != nil {
-		api.RespondError(c, http.StatusBadRequest, "Invalid or missing request body: "+err.Error())
+		api.RespondErrorInternal(c, http.StatusBadRequest, "Invalid or missing request body", err)
 		return
 	}
 
@@ -98,7 +98,7 @@ func OrderPingTask(c *gin.Context) {
 	}
 
 	if err := tasks.UpdatePingTaskOrder(order); err != nil {
-		api.RespondError(c, http.StatusInternalServerError, err.Error())
+		api.RespondErrorInternal(c, http.StatusInternalServerError, "Request failed", err)
 		return
 	}
 

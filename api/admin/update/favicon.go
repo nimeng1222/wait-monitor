@@ -18,16 +18,16 @@ func UploadFavicon(c *gin.Context) {
 		if strings.Contains(err.Error(), "request body too large") {
 			api.RespondError(c, http.StatusRequestEntityTooLarge, "File too large. Maximum size is 5MB")
 		} else {
-			api.RespondError(c, http.StatusBadRequest, err.Error())
+			api.RespondErrorInternal(c, http.StatusBadRequest, "Request failed", err)
 		}
 		return
 	}
 	if err := os.MkdirAll("./data", 0o700); err != nil {
-		api.RespondError(c, http.StatusInternalServerError, "Failed to prepare favicon directory: "+err.Error())
+		api.RespondErrorInternal(c, http.StatusInternalServerError, "Failed to prepare favicon directory", err)
 		return
 	}
 	if err := os.WriteFile("./data/favicon.ico", data, 0o600); err != nil {
-		api.RespondError(c, http.StatusInternalServerError, "Failed to save favicon: "+err.Error())
+		api.RespondErrorInternal(c, http.StatusInternalServerError, "Failed to save favicon", err)
 		return
 	}
 	requesterUUID := api.RequesterUUIDFromContext(c)
@@ -44,7 +44,7 @@ func DeleteFavicon(c *gin.Context) {
 		if os.IsNotExist(err) {
 			api.RespondError(c, http.StatusNotFound, "Favicon not found")
 		} else {
-			api.RespondError(c, http.StatusInternalServerError, "Failed to delete favicon: "+err.Error())
+			api.RespondErrorInternal(c, http.StatusInternalServerError, "Failed to delete favicon", err)
 		}
 		return
 	}

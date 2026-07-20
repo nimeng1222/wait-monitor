@@ -159,13 +159,13 @@ func Login(c *gin.Context) {
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 1<<20) // 1MB
 	bodyBytes, err := io.ReadAll(c.Request.Body)
 	if err != nil {
-		api.RespondError(c, http.StatusBadRequest, "Invalid request body: "+err.Error())
+		api.RespondErrorInternal(c, http.StatusBadRequest, "Invalid request body", err)
 		return
 	}
 	var data LoginRequest
 	err = json.Unmarshal(bodyBytes, &data)
 	if err != nil {
-		api.RespondError(c, http.StatusBadRequest, "Invalid request body: "+err.Error())
+		api.RespondErrorInternal(c, http.StatusBadRequest, "Invalid request body", err)
 		return
 	}
 	if data.Username == "" || data.Password == "" {
@@ -211,7 +211,7 @@ func Login(c *gin.Context) {
 	// Create session
 	session, err := accounts.CreateSession(uuid, 2592000, c.Request.UserAgent(), c.ClientIP(), "password")
 	if err != nil {
-		api.RespondError(c, http.StatusInternalServerError, "Failed to create session: "+err.Error())
+		api.RespondErrorInternal(c, http.StatusInternalServerError, "Failed to create session", err)
 		return
 	}
 	clearLoginFailures(c.ClientIP(), usernameKey)

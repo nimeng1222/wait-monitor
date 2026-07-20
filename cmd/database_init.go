@@ -3,10 +3,13 @@ package cmd
 import (
 	"fmt"
 	"log"
+	"log/slog"
 
 	"github.com/wait/wait/database/accounts"
+	"github.com/wait/wait/database/auditlog"
 	"github.com/wait/wait/database/dbcore"
 	"github.com/wait/wait/database/models"
+	logutil "github.com/wait/wait/utils/log"
 )
 
 // InitDatabase ensures the database is initialized and a default admin account
@@ -38,11 +41,17 @@ func InitDatabase() error {
 	}
 	legacyCount, err := accounts.LegacyPasswordUserCount()
 	if err != nil {
-		log.Printf("Failed to scan legacy password users: %v", err)
+		logutil.Warn("SECURITY", "failed to scan legacy password users",
+			slog.String("error", err.Error()),
+		)
 		return nil
 	}
 	if legacyCount > 0 {
-		log.Printf("Detected %d account(s) still using legacy password hash; hashes will be upgraded on successful login", legacyCount)
+		// 升级日志渠道（review M1）：与既有 [DANGER] / 安全告警风格统一，
+		// 并落审计事件，便于运维侧检索与告警。
+		msg := fmt.Sprintf("Detected %d account(s) still using legacy SHA-256 password hash; hashes will be upgraded on successful login", legacyCount)
+		logutil.Warn("SECURITY", msg)
+		auditlog.EventLog("warn", msg)
 	}
 	return nil
 }

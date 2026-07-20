@@ -16,7 +16,7 @@ func GetMessageSenderProvider(c *gin.Context) {
 		// 如果指定了provider，返回单个提供者的配置
 		config, err := database.GetMessageSenderConfigByName(provider)
 		if err != nil {
-			api.RespondError(c, 404, "Provider not found: "+err.Error())
+			api.RespondErrorInternal(c, 404, "Provider not found", err)
 			return
 		}
 		api.RespondSuccess(c, config)
@@ -34,7 +34,7 @@ func GetMessageSenderProvider(c *gin.Context) {
 func SetMessageSenderProvider(c *gin.Context) {
 	var senderConfig models.MessageSenderProvider
 	if err := c.ShouldBindJSON(&senderConfig); err != nil {
-		api.RespondError(c, 400, "Invalid configuration: "+err.Error())
+		api.RespondErrorInternal(c, 400, "Invalid configuration", err)
 		return
 	}
 	if senderConfig.Name == "" {
@@ -47,7 +47,7 @@ func SetMessageSenderProvider(c *gin.Context) {
 		return
 	}
 	if err := database.SaveMessageSenderConfig(&senderConfig); err != nil {
-		api.RespondError(c, 500, "Failed to save message sender provider configuration: "+err.Error())
+		api.RespondErrorInternal(c, 500, "Failed to save message sender provider configuration", err)
 		return
 	}
 	NotificationMethod, _ := config.GetAs[string](config.NotificationMethodKey, "none")
@@ -56,7 +56,7 @@ func SetMessageSenderProvider(c *gin.Context) {
 	if NotificationMethod == senderConfig.Name {
 		err := messageSender.LoadProvider(senderConfig.Name, senderConfig.Addition)
 		if err != nil {
-			api.RespondError(c, 500, "Failed to load message sender provider: "+err.Error())
+			api.RespondErrorInternal(c, 500, "Failed to load message sender provider", err)
 			return
 		}
 	}
