@@ -20,7 +20,7 @@ func (c *Cloudflare) GetConfiguration() factory.Configuration {
 
 func (c *Cloudflare) GetAuthorizationURL(redirectURI string) (string, string) {
 	// 生成 state
-	state := utils.GenerateRandomString(8)
+	state := utils.GenerateRandomString(32) // review-fix S-L3：原 8 字符熵偏低，提到 32
 	// 将 state 作为参数附加到回调 URL
 	sep := "?"
 	if strings.Contains(redirectURI, "?") {

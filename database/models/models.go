@@ -36,7 +36,7 @@ type Client struct {
 	ExpiredAt        LocalTime `json:"expired_at" gorm:"type:timestamp"`
 	Group            string    `json:"group" gorm:"type:varchar(100)"`
 	Tags             string    `json:"tags" gorm:"type:text"` // split by ';'
-	Hidden           bool      `json:"hidden" gorm:"default:false"`
+	Hidden           bool      `json:"hidden" gorm:"default:false;index"`
 	TrafficLimit     int64     `json:"traffic_limit" gorm:"type:bigint"`
 	TrafficLimitType string    `json:"traffic_limit_type" gorm:"type:varchar(10);default:'max'"` // 流量阈值类型：sum max min up down
 	TrafficResetType string    `json:"traffic_reset_type" gorm:"type:varchar(20);default:'none'"` // 流量重置类型：none month_start purchase_day
@@ -97,9 +97,11 @@ type Record struct {
 
 // GPURecord logs individual GPU metrics over time
 type GPURecord struct {
-	Client      string    `json:"client" gorm:"type:varchar(36);index"` // 客户端UUID
+	// client 单列索引冗余（复合索引 idx_gpu_records_client_device_time 已以 client 为前缀），
+	// device_index 单列索引无查询使用，均移除以省写 I/O（review-fix P-M3）；time 保留供时间范围删除。
+	Client      string    `json:"client" gorm:"type:varchar(36)"`       // 客户端UUID
 	Time        LocalTime `json:"time" gorm:"index"`                    // 记录时间
-	DeviceIndex int       `json:"device_index" gorm:"index"`            // GPU设备索引 (0,1,2...)
+	DeviceIndex int       `json:"device_index"`                         // GPU设备索引 (0,1,2...)
 	DeviceName  string    `json:"device_name" gorm:"type:varchar(100)"` // GPU型号
 	MemTotal    int64     `json:"mem_total" gorm:"type:bigint"`         // 显存总量(字节)
 	MemUsed     int64     `json:"mem_used" gorm:"type:bigint"`          // 显存使用(字节)

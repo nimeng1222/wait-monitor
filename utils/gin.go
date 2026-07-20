@@ -13,6 +13,13 @@ var trustForwardedSchemeHeaders = func() bool {
 	return strings.EqualFold(os.Getenv("WAIT_TRUST_PROXY_HEADERS"), "true")
 }
 
+// forceSecureCookies 允许运维在 TLS 终止型反向代理后强制所有 Cookie 带 Secure 标志
+// （review-fix S-M1）。当代理位于公网 IP 且未设 WAIT_TRUST_PROXY_HEADERS 时，GetScheme
+// 会判为 http 导致会话/CSRF Cookie 缺 Secure；此开关提供与代理拓扑无关的兜底。
+var forceSecureCookies = func() bool {
+	return strings.EqualFold(os.Getenv("WAIT_FORCE_SECURE_COOKIES"), "true")
+}
+
 func isTrustedForwardedSchemePeer(remoteAddr string) bool {
 	if trustForwardedSchemeHeaders() {
 		return true
@@ -83,7 +90,7 @@ func IsSecure(c *gin.Context) bool {
 // SetCookieSameSite 设置带有正确 Secure 和 SameSite 属性的 Cookie。
 // sameSite: http.SameSiteStrictMode, http.SameSiteLaxMode 等
 func SetCookieSameSite(c *gin.Context, name, value string, maxAge int, path, domain string, httpOnly bool, sameSite http.SameSite) {
-	secure := IsSecure(c)
+	secure := IsSecure(c) || forceSecureCookies()
 	http.SetCookie(c.Writer, &http.Cookie{
 		Name:     name,
 		Value:    value,

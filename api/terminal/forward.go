@@ -7,6 +7,10 @@ import (
 	"github.com/wait/wait/database/auditlog"
 )
 
+// terminalForwardWriteTimeout 限制终端双向转发中单次 WriteMessage 的最长阻塞时间
+// （review-fix S-H1）：卡住的对端不应让转发 goroutine 永久阻塞在写上。
+const terminalForwardWriteTimeout = 30 * time.Second
+
 func reportTerminalForwardError(errChan chan error, err error) {
 	if err == nil {
 		return
@@ -91,6 +95,7 @@ func ForwardTerminal(id string) {
 			}
 			session.RecordBrowserActivity(len(data), time.Now())
 
+			_ = agent.SetWriteDeadline(time.Now().Add(terminalForwardWriteTimeout))
 			if messageType == websocket.TextMessage {
 				if len(data) > 0 && data[0] == '{' {
 					err = agent.WriteMessage(websocket.TextMessage, data)
@@ -116,6 +121,7 @@ func ForwardTerminal(id string) {
 				return
 			}
 			session.RecordAgentActivity(len(data), time.Now())
+			_ = browser.SetWriteDeadline(time.Now().Add(terminalForwardWriteTimeout))
 			err = browser.WriteMessage(websocket.BinaryMessage, data)
 			if err != nil {
 				reportTerminalForwardError(errChan, err)

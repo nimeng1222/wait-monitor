@@ -147,6 +147,23 @@ func GetTaskResultsByTaskId(taskId string) ([]models.TaskResult, error) {
 	}
 	return results, nil
 }
+
+// GetTaskResultsByTaskIds 一次性批量取多个任务的结果并按 task_id 分组，
+// 消除 GetTasks handler 逐任务查询的 N+1（review-fix P-H2）。
+func GetTaskResultsByTaskIds(taskIds []string) (map[string][]models.TaskResult, error) {
+	grouped := make(map[string][]models.TaskResult, len(taskIds))
+	if len(taskIds) == 0 {
+		return grouped, nil
+	}
+	var results []models.TaskResult
+	if err := dbcore.GetDBInstance().Where("task_id IN ?", taskIds).Find(&results).Error; err != nil {
+		return nil, err
+	}
+	for _, r := range results {
+		grouped[r.TaskId] = append(grouped[r.TaskId], r)
+	}
+	return grouped, nil
+}
 func DeleteTaskByTaskId(taskId string) error {
 	return dbcore.GetDBInstance().Where("task_id = ?", taskId).Delete(&models.Task{}).Error
 }

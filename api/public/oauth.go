@@ -1,6 +1,7 @@
 package public
 
 import (
+	"crypto/subtle"
 	"fmt"
 	"net/http"
 	"slices"
@@ -50,8 +51,9 @@ func OAuthCallback(c *gin.Context) {
 			return
 		}
 	} else {
-		// 对于其他提供商，严格验证state匹配
-		if state == "" || state != c.Query("state") {
+		// 对于其他提供商，严格验证 state 匹配（常量时间比较，避免时序侧信道，review-fix S-M2）。
+		queryState := c.Query("state")
+		if state == "" || subtle.ConstantTimeCompare([]byte(state), []byte(queryState)) != 1 {
 			api.RespondError(c, http.StatusBadRequest, "Invalid state")
 			return
 		}

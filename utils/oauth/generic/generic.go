@@ -22,7 +22,7 @@ func (g *Generic) GetConfiguration() factory.Configuration {
 }
 
 func (g *Generic) GetAuthorizationURL(redirectURI string) (string, string) {
-	state := utils.GenerateRandomString(16)
+	state := utils.GenerateRandomString(32) // review-fix S-L3：32 字符≈190bit 熵
 
 	// 构建GitHub OAuth授权URL
 	authURL := fmt.Sprintf(

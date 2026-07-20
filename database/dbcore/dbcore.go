@@ -644,7 +644,6 @@ func initializeDatabase() (*gorm.DB, error) {
 		// scheduled.go 定期 incremental_vacuum 可以逐步回收空间。
 		// 对老库（auto_vacuum=NONE）这是 no-op，不会破坏数据。
 		db.Exec("PRAGMA auto_vacuum = INCREMENTAL;")
-		db.Exec("PRAGMA wal = ON;")
 		if err := db.Exec("PRAGMA journal_mode = WAL;").Error; err != nil {
 			log.Printf("Failed to enable WAL mode for SQLite: %v", err)
 		}
@@ -716,6 +715,10 @@ func initializeDatabase() (*gorm.DB, error) {
 	db.Exec("CREATE INDEX IF NOT EXISTS idx_ping_records_task_time ON ping_records (task_id, time)")
 	db.Exec("CREATE INDEX IF NOT EXISTS idx_ping_records_client_task_time ON ping_records (client, task_id, time)")
 	db.Exec("CREATE INDEX IF NOT EXISTS idx_gpu_records_client_device_time ON gpu_records (client, device_index, device_name, time)")
+	// 清理历史 GORM 自动创建的单列索引（P-M3 移除了对应标签，但 AutoMigrate 不会
+	// drop 已有索引）：client/device_index 单列查询均被上面的复合索引覆盖，删掉省写 I/O。
+	db.Exec("DROP INDEX IF EXISTS idx_gpu_records_client")
+	db.Exec("DROP INDEX IF EXISTS idx_gpu_records_device_index")
 	err = db.AutoMigrate(
 		&models.Session{},
 	)

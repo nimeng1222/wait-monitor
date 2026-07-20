@@ -95,16 +95,13 @@ func getRecords(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpc
 	isAdmin := meta.Permission == "admin"
 	hidden := map[string]bool{}
 	if !isAdmin {
-		cinfo, err := clients.GetAllClientBasicInfo()
+		// 仅查询 hidden 集合（SELECT uuid WHERE hidden），避免为过滤 hidden 而全表扫描（review-fix P-M2）。
+		hiddenMap, err := clients.GetHiddenClientUUIDMap()
 		if err != nil {
 			log.Printf("[jsonRpc] getRecords get client info failed: %v", err)
 			return nil, rpc.MakeError(rpc.InternalError, "Failed to get client info", nil)
 		}
-		for _, c := range cinfo {
-			if c.Hidden {
-				hidden[c.UUID] = true
-			}
-		}
+		hidden = hiddenMap
 		if params.UUID != "" && hidden[params.UUID] {
 			return nil, rpc.MakeError(rpc.InvalidParams, "UUID not found", params.UUID)
 		}

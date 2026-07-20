@@ -24,6 +24,10 @@ var (
 	// wsReadDeadline 是客户端 WebSocket 读超时：超过该时长未收到消息则视为连接死亡（audit-L5）。
 	wsReadDeadline = 60 * time.Second
 
+	// wsWriteDeadline 限制单次 WriteJSON 的最长阻塞时间（review-fix S-H1）：/api/clients 是
+	// 公开端点，慢/卡读的客户端会让 WriteJSON 永久阻塞、泄漏 goroutine 与连接。
+	wsWriteDeadline = 10 * time.Second
+
 	hiddenClientMapCacheMu        sync.RWMutex
 	hiddenClientMapCache          map[string]bool
 	hiddenClientMapCacheExpiresAt time.Time
@@ -138,6 +142,9 @@ func GetClients(c *gin.Context) {
 		// Extend the read deadline after a successful read, giving the client
 		// time to process the response and send the next request.
 		conn.SetReadDeadline(time.Now().Add(wsReadDeadline))
+		// 写超时（review-fix S-H1）：每轮写前设绝对写截止时间；慢/卡读的客户端会让
+		// 下方任一 WriteJSON 超时返回错误，从而 return 关闭连接、回收 goroutine。
+		conn.SetWriteDeadline(time.Now().Add(wsWriteDeadline))
 		message := string(data)
 		currentHiddenMap := hiddenMap
 		if !isAdmin {

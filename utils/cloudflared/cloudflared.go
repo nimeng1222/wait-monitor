@@ -118,9 +118,17 @@ func extractTarGzBinary(archivePath, filePath string) error {
 		if err != nil {
 			return err
 		}
-		if _, err := io.Copy(out, tr); err != nil {
+		// 限制解压体积，防止畸形归档的解压炸弹（review-fix S-L4）。cloudflared 二进制约 50–120MB。
+		const maxCloudflaredSize = 300 << 20 // 300MB
+		written, err := io.Copy(out, io.LimitReader(tr, maxCloudflaredSize+1))
+		if err != nil {
 			out.Close()
 			return err
+		}
+		if written > maxCloudflaredSize {
+			out.Close()
+			os.Remove(filePath)
+			return fmt.Errorf("cloudflared archive entry exceeds size limit")
 		}
 		if err := out.Close(); err != nil {
 			return err

@@ -7,11 +7,26 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 
+	"github.com/wait/wait/utils/httpguard"
 	"github.com/wait/wait/utils/messageSender/factory"
 )
+
+// allowPrivateWebhook 允许运维显式放开对内网 webhook 目标的访问（如自建 Gotify/ntfy）。
+// 默认关闭：默认阻止 SSRF（review-fix S-M7）。
+func allowPrivateWebhook() bool {
+	return strings.EqualFold(os.Getenv("WAIT_ALLOW_PRIVATE_WEBHOOK"), "true")
+}
+
+func newWebhookClient() *http.Client {
+	if allowPrivateWebhook() {
+		return &http.Client{Timeout: 30 * time.Second}
+	}
+	return httpguard.NewSafeClient(30 * time.Second)
+}
 
 type WebhookSender struct {
 	Addition
@@ -43,9 +58,8 @@ func (w *WebhookSender) SendTextMessage(message, title string) error {
 		method = "GET" // 默认使用 GET
 	}
 
-	client := &http.Client{
-		Timeout: 30 * time.Second, // 固定30秒超时
-	}
+	// 默认使用带 SSRF 防护的 client（拒绝内网地址）；可用 WAIT_ALLOW_PRIVATE_WEBHOOK=true 放开。
+	client := newWebhookClient()
 
 	var req *http.Request
 	var err error

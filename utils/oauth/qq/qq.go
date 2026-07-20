@@ -23,7 +23,7 @@ func (q *QQ) GetConfiguration() factory.Configuration {
 }
 
 func (q *QQ) GetAuthorizationURL(redirectURI string) (string, string) {
-	state := utils.GenerateRandomString(16)
+	state := utils.GenerateRandomString(32) // review-fix S-L3：32 字符≈190bit 熵
 
 	// 构建请求QQ聚合登录平台的URL
 	requestURL := fmt.Sprintf(

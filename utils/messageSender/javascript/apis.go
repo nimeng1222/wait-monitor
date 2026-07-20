@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/dop251/goja"
+	"github.com/wait/wait/utils/httpguard"
 )
 
 const maxResponseBodyBytes = 10 * 1024 * 1024 // 10 MB
@@ -70,6 +71,12 @@ func validateURL(rawURL string) error {
 func newSafeHTTPClient() *http.Client {
 	return &http.Client{
 		Timeout: 30 * time.Second,
+		Transport: &http.Transport{
+			// 连接时按已校验 IP 拨号，消除 validateURL 预检与实际连接之间的
+			// DNS-rebinding 窗口（review-fix S-M8）。
+			DialContext:       httpguard.PublicOnlyDialContext,
+			DisableKeepAlives: true,
+		},
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 10 {
 				return fmt.Errorf("too many redirects")

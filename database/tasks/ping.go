@@ -53,11 +53,21 @@ func DeletePingTask(id []uint) error {
 
 func EditPingTask(tasks []*models.PingTask) error {
 	db := dbcore.GetDBInstance()
-	for _, task := range tasks {
-		result := db.Model(&models.PingTask{}).Where("id = ?", task.Id).Updates(task)
-		if result.RowsAffected == 0 {
-			return gorm.ErrRecordNotFound
+	// 单事务批量更新：合并多次 UPDATE 为一次提交，减少 SQLite 单写者的 fsync 与锁开销，
+	// 并保证部分失败时整体回滚（review-fix P-H2）。同时补上原实现漏掉的 result.Error 检查。
+	if err := db.Transaction(func(tx *gorm.DB) error {
+		for _, task := range tasks {
+			result := tx.Model(&models.PingTask{}).Where("id = ?", task.Id).Updates(task)
+			if result.Error != nil {
+				return result.Error
+			}
+			if result.RowsAffected == 0 {
+				return gorm.ErrRecordNotFound
+			}
 		}
+		return nil
+	}); err != nil {
+		return err
 	}
 	ReloadPingSchedule()
 	return nil
@@ -73,10 +83,21 @@ func GetAllPingTasks() ([]models.PingTask, error) {
 }
 
 func GetPingTasksByClient(uuid string) []models.PingTask {
-	db := dbcore.GetDBInstance()
-	var tasks []models.PingTask
-	if err := db.Where("clients LIKE ?", `%"`+uuid+`"%`).Find(&tasks).Error; err != nil {
+	// 原实现用 `clients LIKE '%"uuid"%'` 对 JSON longtext 做无法命中索引的全表模糊匹配，
+	// 且存在 uuid 互为子串时的误匹配风险（review-fix P-M1）。ping 任务表通常很小，
+	// 改为全量加载后按 StringArray 精确成员判定，既去掉了脆弱的子串匹配，也更清晰。
+	all, err := GetAllPingTasks()
+	if err != nil {
 		return nil
+	}
+	var tasks []models.PingTask
+	for _, task := range all {
+		for _, c := range task.Clients {
+			if c == uuid {
+				tasks = append(tasks, task)
+				break
+			}
+		}
 	}
 	return tasks
 }

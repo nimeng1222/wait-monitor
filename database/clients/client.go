@@ -561,7 +561,9 @@ func ListClientBasicInfo(opts ClientListOptions) (clients []models.Client, filte
 	}
 
 	query := db.Model(&models.Client{})
-	if keyword := strings.ToLower(strings.TrimSpace(opts.Keyword)); keyword != "" {
+	keyword := strings.ToLower(strings.TrimSpace(opts.Keyword))
+	hasKeyword := keyword != ""
+	if hasKeyword {
 		likeKeyword := "%" + keyword + "%"
 		query = query.Where(
 			"LOWER(name) LIKE ? OR LOWER(uuid) LIKE ? OR LOWER(ipv4) LIKE ? OR LOWER(ipv6) LIKE ? OR LOWER(`group`) LIKE ? OR LOWER(remark) LIKE ? OR LOWER(public_remark) LIKE ?",
@@ -574,8 +576,14 @@ func ListClientBasicInfo(opts ClientListOptions) (clients []models.Client, filte
 			likeKeyword,
 		)
 	}
-	if err := query.Count(&filteredCount).Error; err != nil {
-		return nil, 0, totalCount, err
+	if hasKeyword {
+		// 仅在有关键词过滤时才单独 COUNT；无过滤时 filteredCount 等于 totalCount，
+		// 省掉一次全表 COUNT（review-fix P-M4）。
+		if err := query.Count(&filteredCount).Error; err != nil {
+			return nil, 0, totalCount, err
+		}
+	} else {
+		filteredCount = totalCount
 	}
 
 	query = query.Order("weight ASC").Order("created_at DESC").Order("uuid ASC")

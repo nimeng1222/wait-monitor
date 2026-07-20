@@ -9,6 +9,7 @@ import (
 	"github.com/wait/wait/database/dbcore"
 	"github.com/wait/wait/database/models"
 	logutil "github.com/wait/wait/utils/log"
+	"gorm.io/gorm"
 )
 
 // latest_online 历史是「每个 admin 请求同步 UpdateLatest」，挂在 IdentityMiddleware
@@ -85,17 +86,37 @@ func runLatestWorker(queue <-chan latestEntry, stop <-chan struct{}, done chan<-
 			)
 			return true
 		}
-		for _, e := range batch {
-			if err := db.Model(&models.Session{}).Where("session = ?", e.session).Updates(map[string]interface{}{
-				"latest_online":     time.Now(),
-				"latest_user_agent": e.ua,
-				"latest_ip":         e.ip,
-			}).Error; err != nil {
-				logutil.Error("AUTH", "failed to persist session latest-online update",
-					slog.String("session", e.session),
-					slog.String("error", err.Error()),
-				)
+		// 单事务批量落库：把每条 session 的 UPDATE 合并成一次提交，显著减少 SQLite
+		// 单写者的 fsync 次数（review-fix P-H2）。个别行失败不回滚整批，
+		// 保持原有 best-effort 语义；失败按批聚合记一条日志（DB 连接故障时
+		// 逐行打日志会造成一批最多 256 条的日志洪峰）。
+		now := time.Now()
+		rowFailures := 0
+		var lastRowErr error
+		if err := db.Transaction(func(tx *gorm.DB) error {
+			for _, e := range batch {
+				if err := tx.Model(&models.Session{}).Where("session = ?", e.session).Updates(map[string]interface{}{
+					"latest_online":     now,
+					"latest_user_agent": e.ua,
+					"latest_ip":         e.ip,
+				}).Error; err != nil {
+					rowFailures++
+					lastRowErr = err
+				}
 			}
+			return nil
+		}); err != nil {
+			logutil.Error("AUTH", "session latest-online batch transaction failed",
+				slog.Int("count", len(batch)),
+				slog.String("error", err.Error()),
+			)
+		}
+		if rowFailures > 0 {
+			logutil.Error("AUTH", "failed to persist some session latest-online updates",
+				slog.Int("failed", rowFailures),
+				slog.Int("batch", len(batch)),
+				slog.String("error", lastRowErr.Error()),
+			)
 		}
 		return true
 	}

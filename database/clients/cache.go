@@ -39,6 +39,9 @@ type clientCacheEntry struct {
 var (
 	clientCacheMu  sync.RWMutex
 	clientCacheVal *clientCacheEntry
+	// clientCacheFlight 串行化 miss 时的回源，避免缓存击穿（review-fix P-M5）：
+	// 并发 miss 时只让一个 goroutine 查库，其余等待后复用其结果。
+	clientCacheFlight sync.Mutex
 )
 
 // InvalidateClientCache 丢弃当前缓存，下次 GetAllClientBasicInfoCached 会重新查库。
@@ -62,8 +65,20 @@ func GetAllClientBasicInfoCached() ([]models.Client, error) {
 	}
 	clientCacheMu.RUnlock()
 
-	// 慢路径：重新查库。可能多个 goroutine 同时 miss，但 client 表查询是幂等的，
-	// 多查一次只是轻微浪费，比加锁串行化所有查询更简单且避免锁竞争。
+	// 缓存击穿防护（review-fix P-M5）：只让一个 goroutine 回源，其余在此串行等待，
+	// 拿到锁后先双检缓存（可能已被前一个 goroutine 填充），避免重复查库。
+	clientCacheFlight.Lock()
+	defer clientCacheFlight.Unlock()
+
+	clientCacheMu.RLock()
+	if clientCacheVal != nil && time.Now().Before(clientCacheVal.expiry) {
+		c, e := clientCacheVal.clients, clientCacheVal.err
+		clientCacheMu.RUnlock()
+		return c, e
+	}
+	clientCacheMu.RUnlock()
+
+	// 慢路径：重新查库。此时已持有 flight 锁，同一时刻只有一个查询在跑。
 	all, err := GetAllClientBasicInfo()
 
 	clientCacheMu.Lock()

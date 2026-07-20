@@ -194,6 +194,13 @@ func DeleteAllSessions() error {
 	return nil
 }
 
+// DeleteSessionsByUUID 删除指定用户的所有会话（review-fix S-M5）。
+// 用于改密后仅失效目标用户自己的会话，避免像 DeleteAllSessions 那样误伤其他管理员。
+func DeleteSessionsByUUID(uuid string) error {
+	db := dbcore.GetDBInstance()
+	return db.Where("uuid = ?", uuid).Delete(&models.Session{}).Error
+}
+
 // DeleteExpiredSessions 删除所有已过期的 session。
 // 历史上过期 session 只在被访问时（GetSession）才删，长期运行的实例 sessions 表
 // 会持续堆积（review-P1 #12）。由 cmd/scheduled.go 的重清理循环定期调用。

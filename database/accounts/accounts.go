@@ -238,7 +238,11 @@ func UpdateUser(uuid string, name, password, sso_type *string) error {
 		return err
 	}
 	if password != nil {
-		DeleteAllSessions()
+		// 仅失效目标用户自己的会话（review-fix S-M5）：原实现 DeleteAllSessions 会踢掉
+		// 所有用户/管理员的会话，多管理员部署下误伤他人。改密后强制该用户重新认证即可。
+		if err := DeleteSessionsByUUID(uuid); err != nil {
+			return err
+		}
 	}
 	return nil
 }

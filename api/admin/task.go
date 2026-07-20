@@ -23,14 +23,18 @@ func GetTasks(c *gin.Context) {
 		return
 	}
 	responseTasks := make([]gin.H, 0, len(dbTasks))
+	taskIds := make([]string, 0, len(dbTasks))
 	for _, t := range dbTasks {
-		results, err := tasks.GetTaskResultsByTaskId(t.TaskId)
-		if err != nil {
-			api.RespondErrorInternal(c, 500, "Failed to retrieve task results", err)
-			return
-		}
-
-		responseTasks = append(responseTasks, buildTaskResponse(t, results))
+		taskIds = append(taskIds, t.TaskId)
+	}
+	// 批量取结果并按 task_id 分组，消除 N+1（review-fix P-H2）。
+	resultsByTask, err := tasks.GetTaskResultsByTaskIds(taskIds)
+	if err != nil {
+		api.RespondErrorInternal(c, 500, "Failed to retrieve task results", err)
+		return
+	}
+	for _, t := range dbTasks {
+		responseTasks = append(responseTasks, buildTaskResponse(t, resultsByTask[t.TaskId]))
 	}
 	api.RespondSuccess(c, responseTasks)
 }

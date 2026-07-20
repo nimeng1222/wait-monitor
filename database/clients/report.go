@@ -237,9 +237,11 @@ func SaveClientReport(clientUUID string, report common.Report) (err error) {
 
 	// 保存GPU详细记录到独立表
 	currentTime := time.Now()
+	var gpuRecords []models.GPURecord
 	if report.GPU != nil && len(report.GPU.DetailedInfo) > 0 {
+		gpuRecords = make([]models.GPURecord, 0, len(report.GPU.DetailedInfo))
 		for idx, gpu := range report.GPU.DetailedInfo {
-			gpuRecord := models.GPURecord{
+			gpuRecords = append(gpuRecords, models.GPURecord{
 				Client:      clientUUID,
 				Time:        models.FromTime(currentTime),
 				DeviceIndex: idx,
@@ -248,10 +250,7 @@ func SaveClientReport(clientUUID string, report common.Report) (err error) {
 				MemUsed:     gpu.MemoryUsed,
 				Utilization: float32(gpu.Utilization),
 				Temperature: gpu.Temperature,
-			}
-			if err := db.Create(&gpuRecord).Error; err != nil {
-				return fmt.Errorf("failed to save GPU record: %v", err)
-			}
+			})
 		}
 	}
 
@@ -284,9 +283,14 @@ func SaveClientReport(clientUUID string, report common.Report) (err error) {
 		//Uptime:         report.Uptime,
 	}
 
-	// 使用事务确保 Record 和 ClientsInfo 一致性
+	// 单事务批量写入：GPU 记录用一次 CreateInBatches 而非逐条 INSERT，与 Record 一起
+	// 原子提交（review-fix P-H2），减少 SQLite 单写者的语句数与 fsync。
 	err = db.Transaction(func(tx *gorm.DB) error {
-		// 保存 Record
+		if len(gpuRecords) > 0 {
+			if err := tx.CreateInBatches(&gpuRecords, 128).Error; err != nil {
+				return fmt.Errorf("failed to save GPU records: %v", err)
+			}
+		}
 		if err := tx.Create(&Record).Error; err != nil {
 			return fmt.Errorf("failed to save Record: %v", err)
 		}

@@ -25,7 +25,7 @@ func (g *Github) GetConfiguration() factory.Configuration {
 }
 
 func (g *Github) GetAuthorizationURL(_ string) (string, string) {
-	state := utils.GenerateRandomString(16)
+	state := utils.GenerateRandomString(32) // review-fix S-L3：32 字符≈190bit 熵
 
 	// 构建GitHub OAuth授权URL
 	authURL := fmt.Sprintf(
