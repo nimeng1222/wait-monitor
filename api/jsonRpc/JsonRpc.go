@@ -246,7 +246,8 @@ func OnRpcRequest(c *gin.Context) {
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 1<<20) // 1MB
 	body, err := io.ReadAll(c.Request.Body)
 	if err != nil {
-		c.JSON(http.StatusBadRequest, rpc.ErrorResponse(nil, rpc.ParseError, "read body error", err.Error()))
+		log.Printf("[jsonRpc] read rpc2 body failed: %v", err)
+		c.JSON(http.StatusBadRequest, rpc.ErrorResponse(nil, rpc.ParseError, "read body error", nil))
 		return
 	}
 	requests, jerr := rpc.ParseRequests(body)

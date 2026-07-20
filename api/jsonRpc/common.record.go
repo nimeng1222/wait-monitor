@@ -3,6 +3,7 @@ package jsonRpc
 import (
 	"context"
 	"fmt"
+	"log"
 	"math"
 	"sort"
 	"time"
@@ -96,7 +97,8 @@ func getRecords(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpc
 	if !isAdmin {
 		cinfo, err := clients.GetAllClientBasicInfo()
 		if err != nil {
-			return nil, rpc.MakeError(rpc.InternalError, "Failed to get client info", err.Error())
+			log.Printf("[jsonRpc] getRecords get client info failed: %v", err)
+			return nil, rpc.MakeError(rpc.InternalError, "Failed to get client info", nil)
 		}
 		for _, c := range cinfo {
 			if c.Hidden {
@@ -113,7 +115,8 @@ func getRecords(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpc
 		// fetch load records
 		recs, err := getLoadRecordsCombined(params.UUID, startTime, endTime, maxCount)
 		if err != nil {
-			return nil, rpc.MakeError(rpc.InternalError, "Failed to fetch records", err.Error())
+			log.Printf("[jsonRpc] fetch records failed: %v", err)
+			return nil, rpc.MakeError(rpc.InternalError, "Failed to fetch records", nil)
 		}
 		// hidden filter on non-admin
 		if !isAdmin {
@@ -212,7 +215,8 @@ func getRecords(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpc
 		}
 		recs, err := tasks.GetPingRecords(params.UUID, taskId, startTime, endTime)
 		if err != nil {
-			return nil, rpc.MakeError(rpc.InternalError, "Failed to fetch ping records", err.Error())
+			log.Printf("[jsonRpc] fetch ping records failed: %v", err)
+			return nil, rpc.MakeError(rpc.InternalError, "Failed to fetch ping records", nil)
 		}
 		// hidden filter
 		if !isAdmin {
@@ -312,7 +316,8 @@ func getRecords(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpc
 		// tasks summary (always included for ping type; do not expose target field)
 		pingTasks, err := tasks.GetAllPingTasks()
 		if err != nil {
-			return nil, rpc.MakeError(rpc.InternalError, "Failed to fetch ping tasks", err.Error())
+			log.Printf("[jsonRpc] fetch ping tasks failed: %v", err)
+			return nil, rpc.MakeError(rpc.InternalError, "Failed to fetch ping tasks", nil)
 		}
 		toList := make([]map[string]any, 0, len(pingTasks))
 		for _, t := range pingTasks {

@@ -3,6 +3,7 @@ package jsonRpc
 import (
 	"context"
 	"fmt"
+	"log"
 	"math"
 	"sort"
 	"strings"
@@ -648,7 +649,8 @@ func getNodes(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcEr
 func getPublicInfo(_ context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
 	info, err := database.GetPublicInfo()
 	if err != nil {
-		return nil, rpc.MakeError(rpc.InternalError, "Failed to get public info", err.Error())
+		log.Printf("[jsonRpc] getPublicInfo failed: %v", err)
+		return nil, rpc.MakeError(rpc.InternalError, "Failed to get public info", nil)
 	}
 	return info, nil
 }
@@ -895,7 +897,8 @@ func getNodeRecentStatus(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rp
 		var err error
 		hiddenMap, err = loadHiddenClientUUIDMap()
 		if err != nil {
-			return nil, rpc.MakeError(rpc.InternalError, "Failed to get hidden client info", err.Error())
+			log.Printf("[jsonRpc] getHiddenClientInfo failed: %v", err)
+			return nil, rpc.MakeError(rpc.InternalError, "Failed to get hidden client info", nil)
 		}
 
 		if hiddenMap[params.UUID] {
