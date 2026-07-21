@@ -334,8 +334,19 @@ func buildContextMeta(c *gin.Context, permissionGroup string) *rpc.ContextMeta {
 			meta.UserUUID = user.UUID
 		}
 	} else if permissionGroup == "admin" {
-		if _, ok := c.Get("api_key"); ok {
-			meta.UserUUID = apiKeyAdminUUID
+		if apiKeyValue, ok := c.Get("api_key"); ok {
+			// 优先用 IdentityMiddleware 派生的稳定审计 UUID（review-2026-07-21 N4）；
+			// 中间件未设置 uuid 的边缘场景直接从 ctx 中的 key 重新派生，不再用共享零 UUID。
+			if uuidFromCtx, exists := c.Get("uuid"); exists {
+				if uuidStr, ok := uuidFromCtx.(string); ok && uuidStr != "" {
+					meta.UserUUID = uuidStr
+				}
+			}
+			if meta.UserUUID == "" {
+				if keyStr, ok := apiKeyValue.(string); ok && keyStr != "" {
+					meta.UserUUID = api.DeriveAPIKeyAuditUUID(keyStr)
+				}
+			}
 		}
 	}
 	meta.RemoteIP = c.ClientIP()

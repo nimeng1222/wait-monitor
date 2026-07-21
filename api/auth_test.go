@@ -236,3 +236,35 @@ func TestValidateAPIKeyHeaderAcceptsWhenNoStorageError(t *testing.T) {
 		t.Fatalf("expected api key echoed back, got %q", value)
 	}
 }
+
+// TestDeriveAPIKeyAuditUUID 验证 API Key 审计 UUID 派生（review-2026-07-21 N4）
+func TestDeriveAPIKeyAuditUUID(t *testing.T) {
+	// 同一 key 应派生相同 UUID（稳定性）
+	uuid1 := DeriveAPIKeyAuditUUID("my-secret-api-key-12345")
+	uuid2 := DeriveAPIKeyAuditUUID("my-secret-api-key-12345")
+	if uuid1 != uuid2 {
+		t.Fatalf("same api key should derive same uuid: %q vs %q", uuid1, uuid2)
+	}
+
+	// 不同 key 应派生不同 UUID（可区分）
+	uuid3 := DeriveAPIKeyAuditUUID("another-api-key-67890")
+	if uuid1 == uuid3 {
+		t.Fatal("different api keys should derive different uuids")
+	}
+
+	// UUID 应符合格式（8-4-4-4-12）
+	if len(uuid1) != 36 || uuid1[8] != '-' || uuid1[13] != '-' || uuid1[18] != '-' || uuid1[23] != '-' {
+		t.Fatalf("derived uuid %q does not match UUID format", uuid1)
+	}
+
+	// 不应是旧的共享零 UUID
+	if uuid1 == "00000000-0000-0000-0000-000000000000" {
+		t.Fatal("derived uuid should not be the legacy shared zero uuid")
+	}
+
+	// 空格应被归一化（trim）
+	uuid4 := DeriveAPIKeyAuditUUID("  my-secret-api-key-12345  ")
+	if uuid4 != uuid1 {
+		t.Fatalf("whitespace-padded key should derive same uuid after trim")
+	}
+}

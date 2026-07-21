@@ -25,6 +25,24 @@ var terminalAccessAllowed = func() (bool, error) {
 	return config.GetAs[bool](config.AllowTerminalAccessKey, false)
 }
 
+// terminalWriteDeadline 是浏览器侧 WS 写超时（review-2026-07-21 N6）。
+// 初始握手后的窗口提示消息若卡在对端，会阻塞 session 创建流程。
+const terminalWriteDeadline = 10 * time.Second
+
+// safeWriteMessage 带写超时的 WriteMessage，写失败仅记日志不返回错误
+// （这些是初始化阶段的提示消息，失败不应中断主流程）。
+func safeWriteMessage(conn *websocket.Conn, messageType int, data []byte) {
+	if conn == nil {
+		return
+	}
+	_ = conn.SetWriteDeadline(time.Now().Add(terminalWriteDeadline))
+	if err := conn.WriteMessage(messageType, data); err != nil {
+		logutil.Warn("TERMINAL", "write message failed",
+			slog.String("error", err.Error()),
+		)
+	}
+}
+
 func RequestTerminal(c *gin.Context) {
 	allowed, err := terminalAccessAllowed()
 	if err != nil {
@@ -94,7 +112,7 @@ func RequestTerminal(c *gin.Context) {
 			reason = "global_session_limit_reached"
 		}
 		auditlog.Log(c.ClientIP(), userUUID, buildTerminalRejectedAuditMessage(uuid, reason), "terminal")
-		conn.WriteMessage(websocket.TextMessage, []byte("Terminal session limit reached\n"))
+		safeWriteMessage(conn, websocket.TextMessage, []byte("Terminal session limit reached\n"))
 		conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(terminalCloseCodeSessionLimit, reason), time.Now().Add(time.Second))
 		conn.Close()
 		return
@@ -117,7 +135,7 @@ func RequestTerminal(c *gin.Context) {
 	clientConn, _ := ws.GetConnectedClient(uuid)
 	if clientConn == nil {
 		auditlog.Log(c.ClientIP(), userUUID, buildTerminalRejectedAuditMessage(uuid, "client_offline"), "terminal")
-		conn.WriteMessage(websocket.TextMessage, []byte("Client offline!\n被控端离线!\n"))
+		safeWriteMessage(conn, websocket.TextMessage, []byte("Client offline!\n被控端离线!\n"))
 		conn.Close()
 		DeleteTerminalSession(id)
 		return
@@ -132,7 +150,7 @@ func RequestTerminal(c *gin.Context) {
 		DeleteTerminalSession(id)
 		return
 	}
-	conn.WriteMessage(1, []byte("等待被控端连接 waiting for agent...\n"))
+	safeWriteMessage(conn, 1, []byte("等待被控端连接 waiting for agent...\n"))
 	time.AfterFunc(terminalAgentConnectTimeout, func() {
 		current, exists := LoadTerminalSession(id)
 		if !exists || current != session || session.AgentConn() != nil {
@@ -145,7 +163,7 @@ func RequestTerminal(c *gin.Context) {
 		browser, _ := session.SnapshotConns()
 		if browser != nil {
 			browser.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(terminalCloseCodeConnectTimeout, "agent connect timeout"), time.Now().Add(time.Second))
-			browser.WriteMessage(1, []byte("被控端连接超时 timeout\n"))
+			safeWriteMessage(browser, 1, []byte("被控端连接超时 timeout\n"))
 			browser.Close()
 		}
 		conn.Close()

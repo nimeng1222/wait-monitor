@@ -99,8 +99,6 @@ func snapshotAux() (hidden map[string]bool, clients_ map[string]models.Client, p
 	return hidden, clients_, pingTasks, refreshErr
 }
 
-const apiKeyAdminUUID = "00000000-0000-0000-0000-000000000000"
-
 var (
 	resolveClientUUIDByToken = clients.GetClientUUIDByToken
 	loadHiddenClientUUIDMap  = clients.GetHiddenClientUUIDMap
@@ -834,9 +832,6 @@ func getMe(ctx context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) 
 			resp.SSOType = "api_key"
 			resp.Username = "api_key"
 			resp.UUID = meta.UserUUID
-			if resp.UUID == "" {
-				resp.UUID = apiKeyAdminUUID
-			}
 			return resp, nil
 		}
 		resp.TwoFAEnabled = meta.User.TwoFactor != ""

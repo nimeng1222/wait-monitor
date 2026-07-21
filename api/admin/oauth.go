@@ -22,7 +22,14 @@ func BindingExternalAccount(c *gin.Context) {
 		return
 	}
 
-	utils.SetCookieSameSite(c, "binding_external_account", user.UUID, 3600, "/", "", true, http.SameSiteLaxMode)
+	// 服务端暂存 user.UUID，Cookie 只存随机引用 token（review-2026-07-21 N7）。
+	// 原实现把 user.UUID 直接放 Cookie（未签名），子域可伪造；改为服务端存储更安全。
+	bindingToken, err := accounts.StorePendingBinding(user.UUID)
+	if err != nil {
+		api.RespondErrorInternal(c, 500, "Failed to initiate binding", err)
+		return
+	}
+	utils.SetCookieSameSite(c, "binding_external_account", bindingToken, 3600, "/", "", true, http.SameSiteLaxMode)
 
 	// POST 请求返回 JSON，由前端执行跳转；兼容 GET 请求直接重定向
 	if c.Request.Method == http.MethodPost {

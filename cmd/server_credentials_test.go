@@ -206,6 +206,16 @@ func TestServerCSPDoesNotAllowHTTPImages(t *testing.T) {
 	}
 }
 
+func TestServerCSPImagesAreSelfHostedOnly(t *testing.T) {
+	// OS 图标已自托管（review-2026-07-21 F2），img-src 不应再放行任意外链 https 图片。
+	if strings.Contains(defaultContentSecurityPolicy, "img-src 'self' data: blob: https:") {
+		t.Fatalf("expected CSP img-src to exclude arbitrary https scheme, got %s", defaultContentSecurityPolicy)
+	}
+	if !strings.Contains(defaultContentSecurityPolicy, "img-src 'self' data: blob:;") {
+		t.Fatalf("expected CSP img-src to allow self/data/blob only, got %s", defaultContentSecurityPolicy)
+	}
+}
+
 func TestServerCSPDoesNotAllowArbitraryHTTPConnectTargets(t *testing.T) {
 	if strings.Contains(defaultContentSecurityPolicy, "connect-src 'self' ws: wss: https: http:") {
 		t.Fatalf("expected CSP connect-src to exclude arbitrary http/https schemes, got %s", defaultContentSecurityPolicy)

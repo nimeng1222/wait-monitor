@@ -2,6 +2,7 @@ package api
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"crypto/subtle"
 	"database/sql"
 	"encoding/json"
@@ -57,10 +58,14 @@ func IdentityMiddleware() gin.HandlerFunc {
 		// 1. API Key 认证
 		apiKeyHeader := c.GetHeader("Authorization")
 		if apiKeyValue, ok := validateAPIKeyHeader(apiKeyHeader); ok {
+			// 基于已验证 API Key 的 SHA-256 派生稳定审计 UUID（review-2026-07-21 N4）。
+			// 这样审计日志能区分 API Key 请求与用户会话请求；未来多 key 场景也能区分不同 key。
+			// 不暴露原始 key，仅用哈希前 16 字节格式化为 UUID。
+			apiKeyUUID := DeriveAPIKeyAuditUUID(apiKeyValue)
 			c.Set("role", RoleAdmin)
 			c.Set("api_key", apiKeyValue)
-			c.Set("uuid", "00000000-0000-0000-0000-000000000000") // API Key
-			auditlog.Log(c.ClientIP(), "00000000-0000-0000-0000-000000000000", fmt.Sprintf("authenticated via api key: %s %s", c.Request.Method, c.Request.URL.Path), "auth")
+			c.Set("uuid", apiKeyUUID)
+			auditlog.Log(c.ClientIP(), apiKeyUUID, fmt.Sprintf("authenticated via api key: %s %s", c.Request.Method, c.Request.URL.Path), "auth")
 			c.Next()
 			return
 		}
@@ -316,4 +321,17 @@ func validateAPIKeyHeader(header string) (string, bool) {
 func isApiKeyValid(apiKey string) bool {
 	_, ok := validateAPIKeyHeader(apiKey)
 	return ok
+}
+
+// DeriveAPIKeyAuditUUID 基于已验证的 API Key 派生稳定的审计 UUID（review-2026-07-21 N4）。
+// 用 SHA-256 的前 16 字节按 UUID 格式组装，使审计日志可区分不同 API Key 的请求，
+// 且不暴露原始 key。同一 key 的所有请求获得相同 UUID（可追溯）。
+func DeriveAPIKeyAuditUUID(rawAPIKey string) string {
+	sum := sha256.Sum256([]byte(strings.TrimSpace(rawAPIKey)))
+	// 取前 16 字节，按 8-4-4-4-12 格式组装 UUID v4 风格字符串
+	b := sum[:16]
+	// 设置 version 和 variant 位使其看起来像 UUID v4（仅美观，不用于密码学）
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }

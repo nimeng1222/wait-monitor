@@ -12,7 +12,9 @@ import (
 )
 
 const (
-	defaultContentSecurityPolicy = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'self' ws: wss:; object-src 'none'; base-uri 'self'; frame-ancestors 'self'"
+	// img-src 不含裸 https:（review-2026-07-21 F2）：OS 图标已自托管，前端无外链图片，
+	// 收紧为仅同源 + data:/blob:（内联图、本地预览）。
+	defaultContentSecurityPolicy = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ws: wss:; object-src 'none'; base-uri 'self'; frame-ancestors 'self'"
 )
 
 // DynamicCORSMiddleware returns a gin middleware that conditionally applies CORS

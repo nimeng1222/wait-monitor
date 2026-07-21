@@ -22,6 +22,13 @@ func daysInYear(t time.Time) float64 {
 
 // AddSubscription 新增订阅
 func AddSubscription(c *gin.Context) {
+	// 写前校验 requesterUUID（review-2026-07-21 N3）：避免操作生效后才发现未授权、跳过审计日志
+	requesterUUID := api.RequesterUUIDFromContext(c)
+	if requesterUUID == "" {
+		api.RespondError(c, http.StatusUnauthorized, "Unauthorized")
+		return
+	}
+
 	var req models.Subscription
 	if err := c.ShouldBindJSON(&req); err != nil {
 		api.RespondErrorInternal(c, http.StatusBadRequest, "请求参数无效", err)
@@ -38,11 +45,6 @@ func AddSubscription(c *gin.Context) {
 		return
 	}
 
-	requesterUUID := api.RequesterUUIDFromContext(c)
-	if requesterUUID == "" {
-		api.RespondError(c, http.StatusUnauthorized, "Unauthorized")
-		return
-	}
 	auditlog.Log(c.ClientIP(), requesterUUID, "create subscription:"+req.SubscriptionName, "info")
 	api.RespondSuccess(c, gin.H{"id": id})
 }
@@ -59,6 +61,13 @@ func ListSubscriptions(c *gin.Context) {
 
 // EditSubscription 编辑订阅
 func EditSubscription(c *gin.Context) {
+	// 写前校验 requesterUUID（review-2026-07-21 N3）
+	requesterUUID := api.RequesterUUIDFromContext(c)
+	if requesterUUID == "" {
+		api.RespondError(c, http.StatusUnauthorized, "Unauthorized")
+		return
+	}
+
 	idStr := c.Param("id")
 	id, err := strconv.ParseUint(idStr, 10, 64)
 	if err != nil || id == 0 {
@@ -66,32 +75,31 @@ func EditSubscription(c *gin.Context) {
 		return
 	}
 
-	var updates map[string]interface{}
-	if err := c.ShouldBindJSON(&updates); err != nil {
+	// 使用字段白名单绑定（review-2026-07-21 N5）：防止 mass assignment
+	var input subscriptions.SubscriptionUpdateInput
+	if err := c.ShouldBindJSON(&input); err != nil {
 		api.RespondErrorInternal(c, http.StatusBadRequest, "请求参数无效", err)
 		return
 	}
 
-	// 清理掉不应该通过此接口更新的字段
-	delete(updates, "id")
-	delete(updates, "created_at")
-
-	if err := subscriptions.UpdateSubscription(uint(id), updates); err != nil {
+	if err := subscriptions.UpdateSubscriptionFields(uint(id), input); err != nil {
 		api.RespondErrorInternal(c, http.StatusInternalServerError, "更新订阅失败", err)
 		return
 	}
 
-	requesterUUID := api.RequesterUUIDFromContext(c)
-	if requesterUUID == "" {
-		api.RespondError(c, http.StatusUnauthorized, "Unauthorized")
-		return
-	}
 	auditlog.Log(c.ClientIP(), requesterUUID, "edit subscription id:"+idStr, "info")
 	api.RespondSuccess(c, nil)
 }
 
 // RemoveSubscription 删除订阅
 func RemoveSubscription(c *gin.Context) {
+	// 写前校验 requesterUUID（review-2026-07-21 N3）
+	requesterUUID := api.RequesterUUIDFromContext(c)
+	if requesterUUID == "" {
+		api.RespondError(c, http.StatusUnauthorized, "Unauthorized")
+		return
+	}
+
 	idStr := c.Param("id")
 	id, err := strconv.ParseUint(idStr, 10, 64)
 	if err != nil || id == 0 {
@@ -104,11 +112,6 @@ func RemoveSubscription(c *gin.Context) {
 		return
 	}
 
-	requesterUUID := api.RequesterUUIDFromContext(c)
-	if requesterUUID == "" {
-		api.RespondError(c, http.StatusUnauthorized, "Unauthorized")
-		return
-	}
 	auditlog.Log(c.ClientIP(), requesterUUID, "delete subscription id:"+idStr, "warn")
 	api.RespondSuccess(c, nil)
 }

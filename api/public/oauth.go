@@ -76,8 +76,10 @@ func OAuthCallback(c *gin.Context) {
 
 	// 如果cookie中有binding_external_account，说明是绑定外部账号
 	// 否则是登录
-	uuid, _ := c.Cookie("binding_external_account")
+	// Cookie 存的是服务端引用 token，需取出对应 user.UUID（review-2026-07-21 N7）
+	bindingToken, _ := c.Cookie("binding_external_account")
 	utils.SetCookieSameSite(c, "binding_external_account", "", -1, "/", "", true, http.SameSiteStrictMode)
+	uuid := accounts.ConsumePendingBinding(bindingToken)
 	if uuid != "" {
 		// 绑定外部账号
 		session, _ := c.Cookie("session_token")

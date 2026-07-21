@@ -8,15 +8,17 @@ import (
 	"testing"
 	"time"
 
+	"github.com/wait/wait/api"
 	"github.com/wait/wait/common"
 	"github.com/wait/wait/database/models"
 	"github.com/wait/wait/utils/rpc"
 )
 
 func TestGetMeHandlesAPIKeyAdminWithoutUser(t *testing.T) {
+	apiKeyUUID := api.DeriveAPIKeyAuditUUID("test-api-key")
 	resp, jerr := getMe(rpc.NewContextWithMeta(context.Background(), &rpc.ContextMeta{
 		Permission: "admin",
-		UserUUID:   apiKeyAdminUUID,
+		UserUUID:   apiKeyUUID,
 	}), nil)
 	if jerr != nil {
 		t.Fatalf("expected getMe to succeed for API-key admin, got error: %v", jerr)
@@ -29,8 +31,8 @@ func TestGetMeHandlesAPIKeyAdminWithoutUser(t *testing.T) {
 	if username, ok := payload["username"].(string); !ok || username != "api_key" {
 		t.Fatalf("expected api_key username, got %#v", payload["username"])
 	}
-	if uuid, ok := payload["uuid"].(string); !ok || uuid != apiKeyAdminUUID {
-		t.Fatalf("expected api key admin uuid %q, got %#v", apiKeyAdminUUID, payload["uuid"])
+	if uuid, ok := payload["uuid"].(string); !ok || uuid != apiKeyUUID {
+		t.Fatalf("expected api key admin uuid %q, got %#v", apiKeyUUID, payload["uuid"])
 	}
 }
 

@@ -2,7 +2,6 @@ package subscriptions
 
 import (
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/wait/wait/database/dbcore"
@@ -49,42 +48,71 @@ func GetAllSubscriptions() ([]models.Subscription, error) {
 	return subs, nil
 }
 
-// UpdateSubscription 更新订阅信息
-func UpdateSubscription(id uint, updates map[string]interface{}) error {
+// SubscriptionUpdateInput 定义允许通过 EditSubscription 接口更新的字段白名单。
+// 防止 mass assignment 风险（review-2026-07-21 N5）：未来给 Subscription 加列时
+// 不会自动暴露给此接口。
+type SubscriptionUpdateInput struct {
+	SubscriptionName *string    `json:"subscription_name,omitempty"`
+	PlanName         *string    `json:"plan_name,omitempty"`
+	Price            *float64   `json:"price,omitempty"`
+	BillingCycle     *int       `json:"billing_cycle,omitempty"`
+	Currency         *string    `json:"currency,omitempty"`
+	AutoRenewal      *bool      `json:"auto_renewal,omitempty"`
+	NextRenewalAt    *time.Time `json:"next_renewal_at,omitempty"`
+}
+
+// ToMap 转为 GORM Updates 可用的 map，仅包含显式设置的字段。
+func (u *SubscriptionUpdateInput) ToMap() map[string]interface{} {
+	updates := map[string]interface{}{}
+	if u.SubscriptionName != nil {
+		updates["subscription_name"] = *u.SubscriptionName
+	}
+	if u.PlanName != nil {
+		updates["plan_name"] = *u.PlanName
+	}
+	if u.Price != nil {
+		updates["price"] = *u.Price
+	}
+	if u.BillingCycle != nil {
+		updates["billing_cycle"] = *u.BillingCycle
+	}
+	if u.Currency != nil {
+		updates["currency"] = *u.Currency
+	}
+	if u.AutoRenewal != nil {
+		updates["auto_renewal"] = *u.AutoRenewal
+	}
+	if u.NextRenewalAt != nil {
+		updates["next_renewal_at"] = models.FromTime(*u.NextRenewalAt)
+	}
+	return updates
+}
+
+// UpdateSubscriptionFields 使用字段白名单更新订阅（推荐用法，替代 UpdateSubscription）。
+func UpdateSubscriptionFields(id uint, input SubscriptionUpdateInput) error {
 	db := dbcore.GetDBInstance()
 	// 验证 id 存在
 	if _, err := GetSubscriptionByID(id); err != nil {
 		return err
 	}
 
-	if _, exists := updates["auto_renewal"]; exists && !db.Migrator().HasColumn(&models.Subscription{}, "auto_renewal") {
-		updates = sanitizeLegacyUpdates(updates)
+	updates := input.ToMap()
+	if len(updates) == 0 {
+		return nil // 无字段需要更新
 	}
 
 	updates["updated_at"] = models.FromTime(time.Now())
-	err := db.Model(&models.Subscription{}).Where("id = ?", id).Updates(updates).Error
-	if err != nil {
-		if strings.Contains(err.Error(), "no such column: auto_renewal") {
-			updates = sanitizeLegacyUpdates(updates)
-			if len(updates) == 1 {
-				return nil
-			}
-			return db.Model(&models.Subscription{}).Where("id = ?", id).Updates(updates).Error
-		}
-		return err
-	}
-	return nil
-}
 
-func sanitizeLegacyUpdates(updates map[string]interface{}) map[string]interface{} {
-	next := make(map[string]interface{}, len(updates))
-	for k, v := range updates {
-		if k == "auto_renewal" {
-			continue
-		}
-		next[k] = v
+	// 旧库兼容：若 auto_renewal 列不存在则移除
+	if _, exists := updates["auto_renewal"]; exists && !db.Migrator().HasColumn(&models.Subscription{}, "auto_renewal") {
+		delete(updates, "auto_renewal")
 	}
-	return next
+
+	if len(updates) == 1 { // 只剩 updated_at
+		return nil
+	}
+
+	return db.Model(&models.Subscription{}).Where("id = ?", id).Updates(updates).Error
 }
 
 // DeleteSubscription 删除订阅

@@ -34,8 +34,8 @@ func CheckAndAutoRenewSubscription(sub models.Subscription) {
 		newRenewal = addBillingCycle(newRenewal, sub.BillingCycle)
 	}
 
-	err := subscriptions.UpdateSubscription(sub.ID, map[string]interface{}{
-		"next_renewal_at": models.FromTime(newRenewal),
+	err := subscriptions.UpdateSubscriptionFields(sub.ID, subscriptions.SubscriptionUpdateInput{
+		NextRenewalAt: &newRenewal,
 	})
 	if err != nil {
 		auditlog.EventLog("subscription-renewal", fmt.Sprintf("Failed to auto-renew subscription %s (%d): %v", sub.SubscriptionName, sub.ID, err))

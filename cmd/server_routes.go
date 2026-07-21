@@ -1,6 +1,8 @@
 package cmd
 
 import (
+	"time"
+
 	"github.com/gin-gonic/gin"
 	"github.com/wait/wait/api"
 	"github.com/wait/wait/api/admin"
@@ -14,6 +16,16 @@ import (
 	public_api "github.com/wait/wait/api/public"
 	"github.com/wait/wait/api/terminal"
 	"github.com/wait/wait/public"
+	"github.com/wait/wait/utils/ratelimit"
+)
+
+// 公开端点限流器：保护未认证的监控数据接口免遭高频抓取。
+// - 60 次/分钟 burst；超出后指数退避锁定（1s → 5min）。
+// - 状态 30 分钟无活动自动过期。
+// - 仅作用于公开读端点，admin 写路由走独立鉴权不受影响。
+var publicReadLimiter = ratelimit.New(
+	ratelimit.WithMaxBurst(60),
+	ratelimit.WithWindow(time.Minute),
 )
 
 // RegisterRoutes registers all HTTP routes on the given gin.Engine.
@@ -23,19 +35,19 @@ func RegisterRoutes(r *gin.Engine) {
 	r.POST("/api/login", public_api.Login)
 	r.GET("/api/me", public_api.GetMe)
 	r.GET("/api/clients", api.GetClients)
-	r.GET("/api/nodes", public_api.GetNodesInformation)
+	r.GET("/api/nodes", publicReadLimiter.Middleware(), public_api.GetNodesInformation)
 	r.GET("/api/public", public_api.GetPublicSettings)
 	r.GET("/api/oauth", public_api.OAuth)
 	r.GET("/api/oauth_callback", public_api.OAuthCallback)
 	r.POST("/api/logout", api.RequireCSRF(), public_api.Logout)
 	r.GET("/api/version", public_api.GetVersion)
-	r.GET("/api/recent/:uuid", public_api.GetClientRecentRecords)
+	r.GET("/api/recent/:uuid", publicReadLimiter.Middleware(), public_api.GetClientRecentRecords)
 
-	r.GET("/api/records/load", public_api.GetRecordsByUUID)
-	r.GET("/api/records/ping", public_api.GetPingRecords)
-	r.GET("/api/task/ping", public_api.GetPublicPingTasks)
-	r.GET("/api/rpc2", jsonRpc.OnRpcRequest)
-	r.POST("/api/rpc2", jsonRpc.OnRpcRequest)
+	r.GET("/api/records/load", publicReadLimiter.Middleware(), public_api.GetRecordsByUUID)
+	r.GET("/api/records/ping", publicReadLimiter.Middleware(), public_api.GetPingRecords)
+	r.GET("/api/task/ping", publicReadLimiter.Middleware(), public_api.GetPublicPingTasks)
+	r.GET("/api/rpc2", publicReadLimiter.Middleware(), jsonRpc.OnRpcRequest)
+	r.POST("/api/rpc2", publicReadLimiter.Middleware(), jsonRpc.OnRpcRequest)
 	r.GET("/api/mjpeg_live", public_api.MjpegLiveHandler)
 
 	// Agent routes
