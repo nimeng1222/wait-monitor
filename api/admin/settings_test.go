@@ -9,6 +9,9 @@ import (
 	"testing"
 
 	"github.com/gin-gonic/gin"
+	"github.com/wait/wait/config"
+	"gorm.io/driver/sqlite"
+	"gorm.io/gorm"
 )
 
 func TestEditSettingsRejectsUnknownKeys(t *testing.T) {
@@ -31,6 +34,64 @@ func TestEditSettingsRejectsUnknownKeys(t *testing.T) {
 
 	if w.Code != http.StatusBadRequest {
 		t.Fatalf("expected unknown settings key to be rejected, got %d: %s", w.Code, w.Body.String())
+	}
+}
+
+func TestEditSettingsValidationFailureDoesNotRotateAPIKey(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("open config database: %v", err)
+	}
+	if err := config.SetDb(db); err != nil {
+		t.Fatalf("initialize config database: %v", err)
+	}
+	const oldKey = "old-api-key-value"
+	const newKey = "new-api-key-value"
+	if err := config.StoreAPIKey(oldKey); err != nil {
+		t.Fatalf("store old API key: %v", err)
+	}
+	t.Cleanup(func() { _ = config.StoreAPIKey("") })
+
+	router := gin.New()
+	router.POST("/api/admin/settings/", func(c *gin.Context) {
+		c.Set("uuid", "admin-1")
+		EditSettings(c)
+	})
+	body, _ := json.Marshal(map[string]any{
+		config.ApiKeyKey: newKey,
+		"unknown_key":    "reject the entire request",
+	})
+	req, _ := http.NewRequest(http.MethodPost, "/api/admin/settings/", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400: %s", w.Code, w.Body.String())
+	}
+	if valid, _, err := config.ValidateAPIKey(oldKey); err != nil || !valid {
+		t.Fatalf("old key no longer valid: valid=%v err=%v", valid, err)
+	}
+	if valid, _, err := config.ValidateAPIKey(newKey); err != nil || valid {
+		t.Fatalf("new key became valid after rejected request: valid=%v err=%v", valid, err)
+	}
+}
+
+func TestPrepareSettingsUpdateHashesAPIKeyInSameBatch(t *testing.T) {
+	prepared, err := prepareSettingsUpdate(map[string]interface{}{
+		config.ApiKeyKey:   "new-api-key-value",
+		config.SitenameKey: "example",
+	})
+	if err != nil {
+		t.Fatalf("prepare settings: %v", err)
+	}
+	if got := prepared[config.ApiKeyKey]; got != "" {
+		t.Fatalf("plaintext API key retained: %#v", got)
+	}
+	if got := prepared[config.ApiKeyHashKey]; got != config.HashAPIKey("new-api-key-value") {
+		t.Fatalf("API key hash = %#v", got)
+	}
+	if got := prepared[config.SitenameKey]; got != "example" {
+		t.Fatalf("unrelated setting lost: %#v", got)
 	}
 }
 

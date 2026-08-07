@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -75,6 +76,140 @@ func setupConfigTestDB(t *testing.T) *gorm.DB {
 		clearConfigCache()
 	})
 	return gdb
+}
+
+func TestGetAsPersistsDefaultOnlyWhenConfigIsMissing(t *testing.T) {
+	testDB := setupConfigTestDB(t)
+	key := fmt.Sprintf("missing_default_%d", time.Now().UnixNano())
+
+	got, err := GetAs[bool](key, true)
+	if err != nil {
+		t.Fatalf("GetAs returned error for missing config: %v", err)
+	}
+	if !got {
+		t.Fatal("expected supplied default value")
+	}
+
+	var stored ConfigItem
+	if err := testDB.First(&stored, "key = ?", key).Error; err != nil {
+		t.Fatalf("default was not persisted: %v", err)
+	}
+	if stored.Value != "true" {
+		t.Fatalf("expected persisted JSON true, got %q", stored.Value)
+	}
+}
+
+func TestGetAsDoesNotOverwriteCorruptConfigWithDefault(t *testing.T) {
+	testDB := setupConfigTestDB(t)
+	key := fmt.Sprintf("corrupt_default_%d", time.Now().UnixNano())
+	const corruptValue = `{not-json`
+	if err := testDB.Create(&ConfigItem{Key: key, Value: corruptValue}).Error; err != nil {
+		t.Fatalf("failed to seed corrupt config: %v", err)
+	}
+	clearConfigCache()
+
+	if _, err := GetAs[bool](key, false); err == nil {
+		t.Fatal("expected corrupt JSON to propagate an error")
+	}
+
+	var stored ConfigItem
+	if err := testDB.First(&stored, "key = ?", key).Error; err != nil {
+		t.Fatalf("failed to reload corrupt config: %v", err)
+	}
+	if stored.Value != corruptValue {
+		t.Fatalf("corrupt config was overwritten with a default: got %q", stored.Value)
+	}
+}
+
+func TestGetManyDoesNotOverwriteCorruptConfigWithDefault(t *testing.T) {
+	testDB := setupConfigTestDB(t)
+	key := fmt.Sprintf("corrupt_many_default_%d", time.Now().UnixNano())
+	const corruptValue = `{not-json`
+	if err := testDB.Create(&ConfigItem{Key: key, Value: corruptValue}).Error; err != nil {
+		t.Fatalf("failed to seed corrupt config: %v", err)
+	}
+	if _, err := GetMany(map[string]any{key: false}); err == nil {
+		t.Fatal("expected corrupt JSON to propagate from GetMany")
+	}
+	var stored ConfigItem
+	if err := testDB.First(&stored, "key = ?", key).Error; err != nil {
+		t.Fatalf("failed to reload corrupt config: %v", err)
+	}
+	if stored.Value != corruptValue {
+		t.Fatalf("corrupt config was overwritten with a default: %q", stored.Value)
+	}
+}
+
+func TestGetManyAsFailsClosedOnCorruptStartupSetting(t *testing.T) {
+	testDB := setupConfigTestDB(t)
+	type startupConfig struct {
+		PrivateSite bool `json:"private_site" default:"false"`
+	}
+	const corruptValue = `{not-json`
+	if err := testDB.Create(&ConfigItem{Key: "private_site", Value: corruptValue}).Error; err != nil {
+		t.Fatalf("failed to seed corrupt private-site config: %v", err)
+	}
+	if _, err := GetManyAs[startupConfig](); err == nil {
+		t.Fatal("expected corrupt startup setting to fail closed")
+	}
+	var stored ConfigItem
+	if err := testDB.First(&stored, "key = ?", "private_site").Error; err != nil {
+		t.Fatalf("failed to reload private-site config: %v", err)
+	}
+	if stored.Value != corruptValue {
+		t.Fatalf("private-site config was overwritten: %q", stored.Value)
+	}
+}
+
+func TestGetAsDoesNotOverwriteTypeMismatchWithDefault(t *testing.T) {
+	testDB := setupConfigTestDB(t)
+	key := fmt.Sprintf("wrong_type_default_%d", time.Now().UnixNano())
+	const wrongTypeValue = `"not-a-bool"`
+	if err := testDB.Create(&ConfigItem{Key: key, Value: wrongTypeValue}).Error; err != nil {
+		t.Fatalf("failed to seed wrong-type config: %v", err)
+	}
+	clearConfigCache()
+
+	if _, err := GetAs[bool](key, false); err == nil {
+		t.Fatal("expected type conversion failure to propagate")
+	}
+
+	var stored ConfigItem
+	if err := testDB.First(&stored, "key = ?", key).Error; err != nil {
+		t.Fatalf("failed to reload wrong-type config: %v", err)
+	}
+	if stored.Value != wrongTypeValue {
+		t.Fatalf("wrong-type config was overwritten with a default: got %q", stored.Value)
+	}
+}
+
+func TestGetAsPropagatesDatabaseErrorsWithoutPersistingDefault(t *testing.T) {
+	testDB := setupConfigTestDB(t)
+	key := fmt.Sprintf("db_error_default_%d", time.Now().UnixNano())
+	wantErr := errors.New("forced config query failure")
+	callbackName := "force_config_query_failure_" + key
+	if err := testDB.Callback().Query().Before("gorm:query").Register(callbackName, func(tx *gorm.DB) {
+		tx.AddError(wantErr)
+	}); err != nil {
+		t.Fatalf("failed to register query callback: %v", err)
+	}
+	clearConfigCache()
+
+	_, gotErr := GetAs[bool](key, false)
+	if !errors.Is(gotErr, wantErr) {
+		t.Fatalf("expected original database error, got %v", gotErr)
+	}
+
+	if err := testDB.Callback().Query().Remove(callbackName); err != nil {
+		t.Fatalf("failed to remove query callback: %v", err)
+	}
+	var count int64
+	if err := testDB.Model(&ConfigItem{}).Where("key = ?", key).Count(&count).Error; err != nil {
+		t.Fatalf("failed to verify config absence: %v", err)
+	}
+	if count != 0 {
+		t.Fatal("database error path persisted a default config value")
+	}
 }
 
 func TestGetUsesTTLCache(t *testing.T) {

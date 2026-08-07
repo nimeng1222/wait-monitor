@@ -1,0 +1,101 @@
+package admin
+
+import (
+	"database/sql"
+	"path/filepath"
+	"testing"
+)
+
+func createBackupSanitizerFixture(t *testing.T) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "wait.db")
+	db, err := sql.Open("sqlite3", path)
+	if err != nil {
+		t.Fatalf("open sqlite fixture: %v", err)
+	}
+	for _, statement := range []string{
+		`CREATE TABLE clients (uuid TEXT PRIMARY KEY, token TEXT)`,
+		`CREATE TABLE sessions (session TEXT PRIMARY KEY)`,
+		`CREATE TABLE users (uuid TEXT PRIMARY KEY, passwd TEXT, sso_id TEXT, sso_type TEXT, two_factor TEXT)`,
+		`CREATE TABLE configs (key TEXT PRIMARY KEY, value TEXT)`,
+		`CREATE TABLE oidc_providers (name TEXT PRIMARY KEY, addition TEXT)`,
+		`CREATE TABLE message_sender_providers (name TEXT PRIMARY KEY, addition TEXT)`,
+		`INSERT INTO clients (uuid, token) VALUES ('client-1', 'sha256:agent-token-hash')`,
+		`INSERT INTO sessions (session) VALUES ('sha256:admin-session-hash')`,
+		`INSERT INTO users (uuid, passwd, sso_id, sso_type, two_factor) VALUES ('user-1', 'bcrypt-hash', 'sso-id', 'github', 'totp-secret')`,
+		`INSERT INTO configs (key, value) VALUES ('api_key_hash', '"sha256:api-key-hash"')`,
+		`INSERT INTO oidc_providers (name, addition) VALUES ('github', '{"client_secret":"secret"}')`,
+		`INSERT INTO message_sender_providers (name, addition) VALUES ('webhook', '{"token":"secret"}')`,
+	} {
+		if _, err := db.Exec(statement); err != nil {
+			db.Close()
+			t.Fatalf("seed sqlite fixture: %v", err)
+		}
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close sqlite fixture: %v", err)
+	}
+	return path
+}
+
+func readBackupCredentials(t *testing.T, path string) (token string, sessionCount int) {
+	t.Helper()
+	db, err := sql.Open("sqlite3", path)
+	if err != nil {
+		t.Fatalf("open sanitized fixture: %v", err)
+	}
+	defer db.Close()
+	if err := db.QueryRow(`SELECT token FROM clients WHERE uuid = 'client-1'`).Scan(&token); err != nil {
+		t.Fatalf("read client token: %v", err)
+	}
+	if err := db.QueryRow(`SELECT COUNT(*) FROM sessions`).Scan(&sessionCount); err != nil {
+		t.Fatalf("count sessions: %v", err)
+	}
+	return token, sessionCount
+}
+
+func TestRecoverableBackupRetainsAgentTokenHash(t *testing.T) {
+	path := createBackupSanitizerFixture(t)
+	if err := sanitizeBackupDatabase(path, false); err != nil {
+		t.Fatalf("sanitize recoverable backup: %v", err)
+	}
+	token, sessionCount := readBackupCredentials(t, path)
+	if token != "sha256:agent-token-hash" {
+		t.Fatalf("agent token hash was removed from recoverable backup: %q", token)
+	}
+	if sessionCount != 0 {
+		t.Fatalf("live sessions retained in backup: %d", sessionCount)
+	}
+}
+
+func TestSanitizedExportRemovesAgentTokenHash(t *testing.T) {
+	path := createBackupSanitizerFixture(t)
+	if err := sanitizeBackupDatabase(path, true); err != nil {
+		t.Fatalf("sanitize export: %v", err)
+	}
+	token, sessionCount := readBackupCredentials(t, path)
+	if token != "sha256:redacted-client-1" || sessionCount != 0 {
+		t.Fatalf("sanitized export credentials = token %q sessions %d", token, sessionCount)
+	}
+	db, err := sql.Open("sqlite3", path)
+	if err != nil {
+		t.Fatalf("open sanitized export: %v", err)
+	}
+	defer db.Close()
+	var passwd, ssoID, twoFactor, apiKeyHash, oidcConfig, senderConfig string
+	if err := db.QueryRow(`SELECT passwd, sso_id, two_factor FROM users WHERE uuid = 'user-1'`).Scan(&passwd, &ssoID, &twoFactor); err != nil {
+		t.Fatalf("read sanitized user: %v", err)
+	}
+	if err := db.QueryRow(`SELECT value FROM configs WHERE key = 'api_key_hash'`).Scan(&apiKeyHash); err != nil {
+		t.Fatalf("read sanitized API key: %v", err)
+	}
+	if err := db.QueryRow(`SELECT addition FROM oidc_providers WHERE name = 'github'`).Scan(&oidcConfig); err != nil {
+		t.Fatalf("read sanitized OIDC config: %v", err)
+	}
+	if err := db.QueryRow(`SELECT addition FROM message_sender_providers WHERE name = 'webhook'`).Scan(&senderConfig); err != nil {
+		t.Fatalf("read sanitized sender config: %v", err)
+	}
+	if passwd != "!" || ssoID != "" || twoFactor != "" || apiKeyHash != `""` || oidcConfig != "{}" || senderConfig != "{}" {
+		t.Fatalf("sanitized secrets remain: passwd=%q sso=%q 2fa=%q api=%q oidc=%q sender=%q", passwd, ssoID, twoFactor, apiKeyHash, oidcConfig, senderConfig)
+	}
+}

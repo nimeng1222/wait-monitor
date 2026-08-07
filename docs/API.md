@@ -105,8 +105,18 @@ Authentication: Admin role required. CSRF required on all mutations.
 | POST | `/client/:uuid/edit` | Edit client fields |
 | POST | `/client/:uuid/remove` | Soft-remove a client |
 | POST | `/client/:uuid/force-remove` | Hard-remove a client (requires `allow_remote_exec` and high-risk confirmation) |
-| GET | `/client/:uuid/token` | Get client API token |
+| POST | `/client/:uuid/token/reset` | **Rotates** the agent token and returns the new plaintext once. The stored value is a SHA-256 hash, so the existing token cannot be read back — "showing" a token necessarily means replacing it, and the running agent goes offline until reinstalled with the new value. Was `GET /client/:uuid/token` before 2026-07-26; GET was CSRF-exempt and any idempotent replay silently rotated credentials. |
 | POST | `/client/order` | Reorder client weight |
+
+### Terminal
+
+| Method | Path | Description |
+|--------|------|-------------|
+| GET | `/client/:uuid/terminal` | Admin side: request a terminal session for a node (returns a session id; the browser then opens the WebSocket) |
+| GET | `/api/clients/terminal` | Agent side: the agent attaches to a pending session. Requires `RoleClient` **and** the session's UUID must equal the authenticated client's UUID, so one agent cannot attach to another node's session. |
+
+Both legs are bounded: 1 MB read limit, 30 s write deadlines, a 5 min idle / 30 min
+maximum-duration watchdog, and structured audit records on accept, reject and disconnect.
 
 ### Tasks
 
@@ -146,7 +156,8 @@ Authentication: Admin role required. CSRF required on all mutations.
 
 | Method | Path | Description |
 |--------|------|-------------|
-| GET | `/download/backup` | Download database + markup backup |
+| GET | `/download/backup` | Download recoverable database + data backup (retains agent token hashes; removes sessions) |
+| GET | `/download/export` | Download sanitized export (removes sessions and replaces agent token hashes) |
 | POST | `/upload/backup` | Upload and restore backup |
 | GET | `/test/geoip` | Test GeoIP lookup |
 | POST | `/test/sendMessage` | Test message sender |
@@ -159,8 +170,8 @@ Authentication: Admin role required. CSRF required on all mutations.
 
 | Method | Path | Description |
 |--------|------|-------------|
-| POST | `/record/clear` | Clear records older than threshold |
-| POST | `/record/clear/all` | Clear all records |
+| POST | `/record/clear` | **Deletes every metric record** (calls `records.DeleteAll()`). Despite the name it is *not* a threshold-based cleanup — retention trimming happens on a schedule, driven by `record_preserve_time`. |
+| POST | `/record/clear/all` | Deletes every metric record **and** every ping record |
 
 ### Sessions
 
@@ -240,7 +251,16 @@ Authentication: Admin role required. CSRF required on all mutations.
 ## Security Notes
 
 - All admin endpoints require `RequireCSRF()` middleware — mutations must include `X-CSRF-Token` matching `csrf_token` cookie.
-- Agent registration (`/api/clients/register`) is intentionally unauthenticated — agents present their token after registration.
+- OAuth second factor: when the account bound to the external identity has TOTP enabled,
+  `GET /api/oauth_callback` does **not** issue a session. It stores a 5-minute pending state
+  (the cookie carries only a random reference token) and redirects to `/admin?oauth_2fa=1`.
+  The session is issued only after `POST /api/oauth/2fa` verifies the code:
+  | Method | Path | Description |
+  |--------|------|-------------|
+  | GET | `/api/oauth/2fa` | Whether a pending OAuth 2FA verification exists for this browser |
+  | POST | `/api/oauth/2fa` | Verify the TOTP code and issue the session (IP+account exponential backoff) |
+  | POST | `/api/oauth/2fa/cancel` | Abandon the pending OAuth login |
+- Agent registration (`/api/clients/register`) is **not** unauthenticated: it requires the panel's auto-discovery key in the `Authorization` header (`api/client/autoDiscovery.go`), and returns 403 without it. The key is configured as the `auto_discovery_key` setting.
 - `/api/clients/:uuid/force-remove` requires `allow_remote_exec` to be enabled and a high-risk confirmation.
 - Theme import from HTTP URLs is blocked unless `WAIT_THEME_ALLOW_INSECURE_HTTP=true` or debug mode is enabled.
 - JSON-RPC query parameter `Authorization` is only accepted when `WAIT_ALLOW_LEGACY_JSONRPC_QUERY_TOKEN=true` (not default).

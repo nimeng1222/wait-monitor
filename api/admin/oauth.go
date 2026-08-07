@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"errors"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
@@ -46,7 +47,11 @@ func UnbindExternalAccount(c *gin.Context) {
 		return
 	}
 
-	err = accounts.UnbindExternalAccount(user.UUID)
+	err = accounts.UnbindExternalAccountSafely(user.UUID)
+	if errors.Is(err, accounts.ErrLastSSOBinding) {
+		api.RespondError(c, http.StatusConflict, err.Error())
+		return
+	}
 	if err != nil {
 		api.RespondErrorInternal(c, 500, "Failed to unbind external account", err)
 		return

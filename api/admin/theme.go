@@ -171,7 +171,19 @@ func DeleteTheme(c *gin.Context) {
 		return
 	}
 
-	themeDir := filepath.Join("./data/theme", req.Short)
+	// short 直接参与 os.RemoveAll 的路径构造，必须走与安装路径同一套白名单
+	// （只允许 [A-Za-z0-9_-]），否则 "../.." 会被 filepath.Join 规整成 "."，
+	// 导致递归删除整个工作目录（含 ./data 里的 SQLite 库）。review-2026-07-26 P0-1
+	if !isValidThemeShort(req.Short) {
+		api.RespondError(c, http.StatusBadRequest, "主题标识不合法")
+		return
+	}
+
+	themeDir, err := resolveThemeDir(req.Short)
+	if err != nil {
+		api.RespondError(c, http.StatusBadRequest, "主题标识不合法")
+		return
+	}
 
 	// 检查主题是否存在
 	if _, err := os.Stat(themeDir); os.IsNotExist(err) {
@@ -210,7 +222,18 @@ func SetTheme(c *gin.Context) {
 
 	// 如果不是default主题，检查主题是否存在
 	if themeName != "default" {
-		themeDir := filepath.Join("./data/theme", themeName)
+		// themeName 同样来自用户输入并参与路径拼接，走与删除路径一致的校验。
+		// review-2026-07-26 P0-1
+		if !isValidThemeShort(themeName) {
+			api.RespondError(c, http.StatusBadRequest, "主题标识不合法")
+			return
+		}
+
+		themeDir, err := resolveThemeDir(themeName)
+		if err != nil {
+			api.RespondError(c, http.StatusBadRequest, "主题标识不合法")
+			return
+		}
 		themeConfigPath := filepath.Join(themeDir, "wait-theme.json")
 
 		if _, err := os.Stat(themeConfigPath); os.IsNotExist(err) {
@@ -308,11 +331,31 @@ func extractAndValidateTheme(zipPath string) (models.Theme, error) {
 	return themeInfo, nil
 }
 
+// 解压炸弹防护（review-2026-07-26 P1-6）。
+//
+// 上传接口允许 100MB 压缩包，而 DEFLATE 对零字节能做到约 1000:1 ——
+// 一个合法的 wait-theme.json 加一个巨型条目就能膨胀到 ~100GB 写进 ./data/theme/<short>.tmp/。
+// 磁盘写满会让同在 ./data 下的 SQLite 每次写入都 SQLITE_FULL，等于整站瘫痪；
+// 而清理 .tmp 目录的 os.RemoveAll 要等 io.Copy 返回之后才执行。
+// import 路径（管理员粘一个 URL）让这件事可以从远端触发。
+// 这三个上限与 dbcore.unzipToDirWithLimits 的做法一致。
+const (
+	maxThemeArchiveEntries   = 2000
+	maxThemeEntryBytes       = 32 << 20  // 单个文件 32MB
+	maxThemeTotalExtractSize = 256 << 20 // 全部条目合计 256MB
+)
+
 func extractThemeArchiveEntries(files []*zip.File, dstDir string) error {
 	rootReal, err := filepath.EvalSymlinks(dstDir)
 	if err != nil {
 		return fmt.Errorf("解析主题目录失败: %v", err)
 	}
+
+	if len(files) > maxThemeArchiveEntries {
+		return fmt.Errorf("主题压缩包条目过多: %d > %d", len(files), maxThemeArchiveEntries)
+	}
+
+	var totalExtracted int64
 
 	for _, f := range files {
 		relPath, err := sanitizeThemeArchivePath(f.Name)
@@ -321,6 +364,12 @@ func extractThemeArchiveEntries(files []*zip.File, dstDir string) error {
 		}
 		if relPath == "" {
 			continue
+		}
+
+		// 先看 header 里声明的解压后大小快速拒绝；这个值不可信，所以下面
+		// 还会用 LimitReader 在真实写入时再兜一次底。
+		if f.UncompressedSize64 > maxThemeEntryBytes {
+			return fmt.Errorf("主题文件 %s 解压后过大: %d > %d 字节", f.Name, f.UncompressedSize64, int64(maxThemeEntryBytes))
 		}
 
 		mode := f.Mode()
@@ -362,13 +411,24 @@ func extractThemeArchiveEntries(files []*zip.File, dstDir string) error {
 			return fmt.Errorf("创建文件失败: %v", err)
 		}
 
-		_, err = io.Copy(outFile, rc)
+		// 多读 1 字节：写满上限说明声明的 UncompressedSize64 在撒谎。
+		remainingTotal := maxThemeTotalExtractSize - totalExtracted
+		entryLimit := int64(maxThemeEntryBytes)
+		if remainingTotal < entryLimit {
+			entryLimit = remainingTotal
+		}
+		written, err := io.Copy(outFile, io.LimitReader(rc, entryLimit+1))
 		outFile.Close()
 		rc.Close()
 
 		if err != nil {
 			return fmt.Errorf("解压文件失败: %v", err)
 		}
+		if written > entryLimit {
+			return fmt.Errorf("主题压缩包解压后超出上限（单文件 %d 字节 / 合计 %d 字节）",
+				int64(maxThemeEntryBytes), int64(maxThemeTotalExtractSize))
+		}
+		totalExtracted += written
 	}
 	return nil
 }
@@ -462,6 +522,34 @@ func loadThemeConfig(configPath string) (models.Theme, error) {
 }
 
 // isValidThemeShort 验证主题short字段格式
+// themeRootDir 是所有主题目录的唯一根，任何由用户输入拼出的主题路径都必须落在它之下。
+const themeRootDir = "./data/theme"
+
+// resolveThemeDir 把 short 解析成绝对路径，并复验它确实位于 themeRootDir 之下。
+// 这是 isValidThemeShort 之外的第二道防线：即便白名单将来被放宽，路径穿越也不会
+// 逃出主题根目录。review-2026-07-26 P0-1
+func resolveThemeDir(short string) (string, error) {
+	root, err := filepath.Abs(themeRootDir)
+	if err != nil {
+		return "", fmt.Errorf("解析主题根目录失败: %w", err)
+	}
+
+	dir, err := filepath.Abs(filepath.Join(root, short))
+	if err != nil {
+		return "", fmt.Errorf("解析主题目录失败: %w", err)
+	}
+
+	rel, err := filepath.Rel(root, dir)
+	if err != nil {
+		return "", fmt.Errorf("解析主题目录失败: %w", err)
+	}
+	if rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("主题目录越界: %s", short)
+	}
+
+	return dir, nil
+}
+
 func isValidThemeShort(short string) bool {
 	if short == "" || short == "default" {
 		return false
@@ -736,7 +824,18 @@ func UpdateTheme(c *gin.Context) {
 	}
 
 	// 检查主题是否存在
-	themeDir := filepath.Join("./data/theme", req.Short)
+	// req.Short 参与目标目录构造，且后续会向该目录写入解压结果。
+	// review-2026-07-26 P0-1
+	if !isValidThemeShort(req.Short) {
+		api.RespondError(c, http.StatusBadRequest, "主题标识不合法")
+		return
+	}
+
+	themeDir, err := resolveThemeDir(req.Short)
+	if err != nil {
+		api.RespondError(c, http.StatusBadRequest, "主题标识不合法")
+		return
+	}
 	themeConfigPath := filepath.Join(themeDir, "wait-theme.json")
 
 	if _, err := os.Stat(themeConfigPath); os.IsNotExist(err) {

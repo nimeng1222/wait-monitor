@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"math"
+	"net/http"
 	"sort"
 	"time"
 
@@ -20,11 +21,17 @@ const (
 	// Setting a reasonable upper bound prevents accidental full-table scans.
 	maxHoursDefault = 168 // 7 days
 	// maxMaxCount is the maximum allowed value for maxCount parameter.
-	// Even if client requests -1 (unlimited), results are capped at this value.
+	// Non-positive values use defaultMaxCount; larger values are capped here.
 	maxMaxCount = 20000
 	// defaultMaxCount is the default maxCount when not specified.
 	defaultMaxCount = 4000
+	// historyQueryMaxConcurrent bounds expensive history reads across all HTTP and
+	// WebSocket callers. The per-WebSocket in-flight limit alone does not provide
+	// a process-wide bound when an attacker opens multiple connections.
+	historyQueryMaxConcurrent = 4
 )
+
+var historyQuerySlots = make(chan struct{}, historyQueryMaxConcurrent)
 
 func init() {
 	Register("getRecords", getRecords)
@@ -40,56 +47,30 @@ func getRecords(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpc
 		End      string `json:"end"`       // RFC3339 end time (optional)
 		LoadType string `json:"load_type"` // for type=load: cpu|gpu|ram|swap|load|temp|disk|network|process|connections|all
 		TaskID   int    `json:"task_id"`   // for type=ping: optional task id; -1 or omitted means all
-		MaxCount int    `json:"maxCount"`  // max number of points; -1 unlimited; default 4000
+		MaxCount int    `json:"maxCount"`  // max number of points; non-positive uses default 4000
 	}
-	req.BindParams(&params)
+	if err := req.BindParams(&params); err != nil {
+		return nil, rpc.MakeError(rpc.InvalidParams, "Invalid parameters", nil)
+	}
 
 	// defaults
 	if params.Type == "" {
 		params.Type = "load"
 	}
-	// parse time window
-	var startTime, endTime time.Time
-	if params.Start != "" || params.End != "" {
-		// allow partial: missing end means now
-		var err error
-		if params.End == "" {
-			endTime = time.Now()
-		} else {
-			endTime, err = time.Parse(time.RFC3339, params.End)
-			if err != nil {
-				return nil, rpc.MakeError(rpc.InvalidParams, "Invalid end time", params.End)
-			}
-		}
-		if params.Start == "" {
-			// default to 1 hour before end
-			startTime = endTime.Add(-1 * time.Hour)
-		} else {
-			start, err := time.Parse(time.RFC3339, params.Start)
-			if err != nil {
-				return nil, rpc.MakeError(rpc.InvalidParams, "Invalid start time", params.Start)
-			}
-			startTime = start
-		}
-	} else {
-		hours := params.Hours
-		if hours <= 0 {
-			hours = 1 // default 1 hour
-		}
-		if hours > maxHoursDefault {
-			hours = maxHoursDefault
-		}
-		endTime = time.Now()
-		startTime = endTime.Add(-time.Duration(hours) * time.Hour)
+	if params.Type != "load" && params.Type != "ping" {
+		return nil, rpc.MakeError(rpc.InvalidParams, "Invalid type, expected 'load' or 'ping'", params.Type)
 	}
 
-	// Enforce maxCount ceiling: -1 or 0 becomes default, > maxMaxCount becomes maxMaxCount
-	maxCount := params.MaxCount
-	if maxCount <= 0 {
-		maxCount = defaultMaxCount
-	} else if maxCount > maxMaxCount {
-		maxCount = maxMaxCount
+	startTime, endTime, timeErr := resolveRecordQueryWindow(time.Now(), params.Hours, params.Start, params.End)
+	if timeErr != nil {
+		return nil, timeErr
 	}
+
+	maxCount := normalizeRecordMaxCount(params.MaxCount)
+	if !tryAcquireHistoryQuerySlot(ctx, historyQuerySlots) {
+		return nil, rpc.MakeError(http.StatusTooManyRequests, "Too many concurrent history queries", nil)
+	}
+	defer releaseHistoryQuerySlot(historyQuerySlots)
 
 	// Hidden filtering for non-admin
 	isAdmin := meta.Permission == "admin"
@@ -110,7 +91,7 @@ func getRecords(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpc
 	switch params.Type {
 	case "load":
 		// fetch load records
-		recs, err := getLoadRecordsCombined(params.UUID, startTime, endTime, maxCount)
+		recs, err := getLoadRecordsCombined(ctx, params.UUID, startTime, endTime, maxCount)
 		if err != nil {
 			log.Printf("[jsonRpc] fetch records failed: %v", err)
 			return nil, rpc.MakeError(rpc.InternalError, "Failed to fetch records", nil)
@@ -210,7 +191,7 @@ func getRecords(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpc
 		if taskId == 0 {
 			taskId = -1
 		}
-		recs, err := tasks.GetPingRecords(params.UUID, taskId, startTime, endTime)
+		recs, err := tasks.GetPingRecordsLimited(ctx, params.UUID, taskId, startTime, endTime, maxCount)
 		if err != nil {
 			log.Printf("[jsonRpc] fetch ping records failed: %v", err)
 			return nil, rpc.MakeError(rpc.InternalError, "Failed to fetch ping records", nil)
@@ -541,15 +522,11 @@ func getRecords(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpc
 
 // getLoadRecordsCombined fetches records for a client or all clients within a time range,
 // combining recent short-term table and long-term table with 15-min grouping for recent part.
-func getLoadRecordsCombined(uuid string, start, end time.Time, maxCount int) ([]models.Record, error) {
-	// Single client: use existing fast path
-	if uuid != "" {
-		return recordsdb.GetRecordsByClientAndTime(uuid, start, end)
-	}
-	// All clients: use streaming helper to accumulate per-client records with
-	// proper 15-min bucket aggregation for recent records.
+func getLoadRecordsCombined(ctx context.Context, uuid string, start, end time.Time, maxCount int) ([]models.Record, error) {
+	// Single-client and all-client reads share the same bounded streaming path so
+	// maxCount and the raw-row scan budget are enforced before records reach the API.
 	var allRecords []models.Record
-	err := recordsdb.GetLoadRecordsCombinedStream(nil, uuid, start, end, maxCount, func(batch []models.Record) error {
+	err := recordsdb.GetLoadRecordsCombinedStreamContext(ctx, nil, uuid, start, end, maxCount, func(batch []models.Record) error {
 		allRecords = append(allRecords, batch...)
 		return nil
 	})
@@ -557,6 +534,74 @@ func getLoadRecordsCombined(uuid string, start, end time.Time, maxCount int) ([]
 		return nil, err
 	}
 	return allRecords, nil
+}
+
+func resolveRecordQueryWindow(now time.Time, hours int, startRaw, endRaw string) (time.Time, time.Time, *rpc.JsonRpcError) {
+	var start, end time.Time
+	if startRaw != "" || endRaw != "" {
+		end = now
+		if endRaw != "" {
+			parsed, err := time.Parse(time.RFC3339, endRaw)
+			if err != nil {
+				return time.Time{}, time.Time{}, rpc.MakeError(rpc.InvalidParams, "Invalid end time", endRaw)
+			}
+			end = parsed
+		}
+		start = end.Add(-time.Hour)
+		if startRaw != "" {
+			parsed, err := time.Parse(time.RFC3339, startRaw)
+			if err != nil {
+				return time.Time{}, time.Time{}, rpc.MakeError(rpc.InvalidParams, "Invalid start time", startRaw)
+			}
+			start = parsed
+		}
+	} else {
+		if hours <= 0 {
+			hours = 1
+		}
+		if hours > maxHoursDefault {
+			hours = maxHoursDefault
+		}
+		end = now
+		start = end.Add(-time.Duration(hours) * time.Hour)
+	}
+
+	if start.After(end) {
+		return time.Time{}, time.Time{}, rpc.MakeError(rpc.InvalidParams, "Start time must not be after end time", nil)
+	}
+	maxWindow := time.Duration(maxHoursDefault) * time.Hour
+	if end.Sub(start) > maxWindow {
+		start = end.Add(-maxWindow)
+	}
+	return start, end, nil
+}
+
+func normalizeRecordMaxCount(maxCount int) int {
+	if maxCount <= 0 {
+		return defaultMaxCount
+	}
+	if maxCount > maxMaxCount {
+		return maxMaxCount
+	}
+	return maxCount
+}
+
+func tryAcquireHistoryQuerySlot(ctx context.Context, slots chan struct{}) bool {
+	if ctx == nil || ctx.Err() != nil {
+		return false
+	}
+	select {
+	case slots <- struct{}{}:
+		return true
+	case <-ctx.Done():
+		return false
+	default:
+		return false
+	}
+}
+
+func releaseHistoryQuerySlot(slots chan struct{}) {
+	<-slots
 }
 
 // ---------- downsampling helpers ----------

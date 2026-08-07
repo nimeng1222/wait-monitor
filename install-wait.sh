@@ -1,59 +1,92 @@
 #!/bin/bash
+set -euo pipefail
 
-# Color definitions for terminal output
+# ============================================================
+#  Wait Monitor — Installer & Manager
+# ============================================================
+
+# ── Color definitions ──────────────────────────────────────
 RED='\033[0;31m'
 GREEN='\033[0;32m'
-YELLOW='\033[0;33m'
-NC='\033[0m' # No Color
+YELLOW='\033[1;33m'
+CYAN='\033[0;36m'
+BOLD='\033[1m'
+NC='\033[0m'
 
-# Logging functions
-log_info() {
-    echo -e "$1"
-}
-
-log_success() {
-    echo -e "${GREEN}$1${NC}"
-}
-
-log_error() {
-    echo -e "${RED}$1${NC}"
-}
-
-log_step() {
-    echo -e "${YELLOW}$1${NC}"
-}
-
-
-# Global variables
-INSTALL_DIR="/opt/wait"
-DATA_DIR="/opt/wait"
-SERVICE_NAME="wait"
-BINARY_PATH="$INSTALL_DIR/wait"
+# ── Global variables ───────────────────────────────────────
+INSTALL_DIR="/opt/wait-monitor"
+DATA_DIR="/opt/wait-monitor"
+SERVICE_NAME="wait-monitor"
+BINARY_PATH="$INSTALL_DIR/wait-monitor"
 DEFAULT_PORT="25774"
 LISTEN_PORT=""
-REPO_OWNER="nimeng1222"
-REPO_NAME="wait-monitor"
 DEFAULT_RELEASE_REPO_URL="https://github.com/nimeng1222/wait-release/releases"
 RELEASE_REPO_URL="${WAIT_MAIN_RELEASE_REPO_URL:-$DEFAULT_RELEASE_REPO_URL}"
 RELEASE_VERSION="${WAIT_MAIN_RELEASE_VERSION:-}"
-SKIP_CHECKSUM_VERIFY="${WAIT_MAIN_SKIP_CHECKSUM:-0}"
-SERVICE_USER="wait"
-SERVICE_GROUP="wait"
+RELEASE_PUBKEY_PEM='-----BEGIN PUBLIC KEY-----
+MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE29f9FZIEMzvfTiaJGd6zPgpOZnIL
+jndWyXnh3jM+TWNVvBarlcPGAEDxmIQAAYel8QIDJgzIs7xSKE9oLtvmmg==
+-----END PUBLIC KEY-----'
+SERVICE_USER="wait-monitor"
+SERVICE_GROUP="wait-monitor"
 RUNTIME_USER="root"
 RUNTIME_GROUP="root"
 SERVICE_DATA_DIR="${INSTALL_DIR}/data"
+TMP_DOWNLOAD_PATH=""
 
-# Show banner
+cleanup() {
+    if [ -n "$TMP_DOWNLOAD_PATH" ] && [ -f "$TMP_DOWNLOAD_PATH" ]; then
+        rm -f "$TMP_DOWNLOAD_PATH"
+    fi
+}
+trap cleanup EXIT
+
+if [ -n "$RELEASE_VERSION" ]; then
+    RELEASE_LABEL="$RELEASE_VERSION"
+else
+    RELEASE_LABEL="latest"
+fi
+
+# ── Logging helpers ────────────────────────────────────────
+info()    { echo -e "${NC}$1${NC}"; }
+ok()      { echo -e "${GREEN}  ✓  $1${NC}"; }
+warn()    { echo -e "${YELLOW}  ⚠  $1${NC}"; }
+err()     { echo -e "${RED}  ✗  $1${NC}" >&2; }
+step()    { echo -e "${CYAN}${BOLD}▸${NC} ${BOLD}$1${NC}"; }
+divider() { echo -e "${CYAN}──────────────────────────────────────────────────────${NC}"; }
+
+# ── Spinner for long-running tasks ─────────────────────────
+spinner() {
+    local pid=$1
+    local msg=$2
+    local spin='⣾⣽⣻⢿⡿⣟⣯⣷'
+    local i=0
+    while kill -0 "$pid" 2>/dev/null; do
+        i=$(( (i+1) % 8 ))
+        printf '\r  %b%s%b  %s' "$CYAN" "${spin:$i:1}" "$NC" "$msg"
+        sleep 0.1
+    done
+    wait "$pid"
+    local ret=$?
+    printf "\r"
+    return $ret
+}
+
+# ── Banner ─────────────────────────────────────────────────
 show_banner() {
     clear
-    echo "=============================================================="
-    echo "            waiting System Installer"
-    if [ -n "$RELEASE_VERSION" ]; then
-        echo "       ${RELEASE_REPO_URL} (${RELEASE_VERSION})"
-    else
-        echo "       ${RELEASE_REPO_URL} (latest)"
-    fi
-    echo "=============================================================="
+    echo
+    echo -e "${CYAN}${BOLD}"
+    echo "   ██╗    ██╗███████╗██╗      ██████╗ ██████╗ ██████╗ ███████╗██████╗ "
+    echo "   ██║    ██║██╔════╝██║     ██╔═══██╗██╔══██╗██╔══██╗██╔════╝██╔══██╗"
+    echo "   ██║ █╗ ██║█████╗  ██║     ██║   ██║██████╔╝██║  ██║█████╗  ██████╔╝"
+    echo "   ██║███╗██║██╔══╝  ██║     ██║   ██║██╔═══╝ ██║  ██║██╔══╝  ██╔══██╗"
+    echo "   ╚███╔███╔╝███████╗███████╗╚██████╔╝██║     ██████╔╝███████╗██║  ██║"
+    echo "    ╚══╝╚══╝ ╚══════╝╚══════╝ ╚═════╝ ╚═╝     ╚═════╝ ╚══════╝╚═╝  ╚═╝"
+    echo
+    echo -e "   ${GREEN}${BOLD}Infrastructure Monitor  •  ${RELEASE_LABEL}${NC}"
+    echo
+    divider
     echo
 }
 
@@ -72,77 +105,6 @@ download_release_asset() {
     curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fL -o "$output_path" "$url"
 }
 
-# Check if running as root
-check_root() {
-    if [ "$EUID" -ne 0 ]; then
-        log_error "请使用 root 权限运行此脚本"
-        exit 1
-    fi
-}
-
-# Check for systemd
-check_systemd() {
-    if ! command -v systemctl >/dev/null 2>&1; then
-        return 1
-    else
-        return 0
-    fi
-}
-
-# Detect system architecture
-detect_arch() {
-    local arch=$(uname -m)
-    case $arch in
-        x86_64)
-            echo "amd64"
-            ;;
-        aarch64)
-            echo "arm64"
-            ;;
-        i386|i686)
-            echo "386"
-            ;;
-        riscv64)
-            echo "riscv64"
-            ;;
-        *)
-            log_error "不支持的架构: $arch"
-            exit 1
-            ;;
-    esac
-}
-
-# Check if wait is already installed
-is_installed() {
-    if [ -f "$BINARY_PATH" ]; then
-        return 0 # 0 means true in bash exit codes
-    else
-        return 1 # 1 means false
-    fi
-}
-
-# Install dependencies
-install_dependencies() {
-    log_step "检查并安装依赖..."
-
-    if ! command -v curl >/dev/null 2>&1; then
-        if command -v apt >/dev/null 2>&1; then
-            log_info "使用 apt 安装依赖..."
-            apt update
-            apt install -y curl
-        elif command -v yum >/dev/null 2>&1; then
-            log_info "使用 yum 安装依赖..."
-            yum install -y curl
-        elif command -v apk >/dev/null 2>&1; then
-            log_info "使用 apk 安装依赖..."
-            apk add curl
-        else
-            log_error "未找到支持的包管理器 (apt/yum/apk)"
-            exit 1
-        fi
-    fi
-}
-
 sha256_file() {
     local file_path="$1"
     if command -v sha256sum >/dev/null 2>&1; then
@@ -157,7 +119,7 @@ sha256_file() {
         openssl dgst -sha256 "$file_path" | awk '{print $NF}'
         return
     fi
-    log_error "未找到 sha256 校验工具"
+    err "未找到 sha256 校验工具"
     exit 1
 }
 
@@ -173,6 +135,40 @@ download_release_checksums() {
     printf '%s\n' "$checksums_path"
 }
 
+download_release_signature_sidecar() {
+    local file_name="$1"
+    local signature_url
+    local signature_path
+    signature_url="$(build_download_url "${file_name}.sig")"
+    signature_path="$(mktemp)"
+    if ! download_release_asset "$signature_url" "$signature_path"; then
+        rm -f "$signature_path"
+        return 1
+    fi
+    printf '%s\n' "$signature_path"
+}
+
+verify_release_signature() {
+    local file_path="$1"
+    local file_name="$2"
+    local signature_path
+    local public_key_path
+
+    if ! signature_path="$(download_release_signature_sidecar "$file_name")"; then
+        err "无法下载 ${file_name}.sig，拒绝安装未签名二进制"
+        return 1
+    fi
+    public_key_path="$(mktemp)"
+    printf '%s\n' "$RELEASE_PUBKEY_PEM" > "$public_key_path"
+    if ! openssl dgst -sha256 -verify "$public_key_path" -signature "$signature_path" "$file_path" >/dev/null 2>&1; then
+        rm -f "$signature_path" "$public_key_path"
+        err "签名校验失败: ${file_name}"
+        return 1
+    fi
+    rm -f "$signature_path" "$public_key_path"
+    ok "ECDSA 签名校验通过"
+}
+
 expected_release_checksum() {
     local checksums_path="$1"
     local file_name="$2"
@@ -182,35 +178,34 @@ expected_release_checksum() {
 verify_downloaded_release_file() {
     local file_path="$1"
     local file_name="$2"
-
-    if [ "$SKIP_CHECKSUM_VERIFY" = "1" ]; then
-        log_info "已通过 WAIT_MAIN_SKIP_CHECKSUM=1 跳过 SHA256 校验"
-        return 0
-    fi
-
     local checksums_path
     local expected_hash
     local actual_hash
 
     if ! checksums_path="$(download_release_checksums)"; then
-        log_error "无法下载 SHA256SUMS.txt，拒绝安装未校验二进制。需要时可显式设置 WAIT_MAIN_SKIP_CHECKSUM=1。"
+        err "无法下载 SHA256SUMS.txt，拒绝安装未校验二进制"
         return 1
     fi
+
     expected_hash="$(expected_release_checksum "$checksums_path" "$file_name")"
     rm -f "$checksums_path"
 
     if [ -z "$expected_hash" ]; then
-        log_error "SHA256SUMS.txt 中未找到 ${file_name} 的校验值"
+        err "SHA256SUMS.txt 中未找到 ${file_name} 的校验值"
+        return 1
+    fi
+
+    if ! verify_release_signature "$file_path" "$file_name"; then
         return 1
     fi
 
     actual_hash="$(sha256_file "$file_path")"
     if [ "$actual_hash" != "$expected_hash" ]; then
-        log_error "下载文件校验失败: expected ${expected_hash}, got ${actual_hash}"
+        err "下载文件校验失败: expected ${expected_hash}, got ${actual_hash}"
         return 1
     fi
 
-    log_success "下载文件 SHA256 校验通过"
+    ok "下载文件 SHA256 校验通过"
 }
 
 copy_backup_verified() {
@@ -292,21 +287,22 @@ select_runtime_identity() {
     RUNTIME_GROUP="root"
 
     if ! ensure_service_account; then
-        log_info "无法创建专用服务账号，将继续以 root 运行"
+        warn "无法创建专用服务账号，将继续以 root 运行"
         return
     fi
 
-    if [ "$port" -lt 1024 ] && ! command -v setcap >/dev/null 2>&1; then
-        log_info "监听端口低于 1024 且未检测到 setcap，将继续以 root 运行"
-        return
-    fi
-
+    # review-2026-07-27 low：这里原来在低端口且没有 setcap 时退回 root 运行。
+    #
+    # 那道检查是 P0-7 之前的遗留：当时靠给二进制打 setcap 来绑定低端口。现在低端口
+    # 走的是 systemd unit 里的 AmbientCapabilities=CAP_NET_BIND_SERVICE（见
+    # needs_net_bind_capability），跟本机有没有 setcap 这个命令完全无关 —— 而最小化
+    # 镜像通常不带 libcap 工具，于是这些机器白白继续以 root 跑，拿不到 P0-7 的收益。
     RUNTIME_USER="$SERVICE_USER"
     RUNTIME_GROUP="$SERVICE_GROUP"
 }
 
 prepare_runtime_paths() {
-    mkdir -p "$INSTALL_DIR" "$DATA_DIR" "$SERVICE_DATA_DIR"
+    mkdir -p "$INSTALL_DIR" "$SERVICE_DATA_DIR"
     if [ "$RUNTIME_USER" != "root" ]; then
         # 运行用户非 root：必须让它对 INSTALL_DIR 有进入权限，
         # 否则 systemd 的 WorkingDirectory 会因 EACCES 直接退出 (status=200/CHDIR)。
@@ -315,7 +311,7 @@ prepare_runtime_paths() {
         chown -R "$RUNTIME_USER:$RUNTIME_GROUP" "$SERVICE_DATA_DIR"
         chmod 750 "$SERVICE_DATA_DIR"
     else
-        chmod 755 "$INSTALL_DIR"
+        chmod 700 "$INSTALL_DIR"
     fi
 }
 
@@ -340,133 +336,275 @@ current_service_port() {
         echo "$DEFAULT_PORT"
         return
     fi
-    sed -n 's/^ExecStart=.*0\.0\.0\.0:\([0-9][0-9]*\).*$/\1/p' "$service_file" | head -n 1
+    awk '
+        /^ExecStart=/ {
+            for (i = 1; i <= NF; i++) {
+                if ($i == "-l" && (i + 1) <= NF) {
+                    address = $(i + 1)
+                    sub(/^.*:/, "", address)
+                    if (address ~ /^[0-9]+$/) print address
+                }
+            }
+        }
+    ' "$service_file" | head -n 1
 }
 
+current_service_working_directory() {
+    local service_file
+    service_file="$(current_service_file)"
+    if [ ! -f "$service_file" ]; then
+        echo "$DATA_DIR"
+        return
+    fi
+    sed -n 's/^WorkingDirectory=//p' "$service_file" | head -n 1
+}
+
+# 低端口绑定用 systemd 的 ambient capability，而不是二进制上的文件 capability。
+#
+# review-2026-07-26 P0-7：原实现给二进制打 setcap cap_net_bind_service=+ep，同时
+# 在 unit 里写 NoNewPrivileges=true。Linux 在 no_new_privs 下 execve 会**忽略文件
+# capabilities**，进程拿到的是空能力集 —— 于是监听 80/443 直接 EACCES，安装脚本在
+# 二进制和 unit 都已落盘之后才报"服务启动失败"。AmbientCapabilities 不受
+# no_new_privs 影响，是这个组合下唯一可行的授权方式。
 configure_binary_runtime_privileges() {
-    local port="$1"
+    # 清掉历史版本可能留下的文件 capability：现在改由 systemd 授予，留着只会造成困惑。
     if command -v setcap >/dev/null 2>&1; then
         setcap -r "$BINARY_PATH" 2>/dev/null || true
     fi
+}
 
-    if [ "$RUNTIME_USER" != "root" ] && [ "$port" -lt 1024 ]; then
-        if ! command -v setcap >/dev/null 2>&1; then
-            log_error "端口低于 1024 时需要 setcap 支持非 root 绑定"
-            return 1
-        fi
-        setcap cap_net_bind_service=+ep "$BINARY_PATH"
+# needs_net_bind_capability 判断该配置是否需要 CAP_NET_BIND_SERVICE。
+needs_net_bind_capability() {
+    local port="$1"
+    [ "$RUNTIME_USER" != "root" ] && [ "$port" -lt 1024 ]
+}
+
+# render_ambient_caps_directives 生成 unit 里的能力相关指令（不需要时输出空串）。
+render_ambient_caps_directives() {
+    local port="$1"
+    if needs_net_bind_capability "$port"; then
+        printf 'AmbientCapabilities=CAP_NET_BIND_SERVICE\nCapabilityBoundingSet=CAP_NET_BIND_SERVICE\n'
     fi
 }
 
+# ── Root & systemd checks ──────────────────────────────────
+check_root() {
+    if [ "$EUID" -ne 0 ]; then
+        err "请使用 root 权限运行此脚本"
+        echo
+        exit 1
+    fi
+}
 
-# Binary installation
-install_binary() {
-    log_step "开始二进制安装..."
+check_systemd() {
+    command -v systemctl >/dev/null 2>&1
+}
 
-    if is_installed; then
-        log_info "wait 已安装。要升级，请使用升级选项。"
+# ── Architecture detection ─────────────────────────────────
+detect_arch() {
+    local arch
+    arch="$(uname -m)"
+    case $arch in
+        x86_64|amd64)  echo "amd64" ;;
+        aarch64|arm64) echo "arm64" ;;
+        i386|i686|riscv64)
+            # 构建矩阵只产 amd64/arm64（review-P3 #55），这两个架构没有对应 release
+            # 资产，原实现会静默走到 404。改成明确报错，给用户清晰提示。
+            err "架构 $arch 暂不支持（当前仅提供 amd64/arm64 预编译二进制）。如需支持请到 GitHub 提 issue。"
+            exit 1
+            ;;
+        *) err "不支持的架构: $arch"; exit 1 ;;
+    esac
+}
+
+# ── Install state ──────────────────────────────────────────
+is_installed() {
+    [ -f "$BINARY_PATH" ]
+}
+
+# ── Dependencies ───────────────────────────────────────────
+install_dependencies() {
+    if command -v curl >/dev/null 2>&1 && command -v openssl >/dev/null 2>&1; then
         return
     fi
 
+    step "安装 curl 与 openssl 依赖..."
+    if command -v apt >/dev/null 2>&1; then
+        apt update -qq && apt install -y curl openssl ca-certificates >/dev/null 2>&1
+    elif command -v yum >/dev/null 2>&1; then
+        yum install -y curl openssl ca-certificates >/dev/null 2>&1
+    elif command -v apk >/dev/null 2>&1; then
+        apk add curl openssl ca-certificates >/dev/null 2>&1
+    else
+        err "未找到支持的包管理器 (apt/yum/apk)"
+        exit 1
+    fi
 
-    # 监听端口输入，校验范围 1-65535
+    if command -v curl >/dev/null 2>&1 && command -v openssl >/dev/null 2>&1; then
+        ok "curl 与 openssl 安装成功"
+    else
+        err "curl 或 openssl 安装失败"
+        exit 1
+    fi
+}
+
+# ── Install helpers ────────────────────────────────────────
+install_default() {
+    LISTEN_PORT="$DEFAULT_PORT"
+    ok "使用默认端口: ${BOLD}$LISTEN_PORT${NC}"
+    _do_install
+}
+
+install_custom() {
+    echo
     while true; do
-        read -p "请输入监听端口 [默认: $DEFAULT_PORT]: " input_port
-        if [[ -z "$input_port" ]]; then
-            LISTEN_PORT="$DEFAULT_PORT"
-            break
-        elif [[ "$input_port" =~ ^[0-9]+$ ]] && (( input_port >= 1 && input_port <= 65535 )); then
+        read -r -p "  ${CYAN}请输入监听端口${NC} [1-65535]: " input_port
+        if [[ "$input_port" =~ ^[0-9]+$ ]] && (( input_port >= 1 && input_port <= 65535 )); then
             LISTEN_PORT="$input_port"
             break
-        else
-            log_error "端口号无效，请输入 1-65535 之间的数字。"
         fi
+        err "端口号无效，请输入 1-65535 之间的数字"
     done
+    _do_install
+}
+
+_do_install() {
+    echo
+    divider
+    echo
+
+    if is_installed; then
+        warn "wait-monitor 已安装，要升级请使用升级选项"
+        echo
+        return
+    fi
 
     install_dependencies
 
-    local arch=$(detect_arch)
-    log_info "检测到架构: $arch"
+    local arch
+    arch="$(detect_arch)"
+    ok "检测到架构: ${BOLD}$arch${NC}"
 
+    step "创建目录..."
     select_runtime_identity "$LISTEN_PORT"
-
-    log_step "创建安装目录: $INSTALL_DIR"
-    mkdir -p "$INSTALL_DIR"
-
-    log_step "创建数据目录: $DATA_DIR"
-    mkdir -p "$DATA_DIR"
+    mkdir -p "$INSTALL_DIR" "$DATA_DIR"
     prepare_runtime_paths
+    ok "$INSTALL_DIR"
 
     local file_name="wait-linux-${arch}"
     local download_url
     download_url="$(build_download_url "$file_name")"
 
-    log_step "下载 wait 二进制文件..."
-    log_info "URL: $download_url"
+    step "下载二进制文件..."
+    TMP_DOWNLOAD_PATH="$(mktemp "$INSTALL_DIR/wait.download.XXXXXX")"
+    (download_release_asset "$download_url" "$TMP_DOWNLOAD_PATH") 2>&1 &
+    local download_pid=$!
+    if ! spinner "$download_pid" "正在下载..."; then
+        echo
+        err "下载失败，请确认 release 产物存在且有权限访问"
+        return 1
+    fi
+    echo
 
-    if ! download_release_asset "$download_url" "$BINARY_PATH"; then
-        log_error "下载失败，请确认 release 产物存在且当前安装脚本有权限访问该下载地址"
-        return 1
-    fi
-    if ! verify_downloaded_release_file "$BINARY_PATH" "$file_name"; then
-        rm -f "$BINARY_PATH"
+    if ! verify_downloaded_release_file "$TMP_DOWNLOAD_PATH" "$file_name"; then
         return 1
     fi
 
-    chmod +x "$BINARY_PATH"
-    log_success "wait 二进制文件安装完成: $BINARY_PATH"
-    log_step "验证二进制兼容性..."
-    if ! verify_binary_compatible "$BINARY_PATH"; then
-        log_error "二进制文件不兼容：检测到 CGO_ENABLED=0 构建，go-sqlite3 无法工作"
+    chmod +x "$TMP_DOWNLOAD_PATH"
+
+    step "验证二进制兼容性..."
+    if ! verify_binary_compatible "$TMP_DOWNLOAD_PATH"; then
+        echo
+        err "二进制文件不兼容：检测到 CGO_ENABLED=0 构建，go-sqlite3 无法工作"
+        err "请重新下载最新 release：$RELEASE_REPO_URL/latest"
+        err "如问题持续，请到 GitHub 提 issue：https://github.com/nimeng1222/wait-monitor/issues"
         return 1
     fi
-    if ! configure_binary_runtime_privileges "$LISTEN_PORT"; then
-        return 1
-    fi
+    ok "二进制验证通过"
+
+    install -m 755 "$TMP_DOWNLOAD_PATH" "$BINARY_PATH"
+    rm -f "$TMP_DOWNLOAD_PATH"
+    TMP_DOWNLOAD_PATH=""
+    ok "下载完成"
+    configure_binary_runtime_privileges "$LISTEN_PORT"
 
     if ! check_systemd; then
-        log_step "警告：未检测到 systemd，跳过服务创建。"
-        log_step "您可以从命令行手动运行 wait："
-        log_step "    $BINARY_PATH server -l 0.0.0.0:$LISTEN_PORT"
+        warn "未检测到 systemd，跳过服务创建"
         echo
-        log_success "安装完成！"
+        info "  手动运行: ${CYAN}$BINARY_PATH server -l 0.0.0.0:$LISTEN_PORT${NC}"
+        echo
+        ok "安装完成！"
         return
     fi
 
     create_systemd_service "$LISTEN_PORT"
 
+    step "注册 systemd 服务..."
     systemctl daemon-reload
     systemctl enable ${SERVICE_NAME}.service
     systemctl start ${SERVICE_NAME}.service
+    ok "服务已注册并启动"
 
     if systemctl is-active --quiet ${SERVICE_NAME}.service; then
-        log_success "wait 服务启动成功"
-        
-        log_step "正在获取初始密码..."
-        sleep 5 
+        ok "wait-monitor 运行中"
+        echo
+        step "获取初始密码..."
+        sleep 5
         local credential_file="${DATA_DIR}/data/initial-admin-credentials.json"
-        local username=$(sed -n 's/.*"username":[[:space:]]*"\([^"]*\)".*/\1/p' "$credential_file" 2>/dev/null | head -n 1)
-        local password=$(sed -n 's/.*"password":[[:space:]]*"\([^"]*\)".*/\1/p' "$credential_file" 2>/dev/null | head -n 1)
+        local username
+        local password
+        username=$(sed -n 's/.*"username":[[:space:]]*"\([^"]*\)".*/\1/p' "$credential_file" 2>/dev/null | head -n 1)
+        password=$(sed -n 's/.*"password":[[:space:]]*"\([^"]*\)".*/\1/p' "$credential_file" 2>/dev/null | head -n 1)
         if [ -z "$password" ]; then
-            log_error "未能读取初始凭据文件，请检查 ${credential_file}"
+            warn "未能读取初始凭据文件，请检查 ${credential_file}"
         fi
         show_access_info "$username" "$password" "$LISTEN_PORT" "$credential_file"
     else
-        log_error "wait 服务启动失败"
-        log_info "查看日志: journalctl -u ${SERVICE_NAME} -f"
+        err "wait-monitor 服务启动失败"
+        info "  查看日志: ${CYAN}journalctl -u ${SERVICE_NAME} -f${NC}"
         return 1
     fi
 }
 
-# Create systemd service file
+# ── Install entry ──────────────────────────────────────────
+install_binary() {
+    echo
+    step "安装 wait-monitor"
+    echo
+    info "  ${BOLD}1)${NC}  默认安装  (端口 ${CYAN}$DEFAULT_PORT${NC})"
+    info "  ${BOLD}2)${NC}  自定义端口"
+    echo
+    read -r -p "  选择 [1-2]: " choice
+    echo
+
+    case $choice in
+        1) install_default ;;
+        2) install_custom ;;
+        *) err "无效选项"; return 1 ;;
+    esac
+}
+
+# ── systemd service ────────────────────────────────────────
+# ProtectSystem=strict（原为 full）让状态目录之外的整个文件系统只读；
+# full 只覆盖 /usr、/boot、/etc，/opt、/var、/srv 都还是可写的。
+#
+# ReadWritePaths 放的是整个状态目录而不只是 data/：还原流程会在 WorkingDirectory
+# 下直接 rename ./data -> ./data.old.tmp 并写 ./backup/（dbcore.go 里的原子交换），
+# 只放开 data/ 会让还原在最后一步失败。
+# review-2026-07-26 P1-10
 create_systemd_service() {
     local port="$1"
-    log_step "创建 systemd 服务..."
-
     local service_file="/etc/systemd/system/${SERVICE_NAME}.service"
+    # 低端口需要的能力由 systemd 授予（见 render_ambient_caps_directives 的注释）。
+    local AMBIENT_CAPS_DIRECTIVES
+    # $( ) 会吃掉结尾换行，而这里的结尾换行是有意义的（它把最后一条指令和
+    # 下一行的 PrivateTmp= 分开）。补一个哨兵字符再去掉，保住换行。
+    AMBIENT_CAPS_DIRECTIVES="$(render_ambient_caps_directives "$port"; printf x)"
+    AMBIENT_CAPS_DIRECTIVES="${AMBIENT_CAPS_DIRECTIVES%x}"
+    rm -f "$(systemd_security_dropin_path 2>/dev/null || true)"
     cat > "$service_file" << EOF
 [Unit]
-Description=wait Service
+Description=Wait Monitor Service
 After=network.target
 
 [Service]
@@ -479,49 +617,85 @@ User=${RUNTIME_USER}
 Group=${RUNTIME_GROUP}
 UMask=0077
 NoNewPrivileges=true
-PrivateTmp=true
-ProtectSystem=full
+${AMBIENT_CAPS_DIRECTIVES}PrivateTmp=true
+ProtectSystem=strict
 ProtectHome=true
 ProtectControlGroups=true
 ProtectKernelTunables=true
 ProtectKernelModules=true
 RestrictSUIDSGID=true
 LockPersonality=true
-ReadWritePaths=${SERVICE_DATA_DIR}
+ReadWritePaths=${DATA_DIR}
 
 [Install]
 WantedBy=multi-user.target
 EOF
-
-    log_success "systemd 服务文件创建完成"
+    ok "systemd 服务文件已创建"
 }
 
-# Show access information
+systemd_security_dropin_path() {
+    echo "/etc/systemd/system/${SERVICE_NAME}.service.d/20-wait-security.conf"
+}
+
+create_systemd_security_dropin() {
+    local port="$1"
+    local writable_path="$2"
+    local dropin_path
+    local AMBIENT_CAPS_DIRECTIVES
+    dropin_path="$(systemd_security_dropin_path)"
+    AMBIENT_CAPS_DIRECTIVES="$(render_ambient_caps_directives "$port"; printf x)"
+    AMBIENT_CAPS_DIRECTIVES="${AMBIENT_CAPS_DIRECTIVES%x}"
+    mkdir -p "$(dirname "$dropin_path")"
+    cat > "$dropin_path" << EOF
+[Service]
+NoNewPrivileges=true
+${AMBIENT_CAPS_DIRECTIVES}PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectControlGroups=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+RestrictSUIDSGID=true
+LockPersonality=true
+ReadWritePaths=${writable_path}
+EOF
+}
+
+# ── Access info ────────────────────────────────────────────
 show_access_info() {
     local username=$1
     local password=$2
     local port=${3:-$DEFAULT_PORT}
     local credential_file=$4
+    local ip
+    ip=$(hostname -I | awk '{print $1}')
+
     echo
-    log_success "安装完成！"
+    divider
     echo
-    log_info "访问信息："
-    log_info "  URL: http://$(hostname -I | awk '{print $1}'):${port}"
+    echo -e "  ${GREEN}${BOLD}🎉 安装完成！${NC}"
+    echo
+    divider
+    echo
+    info "  ${BOLD}访问地址${NC}"
+    info "    ${CYAN}http://${ip}:${port}${NC}"
     if [ -n "$password" ]; then
-        log_info "初始登录信息（仅显示一次）:"
-        log_info "  用户名: ${username:-admin}"
-        log_info "  密码: $password"
+        echo
+        info "  ${BOLD}初始登录信息${NC}  (仅显示一次)"
+        info "    用户名: ${YELLOW}${BOLD}${username:-admin}${NC}"
+        info "    密码: ${YELLOW}${BOLD}$password${NC}"
         if [ -n "$credential_file" ]; then
-            log_info "  凭据文件: $credential_file"
+            info "    凭据文件: ${CYAN}${credential_file}${NC}"
         fi
     fi
     echo
-    log_info "服务管理命令："
-    log_info "  状态:  systemctl status $SERVICE_NAME"
-    log_info "  启动:   systemctl start $SERVICE_NAME"
-    log_info "  停止:    systemctl stop $SERVICE_NAME"
-    log_info "  重启: systemctl restart $SERVICE_NAME"
-    log_info "  日志:    journalctl -u $SERVICE_NAME -f"
+    divider
+    echo
+    info "  ${BOLD}常用命令${NC}"
+    info "    状态: ${CYAN}systemctl status $SERVICE_NAME${NC}"
+    info "    日志: ${CYAN}journalctl -u $SERVICE_NAME -f${NC}"
+    info "    重启: ${CYAN}systemctl restart $SERVICE_NAME${NC}"
+    echo
 }
 
 stop_service_quickly() {
@@ -529,50 +703,51 @@ stop_service_quickly() {
     local timeout_seconds="${WAIT_SERVICE_STOP_TIMEOUT:-10}"
 
     if ! systemctl is-active --quiet "$service_unit"; then
-        log_success "wait 服务未运行"
+        ok "服务未运行"
         return 0
     fi
 
-    log_step "停止 wait 服务..."
+    step "停止 wait-monitor 服务..."
     systemctl stop --no-block "$service_unit" >/dev/null 2>&1 || true
 
     local i
     for ((i = 0; i < timeout_seconds; i++)); do
         if ! systemctl is-active --quiet "$service_unit"; then
             systemctl reset-failed "$service_unit" >/dev/null 2>&1 || true
-            log_success "wait 服务已停止"
+            ok "服务已停止"
             return 0
         fi
         sleep 1
     done
 
-    log_info "wait 服务停止超过 ${timeout_seconds}s，强制结束旧进程..."
+    warn "服务停止超过 ${timeout_seconds}s，强制结束旧进程..."
     systemctl kill -s SIGKILL "$service_unit" >/dev/null 2>&1 || true
 
     for ((i = 0; i < 5; i++)); do
         if ! systemctl is-active --quiet "$service_unit"; then
             systemctl reset-failed "$service_unit" >/dev/null 2>&1 || true
-            log_success "wait 服务已强制停止"
+            ok "服务已强制停止"
             return 0
         fi
         sleep 1
     done
 
-    log_error "wait 服务未能停止，请手动检查: systemctl status ${service_unit}"
+    err "服务未能停止，请手动检查: systemctl status ${service_unit}"
     return 1
 }
 
-# Upgrade function
+# ── Upgrade ────────────────────────────────────────────────
 upgrade_wait() {
-    log_step "升级 wait..."
+    echo
+    step "升级 wait-monitor"
+    echo
 
     if ! is_installed; then
-        log_error "wait 未安装。请先安装它。"
+        err "wait-monitor 未安装，请先安装"
         return 1
     fi
-
     if ! check_systemd; then
-        log_error "未检测到 systemd。无法管理服务。"
+        err "未检测到 systemd"
         return 1
     fi
 
@@ -580,23 +755,27 @@ upgrade_wait() {
         return 1
     fi
 
-    log_step "备份当前二进制文件..."
     local backup_path="${BINARY_PATH}.backup"
     local backup_hash
     backup_hash="$(copy_backup_verified "$BINARY_PATH" "$backup_path")" || {
-        log_error "备份当前二进制失败，已中止升级"
+        err "备份当前二进制失败，已中止升级"
         systemctl start ${SERVICE_NAME}.service
         return 1
     }
     local current_port
+    local current_working_directory
     local configured_user
     current_port="$(current_service_port)"
+    current_working_directory="$(current_service_working_directory)"
     configured_user="$(current_service_user)"
     if [ -z "$current_port" ]; then
         current_port="$DEFAULT_PORT"
     fi
+    if [ -z "$current_working_directory" ]; then
+        current_working_directory="$DATA_DIR"
+    fi
     if [ -n "$configured_user" ] && [ "$configured_user" != "root" ]; then
-        ensure_service_account || log_info "未能确认专用服务账号存在，将保留当前服务文件配置"
+        ensure_service_account || warn "未能确认专用服务账号存在，将保留当前服务文件配置"
         RUNTIME_USER="$configured_user"
         RUNTIME_GROUP="$configured_user"
     else
@@ -605,172 +784,249 @@ upgrade_wait() {
     fi
     prepare_runtime_paths
 
-    local arch=$(detect_arch)
+    local arch
+    arch="$(detect_arch)"
     local file_name="wait-linux-${arch}"
     local download_url
     download_url="$(build_download_url "$file_name")"
 
-    log_step "下载最新版本..."
-    if ! download_release_asset "$download_url" "$BINARY_PATH"; then
-        log_error "下载失败，正在从备份恢复"
-        restore_backup_verified "$backup_path" "$BINARY_PATH" "$backup_hash" || log_error "恢复备份校验失败，请手动检查 ${backup_path}"
+    step "下载最新版本..."
+    TMP_DOWNLOAD_PATH="$(mktemp "$INSTALL_DIR/wait.download.XXXXXX")"
+    if ! download_release_asset "$download_url" "$TMP_DOWNLOAD_PATH"; then
+        err "下载失败，正在恢复"
+        restore_backup_verified "$backup_path" "$BINARY_PATH" "$backup_hash" || err "恢复备份校验失败，请手动检查 ${backup_path}"
         configure_binary_runtime_privileges "$current_port" || true
         systemctl start ${SERVICE_NAME}.service
         return 1
     fi
-    if ! verify_downloaded_release_file "$BINARY_PATH" "$file_name"; then
-        log_error "新二进制校验失败，恢复备份并终止"
-        restore_backup_verified "$backup_path" "$BINARY_PATH" "$backup_hash" || log_error "恢复备份校验失败，请手动检查 ${backup_path}"
+    if ! verify_downloaded_release_file "$TMP_DOWNLOAD_PATH" "$file_name"; then
+        err "新二进制校验失败，恢复备份并终止"
+        restore_backup_verified "$backup_path" "$BINARY_PATH" "$backup_hash" || err "恢复备份校验失败，请手动检查 ${backup_path}"
         configure_binary_runtime_privileges "$current_port" || true
         systemctl start ${SERVICE_NAME}.service
         return 1
     fi
+    chmod +x "$TMP_DOWNLOAD_PATH"
+    ok "下载完成"
 
-    chmod +x "$BINARY_PATH"
-    log_step "验证新二进制兼容性..."
-    if ! verify_binary_compatible "$BINARY_PATH"; then
-        log_error "新二进制不兼容，恢复备份并终止"
-        restore_backup_verified "$backup_path" "$BINARY_PATH" "$backup_hash" || log_error "恢复备份校验失败，请手动检查 ${backup_path}"
+    step "验证二进制兼容性..."
+    if ! verify_binary_compatible "$TMP_DOWNLOAD_PATH"; then
+        err "二进制文件不兼容，恢复备份并终止"
+        restore_backup_verified "$backup_path" "$BINARY_PATH" "$backup_hash" || err "恢复备份校验失败，请手动检查 ${backup_path}"
         configure_binary_runtime_privileges "$current_port" || true
         systemctl start ${SERVICE_NAME}.service
         return 1
     fi
-    if ! configure_binary_runtime_privileges "$current_port"; then
-        log_error "应用运行权限失败，恢复备份并终止"
-        restore_backup_verified "$backup_path" "$BINARY_PATH" "$backup_hash" || log_error "恢复备份校验失败，请手动检查 ${backup_path}"
-        configure_binary_runtime_privileges "$current_port" || true
-        systemctl start ${SERVICE_NAME}.service
-        return 1
-    fi
+    ok "二进制验证通过"
+    install -m 755 "$TMP_DOWNLOAD_PATH" "$BINARY_PATH"
+    rm -f "$TMP_DOWNLOAD_PATH"
+    TMP_DOWNLOAD_PATH=""
+    # configure_binary_runtime_privileges 现在只做幂等的 setcap -r 清理，不会失败，
+    # 原来的失败回滚分支已删除（review-2026-07-27 清理）。
+    configure_binary_runtime_privileges "$current_port"
 
-    log_step "重启 wait 服务..."
+    # 保留管理员维护的主 unit（bind 地址、Group、Environment、ExecStart flags 等），
+    # 仅用 drop-in 增加本项目负责的安全项。失败回滚时 drop-in 也必须恢复。
+    local security_dropin
+    local security_dropin_backup=""
+    security_dropin="$(systemd_security_dropin_path)"
+    if [ -f "$security_dropin" ]; then
+        security_dropin_backup="${security_dropin}.upgrade-backup"
+        cp -p "$security_dropin" "$security_dropin_backup"
+    fi
+    create_systemd_security_dropin "$current_port" "$current_working_directory"
+    systemctl daemon-reload
+
     systemctl start ${SERVICE_NAME}.service
-
     if systemctl is-active --quiet ${SERVICE_NAME}.service; then
+        ok "wait-monitor 升级成功"
         rm -f "$backup_path"
-        log_success "wait 升级成功"
     else
-        log_error "服务在升级后未能启动"
-        log_info "正在回滚到备份版本..."
-        restore_backup_verified "$backup_path" "$BINARY_PATH" "$backup_hash" || log_error "恢复备份校验失败，请手动检查 ${backup_path}"
+        err "服务升级后未能启动"
+        warn "正在回滚到备份版本..."
+        restore_backup_verified "$backup_path" "$BINARY_PATH" "$backup_hash" || err "恢复备份校验失败，请手动检查 ${backup_path}"
+        if [ -n "$security_dropin_backup" ] && [ -f "$security_dropin_backup" ]; then
+            mv -f "$security_dropin_backup" "$security_dropin"
+        else
+            rm -f "$security_dropin"
+        fi
+        systemctl daemon-reload
         configure_binary_runtime_privileges "$current_port" || true
         systemctl start ${SERVICE_NAME}.service || true
         return 1
     fi
+    if [ -n "$security_dropin_backup" ]; then
+        rm -f "$security_dropin_backup"
+    fi
 }
 
-# Uninstall function
+# ── Uninstall ──────────────────────────────────────────────
 uninstall_wait() {
-    log_step "卸载 wait..."
+    echo
+    step "卸载 wait-monitor"
+    echo
 
     if ! is_installed; then
-        log_info "wait 未安装"
+        warn "wait-monitor 未安装"
+        echo
         return 0
     fi
 
-    read -p "这将删除 wait。您确定吗？(Y/n): " confirm
+    read -r -p "  ${RED}确认删除 wait-monitor？${NC} (Y/n): " confirm
     if [[ $confirm =~ ^[Nn]$ ]]; then
-        log_info "卸载已取消"
+        info "  已取消"
+        echo
         return 0
     fi
 
     if check_systemd; then
-        log_step "停止并禁用服务..."
         systemctl stop ${SERVICE_NAME}.service >/dev/null 2>&1
         systemctl disable ${SERVICE_NAME}.service >/dev/null 2>&1
         rm -f "/etc/systemd/system/${SERVICE_NAME}.service"
+        rm -f "$(systemd_security_dropin_path)"
+        rmdir "/etc/systemd/system/${SERVICE_NAME}.service.d" 2>/dev/null || true
         systemctl daemon-reload
-        log_success "systemd 服务已删除"
+        ok "systemd 服务已移除"
     fi
 
-    log_step "删除二进制文件..."
     rm -f "$BINARY_PATH"
-    # 尝试在目录为空时删除该目录
-    rmdir "$INSTALL_DIR" 2>/dev/null || log_info "数据目录 $INSTALL_DIR 不为空，未删除"
-    log_success "wait 二进制文件已删除"
+    ok "二进制文件已删除"
+    rmdir "$INSTALL_DIR" 2>/dev/null || warn "数据目录 $INSTALL_DIR 不为空，已保留"
 
-    log_success "wait 卸载完成"
-    log_info "数据文件保留在 $DATA_DIR"
+    echo
+    ok "wait-monitor 卸载完成"
+    info "  数据文件保留在 ${CYAN}$DATA_DIR${NC}"
+    echo
 }
 
-# Show service status
+# ── Status / Logs / Restart / Stop ─────────────────────────
 show_status() {
-    if ! is_installed; then
-        log_error "wait 未安装"
-        return
-    fi
-    if ! check_systemd; then
-        log_error "未检测到 systemd。无法获取服务状态。"
-        return
-    fi
-    log_step "wait 服务状态:"
+    if ! is_installed; then err "wait-monitor 未安装"; return; fi
+    if ! check_systemd; then err "未检测到 systemd"; return; fi
+    step "wait-monitor 服务状态:"
+    echo
     systemctl status ${SERVICE_NAME}.service --no-pager -l
 }
 
-# Show service logs
 show_logs() {
-    if ! is_installed; then
-        log_error "wait 未安装"
-        return
-    fi
-    if ! check_systemd; then
-        log_error "未检测到 systemd。无法获取服务日志。"
-        return
-    fi
-    log_step "查看 wait 服务日志..."
+    if ! is_installed; then err "wait-monitor 未安装"; return; fi
+    if ! check_systemd; then err "未检测到 systemd"; return; fi
+    step "查看 wait-monitor 服务日志:"
+    echo
     journalctl -u ${SERVICE_NAME} -f --no-pager
 }
 
-# Restart service
 restart_service() {
-    if ! is_installed; then
-        log_error "wait 未安装"
-        return
-    fi
-    if ! check_systemd; then
-        log_error "未检测到 systemd。无法重启服务。"
-        return
-    fi
-    log_step "重启 wait 服务..."
+    if ! is_installed; then err "wait-monitor 未安装"; return; fi
+    if ! check_systemd; then err "未检测到 systemd"; return; fi
+    step "重启 wait-monitor 服务..."
     systemctl restart ${SERVICE_NAME}.service
     if systemctl is-active --quiet ${SERVICE_NAME}.service; then
-        log_success "服务重启成功"
+        ok "服务已重启"
     else
-        log_error "服务重启失败"
+        err "重启失败"
     fi
 }
 
-# Stop service
 stop_service() {
-    if ! is_installed; then
-        log_error "wait 未安装"
-        return
-    fi
-    if ! check_systemd; then
-        log_error "未检测到 systemd。无法停止服务。"
-        return
-    fi
-    log_step "停止 wait 服务..."
+    if ! is_installed; then err "wait-monitor 未安装"; return; fi
+    if ! check_systemd; then err "未检测到 systemd"; return; fi
+    step "停止 wait-monitor 服务..."
     systemctl stop ${SERVICE_NAME}.service
-    log_success "服务已停止"
+    ok "服务已停止"
 }
 
-
-# Main menu
-main_menu() {
-    show_banner
-    echo "请选择操作："
-    echo "  1) 安装 wait"
-    echo "  2) 升级 wait"
-    echo "  3) 卸载 wait"
-    echo "  4) 查看状态"
-    echo "  5) 查看日志"
-    echo "  6) 重启服务"
-    echo "  7) 停止服务"
-    echo "  8) 退出"
+# ── Uninstall agent ────────────────────────────────────────
+uninstall_agent() {
+    echo
+    step "卸载 wait-agent"
     echo
 
-    read -p "输入选项 [1-8]: " choice
+    # Detect if there are any known agent service names
+    local agent_services=("wait-agent" "wait_monitor_agent")
+
+    local found_any=false
+    if check_systemd; then
+        for svc in "${agent_services[@]}"; do
+            if systemctl list-unit-files 2>/dev/null | grep -q "${svc}.service"; then
+                found_any=true
+                step "停止并移除 systemd 服务: $svc"
+                systemctl stop "${svc}.service" 2>/dev/null
+                systemctl disable "${svc}.service" 2>/dev/null
+                rm -f "/etc/systemd/system/${svc}.service"
+                ok "服务已移除: $svc"
+            fi
+        done
+        systemctl daemon-reload
+    fi
+
+    # Check for OpenRC services
+    for svc in "${agent_services[@]}"; do
+        if [ -f "/etc/init.d/${svc}" ]; then
+            found_any=true
+            rc-service "${svc}" stop 2>/dev/null
+            rc-update del "${svc}" default 2>/dev/null
+            rm -f "/etc/init.d/${svc}"
+            ok "服务已移除: $svc (OpenRC)"
+        fi
+    done
+
+    # Remove common install directories
+    local agent_dirs=("/opt/wait" "/opt/wait-agent" "/usr/local/wait" "$HOME/.wait")
+    for dir in "${agent_dirs[@]}"; do
+        if [ -d "$dir" ] && [ -f "$dir/agent" ]; then
+            found_any=true
+            rm -rf "$dir"
+            ok "目录已删除: $dir"
+        fi
+    done
+
+    # macOS launchd
+    if [ "$(uname -s)" = "Darwin" ]; then
+        local plists=(
+            "/Library/LaunchDaemons/com.wait.wait-agent.plist"
+            "$HOME/Library/LaunchAgents/com.wait.wait-agent.plist"
+        )
+        for plist in "${plists[@]}"; do
+            if [ -f "$plist" ]; then
+                found_any=true
+                launchctl bootout system "$plist" 2>/dev/null || true
+                launchctl bootout "gui/$(id -u)" "$plist" 2>/dev/null || true
+                rm -f "$plist"
+                ok "launchd 服务已移除: $plist"
+            fi
+        done
+    fi
+
+    if [ "$found_any" = true ]; then
+        echo
+        ok "wait-agent 卸载完成"
+    else
+        echo
+        warn "未发现已安装的 agent 痕迹"
+    fi
+    echo
+}
+
+# ── Main menu ──────────────────────────────────────────────
+main_menu() {
+    show_banner
+    echo
+    info "  ${BOLD}1)${NC}  安装 wait-monitor"
+    info "  ${BOLD}2)${NC}  升级 wait-monitor"
+    info "  ${BOLD}3)${NC}  卸载 wait-monitor"
+    divider
+    info "  ${BOLD}4)${NC}  查看状态"
+    info "  ${BOLD}5)${NC}  查看日志"
+    info "  ${BOLD}6)${NC}  重启服务"
+    info "  ${BOLD}7)${NC}  停止服务"
+    info "  ${BOLD}8)${NC}  卸载 agent"
+    divider
+    info "  ${BOLD}9)${NC}  退出"
+    echo
+
+    read -r -p "  选择 [1-9]: " choice
+    echo
 
     case $choice in
         1) install_binary ;;
@@ -780,11 +1036,12 @@ main_menu() {
         5) show_logs ;;
         6) restart_service ;;
         7) stop_service ;;
-        8) exit 0 ;;
-        *) log_error "无效选项" ;;
+        8) uninstall_agent ;;
+        9) exit 0 ;;
+        *) err "无效选项" ;;
     esac
 }
 
-# Main execution
+# ── Entry ──────────────────────────────────────────────────
 check_root
 main_menu

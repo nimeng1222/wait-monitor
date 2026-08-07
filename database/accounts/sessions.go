@@ -15,6 +15,7 @@ import (
 	"github.com/wait/wait/database/models"
 	messageevent "github.com/wait/wait/database/models/messageEvent"
 	"github.com/wait/wait/utils"
+	"github.com/wait/wait/utils/connectionregistry"
 	"github.com/wait/wait/utils/geoip"
 	"github.com/wait/wait/utils/messageSender"
 	"gorm.io/gorm"
@@ -182,6 +183,7 @@ func DeleteSession(session string) (err error) {
 			return result.Error
 		}
 	}
+	connectionregistry.RevokeAdminSession(SessionPublicID(session))
 	return nil
 }
 
@@ -191,6 +193,7 @@ func DeleteAllSessions() error {
 	if result.Error != nil {
 		return result.Error
 	}
+	connectionregistry.RevokeAllAdmins()
 	return nil
 }
 
@@ -198,7 +201,11 @@ func DeleteAllSessions() error {
 // 用于改密后仅失效目标用户自己的会话，避免像 DeleteAllSessions 那样误伤其他管理员。
 func DeleteSessionsByUUID(uuid string) error {
 	db := dbcore.GetDBInstance()
-	return db.Where("uuid = ?", uuid).Delete(&models.Session{}).Error
+	if err := db.Where("uuid = ?", uuid).Delete(&models.Session{}).Error; err != nil {
+		return err
+	}
+	connectionregistry.RevokeAdminUser(uuid)
+	return nil
 }
 
 // DeleteExpiredSessions 删除所有已过期的 session。

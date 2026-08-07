@@ -18,6 +18,7 @@ import (
 	"github.com/wait/wait/api"
 	"github.com/wait/wait/config"
 	"github.com/wait/wait/database/accounts"
+	"github.com/wait/wait/utils/connectionregistry"
 	"github.com/wait/wait/utils/rpc"
 	"github.com/wait/wait/ws"
 )
@@ -139,9 +140,17 @@ func dispatchRPCCallAsync(writer *queuedRPCWriter, inFlight chan struct{}, ctx c
 // params: 方法参数
 func OnInternalRequest(ctx context.Context, group string, method string, params interface{}) *rpc.JsonRpcResponse {
 	// 检查私有站点
-	PrivateSite, _ := config.GetAs[bool](config.PrivateSiteKey)
+	privateSite, err := config.GetAs[bool](config.PrivateSiteKey, false)
+	if err != nil {
+		// review-2026-08-07 P1-config：缺失行由 GetAs 初始化；其他读取错误必须
+		// fail-closed，避免损坏配置意外暴露 guest-only 数据。
+		if group == "guest" {
+			return rpc.ErrorResponse(nil, rpc.PermissionDenied, "Private-site configuration unavailable", nil)
+		}
+		return rpc.ErrorResponse(nil, rpc.InternalError, "Failed to read private-site configuration", nil)
+	}
 
-	if PrivateSite && group == "guest" {
+	if privateSite && group == "guest" {
 		return rpc.ErrorResponse(nil, rpc.PermissionDenied, "Private site enabled, please login first", nil)
 	}
 
@@ -202,6 +211,18 @@ func OnRpcRequest(c *gin.Context) {
 		conn := ws.NewSafeConn(_conn)
 		permissionGroup := detectPermissionGroup(c)
 		meta := buildContextMeta(c, permissionGroup)
+		releaseRevocation := func() {}
+		switch permissionGroup {
+		case "admin":
+			if api.IsAPIKeyRequest(c) {
+				releaseRevocation = connectionregistry.RegisterAPIKeyAdmin(func() { _ = conn.Close() })
+			} else {
+				sessionID := accounts.SessionPublicID(api.ContextString(c, "session"))
+				releaseRevocation = connectionregistry.RegisterAdmin(sessionID, meta.UserUUID, func() { _ = conn.Close() })
+			}
+		case "client":
+			releaseRevocation = connectionregistry.RegisterAgent(meta.ClientUUID, func() { _ = conn.Close() })
+		}
 		writer := newQueuedRPCWriter(conn, rpcResponseQueueSize)
 		// 订阅仪表盘推送：连接存活期间，agent 上报/上下线变化会经此 writer 推送。
 		RegisterSubscriber(writer, permissionGroup)
@@ -209,6 +230,7 @@ func OnRpcRequest(c *gin.Context) {
 		// defer LIFO：连接退出时先 UnregisterSubscriber 摘掉推送订阅，
 		// 再 close writer 停止写 goroutine，最后关闭底层连接。
 		defer conn.Close()
+		defer releaseRevocation()
 		defer writer.close()
 		defer UnregisterSubscriber(writer)
 		for {

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"sync"
 	"time"
 
 	"github.com/dop251/goja"
@@ -23,9 +24,10 @@ var (
 
 type JavaScriptSender struct {
 	Addition
+	runtimeMu          sync.Mutex
 	vm                 *goja.Runtime
 	noopProgram        *goja.Program
-	scheduledCallbacks chan goja.Value
+	scheduledCallbacks chan func() error
 }
 
 func (j *JavaScriptSender) GetName() string {
@@ -37,6 +39,12 @@ func (j *JavaScriptSender) GetConfiguration() factory.Configuration {
 }
 
 func (j *JavaScriptSender) Init() error {
+	j.runtimeMu.Lock()
+	defer j.runtimeMu.Unlock()
+	return j.initLocked()
+}
+
+func (j *JavaScriptSender) initLocked() error {
 	if j.Addition.Script == "" {
 		return errors.New("JavaScript script is empty")
 	}
@@ -44,7 +52,7 @@ func (j *JavaScriptSender) Init() error {
 	// 创建 JavaScript 运行时
 	j.vm = goja.New()
 	j.vm.SetMaxCallStackSize(1024)
-	j.scheduledCallbacks = make(chan goja.Value, 32)
+	j.scheduledCallbacks = make(chan func() error, 32)
 
 	// 预编译一个 no-op 程序,用于驱动微任务队列
 	prog, errc := goja.Compile("noop.js", "void 0", false)
@@ -81,15 +89,23 @@ func (j *JavaScriptSender) Init() error {
 }
 
 func (j *JavaScriptSender) Destroy() error {
-	if j.vm != nil {
-		j.vm = nil
-	}
+	j.runtimeMu.Lock()
+	defer j.runtimeMu.Unlock()
+	j.vm = nil
+	j.noopProgram = nil
+	j.scheduledCallbacks = nil
 	return nil
 }
 
 func (j *JavaScriptSender) SendTextMessage(message, title string) error {
+	j.runtimeMu.Lock()
+	defer j.runtimeMu.Unlock()
+	return j.sendTextMessageLocked(message, title)
+}
+
+func (j *JavaScriptSender) sendTextMessageLocked(message, title string) error {
 	if j.vm == nil {
-		if err := j.Init(); err != nil {
+		if err := j.initLocked(); err != nil {
 			return err
 		}
 	}
@@ -110,8 +126,14 @@ func (j *JavaScriptSender) SendTextMessage(message, title string) error {
 }
 
 func (j *JavaScriptSender) SendEvent(event models.EventMessage) error {
+	j.runtimeMu.Lock()
+	defer j.runtimeMu.Unlock()
+	return j.sendEventLocked(event)
+}
+
+func (j *JavaScriptSender) sendEventLocked(event models.EventMessage) error {
 	if j.vm == nil {
-		if err := j.Init(); err != nil {
+		if err := j.initLocked(); err != nil {
 			return err
 		}
 	}
@@ -120,13 +142,13 @@ func (j *JavaScriptSender) SendEvent(event models.EventMessage) error {
 	sendEventValue := j.vm.Get("sendEvent")
 	if sendEventValue == nil || goja.IsUndefined(sendEventValue) {
 		// 如果没有定义 sendEvent,则回退到使用 SendTextMessage
-		return j.fallbackToTextMessage(event)
+		return j.fallbackToTextMessageLocked(event)
 	}
 
 	sendEventFunc, ok := goja.AssertFunction(sendEventValue)
 	if !ok {
 		// 如果 sendEvent 不是函数,回退到 SendTextMessage
-		return j.fallbackToTextMessage(event)
+		return j.fallbackToTextMessageLocked(event)
 	}
 
 	// 将 EventMessage 转换为 JavaScript 对象
@@ -150,7 +172,7 @@ func (j *JavaScriptSender) SendEvent(event models.EventMessage) error {
 }
 
 // fallbackToTextMessage 当没有定义 sendEvent 时,回退到使用文本消息格式
-func (j *JavaScriptSender) fallbackToTextMessage(event models.EventMessage) error {
+func (j *JavaScriptSender) fallbackToTextMessageLocked(event models.EventMessage) error {
 	// 构建简单的文本消息
 	message := fmt.Sprintf("%s%s%s\nEvent: %s\nMessage: %s\nTime: %s",
 		event.Emoji, event.Emoji, event.Emoji,
@@ -176,7 +198,7 @@ func (j *JavaScriptSender) fallbackToTextMessage(event models.EventMessage) erro
 			event.Time.Format(time.RFC3339))
 	}
 
-	return j.SendTextMessage(message, event.Event)
+	return j.sendTextMessageLocked(message, event.Event)
 }
 
 // runMicrotasks 安全地推动 goja 的微任务队列(例如 Promise 回调)
@@ -248,7 +270,14 @@ func (j *JavaScriptSender) setupGlobals() {
 				return
 			}
 			select {
-			case callbacks <- callback:
+			case callbacks <- func() error {
+				fn, ok := goja.AssertFunction(callback)
+				if !ok {
+					return nil
+				}
+				_, err := fn(goja.Undefined())
+				return err
+			}:
 			default:
 			}
 		}()
@@ -356,14 +385,24 @@ func (j *JavaScriptSender) drainScheduledCallbacks() error {
 	for {
 		select {
 		case callback := <-j.scheduledCallbacks:
-			if fn, ok := goja.AssertFunction(callback); ok {
-				if _, err := fn(goja.Undefined()); err != nil {
+			if callback != nil {
+				if err := callback(); err != nil {
 					return normalizeJavaScriptError(err)
 				}
 			}
 		default:
 			return nil
 		}
+	}
+}
+
+func enqueueVMCallback(queue chan func() error, callback func() error) {
+	if queue == nil || callback == nil {
+		return
+	}
+	select {
+	case queue <- callback:
+	default:
 	}
 }
 

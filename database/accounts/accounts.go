@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/wait/wait/config"
 	"github.com/wait/wait/database/dbcore"
 	"github.com/wait/wait/database/models"
 	"github.com/wait/wait/utils"
@@ -16,6 +18,17 @@ import (
 	"github.com/google/uuid"
 	"golang.org/x/crypto/bcrypt"
 )
+
+var (
+	ErrLastSSOBinding = fmt.Errorf("cannot remove the last SSO binding while password login is disabled")
+	loginMethodMu     sync.Mutex
+)
+
+func AcquireLoginMethodChangeLock() func() {
+	loginMethodMu.Lock()
+	var once sync.Once
+	return func() { once.Do(loginMethodMu.Unlock) }
+}
 
 const (
 	legacyPasswordSalt = "06Wm4Jv1Hkxx"
@@ -208,6 +221,43 @@ func UnbindExternalAccount(uuid string) error {
 		return err
 	}
 	return nil
+}
+
+func HasSSOBoundAccount() (bool, error) {
+	db := dbcore.GetDBInstance()
+	var count int64
+	if err := db.Model(&models.User{}).Where("TRIM(sso_id) <> ''").Count(&count).Error; err != nil {
+		return false, err
+	}
+	return count > 0, nil
+}
+
+// UnbindExternalAccountSafely prevents concurrent requests from removing the
+// final SSO binding when password login is disabled.
+func UnbindExternalAccountSafely(uuid string) error {
+	release := AcquireLoginMethodChangeLock()
+	defer release()
+	passwordLoginDisabled, err := config.GetAs[bool](config.DisablePasswordLoginKey, false)
+	if err != nil {
+		return fmt.Errorf("read password login configuration: %w", err)
+	}
+	return unbindExternalAccountWithState(uuid, passwordLoginDisabled)
+}
+
+func unbindExternalAccountWithState(uuid string, passwordLoginDisabled bool) error {
+	if passwordLoginDisabled {
+		db := dbcore.GetDBInstance()
+		var otherBindings int64
+		if err := db.Model(&models.User{}).
+			Where("uuid <> ? AND TRIM(sso_id) <> ''", uuid).
+			Count(&otherBindings).Error; err != nil {
+			return err
+		}
+		if otherBindings == 0 {
+			return ErrLastSSOBinding
+		}
+	}
+	return UnbindExternalAccount(uuid)
 }
 
 func UpdateUser(uuid string, name, password, sso_type *string) error {

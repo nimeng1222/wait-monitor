@@ -40,6 +40,21 @@ func UpdateUser(c *gin.Context) {
 			api.RespondError(c, http.StatusUnauthorized, "Unauthorized")
 			return
 		}
+		// API Key 不能改密码。
+		//
+		// 原实现把 current_password 二次验证包在 `actor == req.Uuid` 里，而 API Key
+		// 的 actor 是 SHA-256 派生出来的稳定 UUID，永远不等于任何真实用户 UUID ——
+		// 于是整段二次验证被跳过。后果：任何拿到面板 API Key 的东西（CI、监控集成、
+		// 日志里泄露的 Bearer 头）都能把管理员密码改掉，UpdateUser 随后还会
+		// DeleteSessionsByUUID 把本人踢下线。API Key 本身没有"当前密码"可以出示，
+		// 所以正确的做法不是补验证，而是禁止这条路径改密码。
+		// review-2026-07-26 P1-2
+		if api.IsAPIKeyRequest(c) {
+			api.RespondError(c, http.StatusForbidden,
+				"Password changes are not allowed with an API key; sign in as the account owner")
+			return
+		}
+
 		if actor == req.Uuid {
 			user, err := accounts.GetUserByUUID(req.Uuid)
 			if err != nil {

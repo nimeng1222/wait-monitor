@@ -1,6 +1,7 @@
 package tasks
 
 import (
+	"context"
 	"time"
 
 	"github.com/wait/wait/database/dbcore"
@@ -143,21 +144,26 @@ func DeletePingRecordsBefore(time time.Time) error {
 	return err
 }
 
+// DeletePingRecords 删除指定任务的 ping 记录。
+//
+// 与 DeleteAllPingRecords 一致：命中 0 行不是错误。原实现在 RowsAffected == 0 时
+// 返回 ErrRecordNotFound，还顺带把真正的 result.Error **吞掉**（那一行永远到不了）——
+// 于是"删了个空任务"会报错，而"删除时数据库出错"反而可能被当成成功。
+// review-2026-07-26 复审
 func DeletePingRecords(id []uint) error {
 	db := dbcore.GetDBInstance()
 	result := db.Where("task_id IN ?", id).Delete(&models.PingRecord{})
-	if result.RowsAffected == 0 {
-		return gorm.ErrRecordNotFound
-	}
 	return result.Error
 }
 
+// DeleteAllPingRecords 清空 ping 记录表。
+//
+// 空表不是错误：这个函数被 60 秒一次的定时清理调用，原实现在 RowsAffected == 0 时
+// 返回 ErrRecordNotFound，于是"本来就没有可删的记录"这个完全正常的状态，会让调用方
+// 每分钟打一条错误日志。真正的错误只有 result.Error。review-2026-07-26 P2
 func DeleteAllPingRecords() error {
 	db := dbcore.GetDBInstance()
 	result := db.Exec("DELETE FROM ping_records")
-	if result.RowsAffected == 0 {
-		return gorm.ErrRecordNotFound
-	}
 	return result.Error
 }
 func ReloadPingSchedule() error {
@@ -170,16 +176,33 @@ func ReloadPingSchedule() error {
 }
 
 func GetPingRecords(uuid string, taskId int, start, end time.Time) ([]models.PingRecord, error) {
+	return getPingRecords(context.Background(), uuid, taskId, start, end, 0)
+}
+
+// GetPingRecordsLimited applies the result bound in SQL so public history
+// requests never load an unbounded matching set before downsampling it.
+func GetPingRecordsLimited(ctx context.Context, uuid string, taskId int, start, end time.Time, maxCount int) ([]models.PingRecord, error) {
+	if maxCount <= 0 {
+		return nil, nil
+	}
+	return getPingRecords(ctx, uuid, taskId, start, end, maxCount)
+}
+
+func getPingRecords(ctx context.Context, uuid string, taskId int, start, end time.Time, maxCount int) ([]models.PingRecord, error) {
 	db := dbcore.GetDBInstance()
 	var records []models.PingRecord
-	dbQuery := db.Model(&models.PingRecord{})
+	dbQuery := db.WithContext(ctx).Model(&models.PingRecord{})
 	if uuid != "" {
 		dbQuery = dbQuery.Where("client = ?", uuid)
 	}
 	if taskId >= 0 {
 		dbQuery = dbQuery.Where("task_id = ?", uint(taskId))
 	}
-	if err := dbQuery.Where("time >= ? AND time <= ?", start, end).Order("time DESC").Find(&records).Error; err != nil {
+	dbQuery = dbQuery.Where("time >= ? AND time <= ?", start, end).Order("time DESC")
+	if maxCount > 0 {
+		dbQuery = dbQuery.Limit(maxCount)
+	}
+	if err := dbQuery.Find(&records).Error; err != nil {
 		return nil, err
 	}
 	return records, nil

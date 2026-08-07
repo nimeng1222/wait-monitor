@@ -63,13 +63,13 @@ type Legacy struct {
 	CustomHead string `json:"custom_head" default:""`
 	CustomBody string `json:"custom_body" default:""`
 	// 通知
-		NotificationEnabled        bool    `json:"notification_enabled" default:"false"` // 通知总开关（默认关闭，避免新装即推送）
-		NotificationMethod         string  `json:"notification_method" default:"none"`
-		NotificationTemplate       string  `json:"notification_template" default:"{{emoji}}{{emoji}}{{emoji}}\nEvent: {{event}}\nClients: {{client}}\nMessage: {{message}}\nTime: {{time}}"`
-		ExpireNotificationEnabled  bool    `json:"expire_notification_enabled" default:"false"` // 是否启用过期通知（默认关闭）
-		ExpireNotificationLeadDays int     `json:"expire_notification_lead_days" default:"7"`   // 过期前多少天通知，默认7天
-		LoginNotification          bool    `json:"login_notification" default:"false"`           // 登录通知（默认关闭）
-	TrafficLimitPercentage     float64 `json:"traffic_limit_percentage" default:"80.00"`   // 流量限制百分比，默认80.00%
+	NotificationEnabled        bool    `json:"notification_enabled" default:"false"` // 通知总开关（默认关闭，避免新装即推送）
+	NotificationMethod         string  `json:"notification_method" default:"none"`
+	NotificationTemplate       string  `json:"notification_template" default:"{{emoji}}{{emoji}}{{emoji}}\nEvent: {{event}}\nClients: {{client}}\nMessage: {{message}}\nTime: {{time}}"`
+	ExpireNotificationEnabled  bool    `json:"expire_notification_enabled" default:"false"` // 是否启用过期通知（默认关闭）
+	ExpireNotificationLeadDays int     `json:"expire_notification_lead_days" default:"7"`   // 过期前多少天通知，默认7天
+	LoginNotification          bool    `json:"login_notification" default:"false"`          // 登录通知（默认关闭）
+	TrafficLimitPercentage     float64 `json:"traffic_limit_percentage" default:"80.00"`    // 流量限制百分比，默认80.00%
 	// Record
 	RecordEnabled          bool `json:"record_enabled" default:"true"`          // 是否启用记录功能
 	RecordPreserveTime     int  `json:"record_preserve_time" default:"720"`     // 记录保留时间，单位小时，默认30天
@@ -112,6 +112,12 @@ const (
 	RecordPreserveTimeKey         = "record_preserve_time"
 	PingRecordPreserveTimeKey     = "ping_record_preserve_time"
 	UpdatedAtKey                  = "updated_at"
+
+	// 临时分享链接。拼写沿用历史数据里已有的 "tempory"（而非 temporary），
+	// 改名会让已有部署的分享链接失效。消费方见 api/Auth.go 的 hasTempAccess
+	// 与 public/public.go 的 temp_key cookie 逻辑。review-2026-07-26 P0-8
+	TemporyShareTokenKey         = "tempory_share_token"
+	TemporyShareTokenExpireAtKey = "tempory_share_token_expire_at"
 )
 
 func (Legacy) TableName() string {

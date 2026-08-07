@@ -105,6 +105,29 @@ func OAuthCallback(c *gin.Context) {
 		return
 	}
 
+	// 开了 2FA 就必须过第二因素，OAuth 也不例外。
+	//
+	// 原实现在这里直接签发 30 天 admin 会话，从未读过 user.TwoFactor：管理员配了
+	// TOTP、/api/me 也在回报 2fa_enabled=true，但攻破那个 GitHub 账号即可完整绕过。
+	// 这里改成先落一个 5 分钟的"待验证"状态（Cookie 只带随机引用 token，UUID 不出
+	// 服务端），再由 POST /api/oauth/2fa 校验 TOTP 后才发会话。
+	// review-2026-07-26 P1-3
+	if user.TwoFactor != "" {
+		pendingToken, err := accounts.StorePendingOAuth2FA(user.UUID)
+		if err != nil {
+			api.RespondErrorInternal(c, http.StatusInternalServerError, "Request failed", err)
+			return
+		}
+		utils.SetCookieSameSite(c, accounts.PendingOAuth2FACookie, pendingToken,
+			accounts.PendingOAuth2FACookieMaxAge, "/", "", true, http.SameSiteStrictMode)
+		auditlog.Log(c.ClientIP(), user.UUID, "OAuth login pending 2FA verification", "auth")
+		// 跳 /admin 而不是 /login：SPA 里**没有** /login 路由（routes.tsx 的通配
+		// 分支会把它渲染成 404 页），而 /admin 在未登录时正好渲染 LoginCard，
+		// LoginCard 挂载后会探测待验证状态并显示验证码输入框。
+		c.Redirect(302, "/admin?oauth_2fa=1")
+		return
+	}
+
 	// 创建会话
 	session, err := accounts.CreateSession(user.UUID, 2592000, c.Request.UserAgent(), c.ClientIP(), "oauth")
 	if err != nil {

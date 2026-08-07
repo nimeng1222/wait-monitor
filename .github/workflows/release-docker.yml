@@ -4,6 +4,11 @@ on:
   release:
     types: [published]
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (for example v1.2.3)"
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -12,6 +17,7 @@ permissions:
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
+  RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.event.release.tag_name }}
 
 jobs:
   build-and-push-multi-arch:
@@ -23,6 +29,22 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Validate release tag
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ env.RELEASE_TAG }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "tag must be a semantic version such as v1.2.3: $RELEASE_TAG" >&2
+            exit 1
+          fi
+          git fetch --tags --force
+          git checkout --detach "refs/tags/$RELEASE_TAG"
 
       - name: Verify embedded frontend assets
         run: |
@@ -31,7 +53,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: "1.26.4"
+          go-version: "1.26.5"
 
       - name: Install Zig
         run: |
@@ -49,8 +71,8 @@ jobs:
           CGO_ENABLED: 1
           GIN_MODE: release
         run: |
-          VERSION="${{ github.event.release.tag_name }}"
-          VERSION_HASH="${{ github.sha }}"
+          VERSION="$RELEASE_TAG"
+          VERSION_HASH="$(git rev-parse HEAD)"
           LDFLAGS="-s -w -X github.com/wait/wait/utils.CurrentVersion=${VERSION} -X github.com/wait/wait/utils.VersionHash=${VERSION_HASH}"
 
           echo "Building for linux/amd64..."
@@ -78,7 +100,7 @@ jobs:
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           tags: |
-            type=raw,value=${{ github.event.release.tag_name }}
+            type=raw,value=${{ env.RELEASE_TAG }}
             type=raw,value=latest
 
       - name: Build and push Docker image

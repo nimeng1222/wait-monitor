@@ -106,11 +106,10 @@ func backupSQLiteTo(destDBPath string) error {
 	return nil
 }
 
-// sanitizeBackupDatabase 对备份副本中的敏感凭据列做脱敏（纵深防御，audit-M2）。
-// 清空 clients.token（agent 认证凭据，明文）与 sessions.session（会话劫持凭据）。
-// accounts.passwd 为 bcrypt 哈希（非明文），保留以便灾难恢复后管理员仍可登录。
-// 注意：M1（token 哈希存储）完成后 clients.token 将变为哈希，此处清空仍合理（避免哈希泄露）。
-func sanitizeBackupDatabase(destDBPath string) error {
+// sanitizeBackupDatabase clears live administrator sessions from every
+// downloadable database. A sanitized export additionally removes agent token
+// hashes; a recoverable backup retains them so restored agents can reconnect.
+func sanitizeBackupDatabase(destDBPath string, sanitizedExport bool) error {
 	// 仅对 SQLite 副本脱敏（VACUUM INTO 产物已关闭，可安全打开）。
 	dsn := fmt.Sprintf("file:%s?mode=rwc&_busy_timeout=5000", destDBPath)
 	sanitizerDB, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{})
@@ -124,10 +123,20 @@ func sanitizeBackupDatabase(destDBPath string) error {
 	}()
 
 	// 容错：表/列可能因 schema 演进而缺失，用 Exec 忽略单条失败继续后续。
-	for _, stmt := range []string{
-		`UPDATE clients SET token = '' WHERE token IS NOT NULL AND token != ''`,
-		`UPDATE sessions SET session = '' WHERE session IS NOT NULL AND session != ''`,
-	} {
+	statements := []string{`DELETE FROM sessions`}
+	if sanitizedExport {
+		// Keep rows structurally valid and unique while making the credential
+		// unusable: presented values with the sha256: storage prefix are rejected.
+		statements = append(statements,
+			`UPDATE clients SET token = 'sha256:redacted-' || uuid WHERE token IS NOT NULL AND token != ''`,
+			`UPDATE users SET passwd = '!', sso_id = '', sso_type = '', two_factor = ''`,
+			`UPDATE configs SET value = '""' WHERE key IN ('api_key', 'api_key_hash', 'tempory_share_token')`,
+			`UPDATE configs SET value = '0' WHERE key = 'tempory_share_token_expire_at'`,
+			`UPDATE oidc_providers SET addition = '{}'`,
+			`UPDATE message_sender_providers SET addition = '{}'`,
+		)
+	}
+	for _, stmt := range statements {
 		if result := sanitizerDB.Exec(stmt); result.Error != nil {
 			log.Printf("[backup] sanitization statement skipped (may be benign): %q -> %v", stmt, result.Error)
 		}
@@ -137,6 +146,14 @@ func sanitizeBackupDatabase(destDBPath string) error {
 
 // DownloadBackup 用于打包 ./data 目录及数据库文件为 zip 并通过 HTTP 下载
 func DownloadBackup(c *gin.Context) {
+	downloadBackup(c, false)
+}
+
+func DownloadSanitizedExport(c *gin.Context) {
+	downloadBackup(c, true)
+}
+
+func downloadBackup(c *gin.Context, sanitizedExport bool) {
 	// 1) 创建临时目录
 	tempDir, err := os.MkdirTemp("", "wait-backup-*")
 	if err != nil {
@@ -160,8 +177,7 @@ func DownloadBackup(c *gin.Context) {
 			api.RespondError(c, http.StatusInternalServerError, fmt.Sprintf("Error backing up sqlite database: %v", err))
 			return
 		}
-		// 脱敏备份副本中的明文凭据（audit-M2），非 SQLite 路径无法用此方式，跳过。
-		if err := sanitizeBackupDatabase(destDB); err != nil {
+		if err := sanitizeBackupDatabase(destDB, sanitizedExport); err != nil {
 			api.RespondError(c, http.StatusInternalServerError, fmt.Sprintf("Error sanitizing backup database: %v", err))
 			return
 		}
@@ -179,9 +195,14 @@ func DownloadBackup(c *gin.Context) {
 	}
 
 	// 4) 开始写出 ZIP（以临时目录为根）
-	backupFileName := fmt.Sprintf("backup-%d.zip", time.Now().UnixMicro())
+	prefix := "backup"
+	if sanitizedExport {
+		prefix = "sanitized-export"
+	}
+	backupFileName := fmt.Sprintf("%s-%d.zip", prefix, time.Now().UnixMicro())
 	c.Writer.Header().Set("Content-Type", "application/zip")
 	c.Writer.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"%s\"", backupFileName))
+	c.Writer.Header().Set("X-Wait-Backup-Kind", prefix)
 
 	zipWriter := zip.NewWriter(c.Writer)
 	defer zipWriter.Close()

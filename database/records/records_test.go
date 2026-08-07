@@ -513,3 +513,9 @@ func TestGetLoadRecordsCombinedStreamMaxCount(t *testing.T) {
 	assert.NoError(t, err)
 	assert.LessOrEqual(t, len(collected), 50, "maxCount should strictly limit output")
 }
+
+func TestHistoryScanLimitIsDerivedAndHardCapped(t *testing.T) {
+	assert.Equal(t, defaultHistoryResultLimit*historyScanRowsPerResult, historyScanLimit(0))
+	assert.Equal(t, 10*historyScanRowsPerResult, historyScanLimit(10))
+	assert.Equal(t, maxHistoryRawRowsPerQuery, historyScanLimit(maxHistoryRawRowsPerQuery))
+}

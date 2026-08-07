@@ -18,10 +18,15 @@ import (
 	"github.com/wait/wait/common"
 	"github.com/wait/wait/database/models"
 	"github.com/wait/wait/database/tasks"
+	"github.com/wait/wait/utils/connectionregistry"
 	logutil "github.com/wait/wait/utils/log"
 	"github.com/wait/wait/utils/notifier"
 	"github.com/wait/wait/ws"
 )
+
+// clientReportReadLimit 是 agent 上报连接的单帧读取上限。
+// 与 /api/rpc2 和 agent 侧保持一致（1MiB）。review-2026-07-26 复审
+const clientReportReadLimit int64 = 1 << 20
 
 const (
 	defaultReadWait    = 11 * time.Second
@@ -172,6 +177,10 @@ func WebSocketReport(c *gin.Context) {
 		return
 	}
 	conn := ws.NewSafeConn(unsafeConn)
+	// 单帧读上限：agent 上报的是小 JSON，1MiB 与 /api/rpc2、agent 侧保持一致。
+	// 没有它 gorilla 的 readLimit 是 0（不限），一个持有合法 token 的 agent
+	// 可以用一个超大帧把服务端撑爆。review-2026-07-26 复审
+	conn.SetReadLimit(clientReportReadLimit)
 	defer conn.Close()
 
 	// 从中间件上下文获取已认证的 client UUID（IdentityMiddleware 已验证 token）
@@ -180,6 +189,8 @@ func WebSocketReport(c *gin.Context) {
 		conn.WriteJSON(gin.H{"status": "error", "message": "Unauthorized"})
 		return
 	}
+	releaseRevocation := connectionregistry.RegisterAgent(uuid, func() { _ = conn.Close() })
+	defer releaseRevocation()
 
 	_, message, err := conn.ReadMessage()
 	if err != nil {

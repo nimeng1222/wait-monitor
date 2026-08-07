@@ -2,6 +2,7 @@ package clients
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"sync"
@@ -113,6 +114,11 @@ func SaveReport(uuid string, data map[string]interface{}) (err error) {
 }
 
 func GetClientUUIDByToken(token string) (clientUUID string, err error) {
+	candidates := tokenLookupCandidates(token)
+	if len(candidates) == 0 {
+		return "", gorm.ErrRecordNotFound
+	}
+
 	if cachedUUID, ok := getCachedClientUUIDByToken(token); ok {
 		return cachedUUID, nil
 	}
@@ -121,14 +127,17 @@ func GetClientUUIDByToken(token string) (clientUUID string, err error) {
 	// 先惰性迁移存量明文 token 为哈希（幂等），再用候选值查询（audit-M1）。
 	migrateLegacyClientTokens(db)
 	var client models.Client
-	for _, candidate := range tokenLookupCandidates(token) {
+	for _, candidate := range candidates {
 		err = db.Where("token = ?", candidate).First(&client).Error
 		if err == nil {
 			setCachedClientUUIDByToken(token, client.UUID)
 			return client.UUID, nil
 		}
+		if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return "", err
+		}
 	}
-	return "", err
+	return "", gorm.ErrRecordNotFound
 }
 
 func ParseReport(data map[string]interface{}) (report common.Report, err error) {

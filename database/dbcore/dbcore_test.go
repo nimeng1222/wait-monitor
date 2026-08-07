@@ -187,6 +187,97 @@ func TestValidateBackupArchiveRequiresBothRootFiles(t *testing.T) {
 	}
 }
 
+func createBackupSQLiteFixture(t *testing.T, includeClientTable bool) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "wait.db")
+	db, err := sql.Open("sqlite3", path)
+	if err != nil {
+		t.Fatalf("open sqlite fixture: %v", err)
+	}
+	statements := []string{
+		`CREATE TABLE users (uuid TEXT PRIMARY KEY)`,
+		`CREATE TABLE configs (key TEXT PRIMARY KEY, value TEXT)`,
+	}
+	if includeClientTable {
+		statements = append(statements, `CREATE TABLE clients (uuid TEXT PRIMARY KEY, token TEXT)`)
+	}
+	for _, statement := range statements {
+		if _, err := db.Exec(statement); err != nil {
+			db.Close()
+			t.Fatalf("create sqlite fixture schema: %v", err)
+		}
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close sqlite fixture: %v", err)
+	}
+	return path
+}
+
+func TestValidateBackupSQLiteChecksIntegrityAndSchema(t *testing.T) {
+	validPath := createBackupSQLiteFixture(t, true)
+	if err := validateBackupSQLite(validPath); err != nil {
+		t.Fatalf("valid backup rejected: %v", err)
+	}
+
+	missingSchemaPath := createBackupSQLiteFixture(t, false)
+	if err := validateBackupSQLite(missingSchemaPath); err == nil || !strings.Contains(err.Error(), "expected wait schema") {
+		t.Fatalf("missing schema error = %v", err)
+	}
+
+	corruptPath := filepath.Join(t.TempDir(), "corrupt.db")
+	if err := os.WriteFile(corruptPath, []byte("not a sqlite database"), 0o600); err != nil {
+		t.Fatalf("write corrupt fixture: %v", err)
+	}
+	if err := validateBackupSQLite(corruptPath); err == nil {
+		t.Fatal("corrupt sqlite backup was accepted")
+	}
+}
+
+func TestStageBackupRestorePreservesOldDataUntilCommit(t *testing.T) {
+	root := t.TempDir()
+	dataDir := filepath.Join(root, "data")
+	backupDir := filepath.Join(root, "backup")
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		t.Fatalf("create data dir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dataDir, "original.txt"), []byte("original"), 0o600); err != nil {
+		t.Fatalf("write original data: %v", err)
+	}
+	validDB, err := os.ReadFile(createBackupSQLiteFixture(t, true))
+	if err != nil {
+		t.Fatalf("read sqlite fixture: %v", err)
+	}
+	archive := writeZipFixture(t, map[string]string{
+		backupMarkupFileName:   "markup",
+		backupDatabaseFileName: string(validDB),
+	})
+	backupZipPath := filepath.Join(dataDir, "backup.zip")
+	if err := os.Rename(archive, backupZipPath); err != nil {
+		t.Fatalf("move archive fixture: %v", err)
+	}
+
+	pending, err := stageBackupRestore(backupZipPath, dataDir, backupDir)
+	if err != nil {
+		t.Fatalf("stage restore: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(pending.oldDir, "original.txt")); err != nil {
+		t.Fatalf("old data was not preserved: %v", err)
+	}
+	if err := validateBackupSQLite(filepath.Join(dataDir, backupDatabaseFileName)); err != nil {
+		t.Fatalf("staged database is invalid: %v", err)
+	}
+	if err := pending.rollback(); err != nil {
+		t.Fatalf("rollback: %v", err)
+	}
+	if content, err := os.ReadFile(filepath.Join(dataDir, "original.txt")); err != nil || string(content) != "original" {
+		t.Fatalf("original data was not restored: content=%q err=%v", content, err)
+	}
+	entries, err := os.ReadDir(backupDir)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("safety backup was not retained: entries=%d err=%v", len(entries), err)
+	}
+}
+
 func TestNormalizeTaskResultRowsRemovesDuplicatesBeforeUniqueIndex(t *testing.T) {
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
 	if err != nil {

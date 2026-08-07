@@ -30,6 +30,10 @@ import (
 
 var DynamicCorsEnabled atomic.Bool
 
+func initializeDynamicCORS(allow bool) {
+	DynamicCorsEnabled.Store(allow)
+}
+
 var ServerCmd = &cobra.Command{
 	Use:   "server",
 	Short: "Start the server",
@@ -68,6 +72,7 @@ func RunServer() error {
 	if err != nil {
 		return err
 	}
+	initializeDynamicCORS(conf.AllowCors)
 	initGeoIPAsync()
 
 	stopCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -183,4 +188,3 @@ func logDangerousSecurityOverrides() {
 		log.Printf("[DANGER] WAIT_THEME_ALLOW_INSECURE_HTTP=true or debug mode enabled; remote theme import/update may fetch over plaintext HTTP")
 	}
 }
-

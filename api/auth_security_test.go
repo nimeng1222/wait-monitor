@@ -9,6 +9,8 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/wait/wait/config"
 	"github.com/wait/wait/database/dbcore"
+	"gorm.io/driver/sqlite"
+	"gorm.io/gorm"
 )
 
 func TestLimitRequestBodyEnforcesMaxSize(t *testing.T) {
@@ -86,6 +88,52 @@ func TestPrivateSiteMiddlewareBlocksRpc2PathForGuest(t *testing.T) {
 	// /api/rpc2 not in publicPaths — guest should be blocked when private site is enabled
 	if w.Code != http.StatusUnauthorized && w.Code != http.StatusForbidden {
 		t.Fatalf("expected 401/403 for /api/rpc2 as guest with private site, got %d", w.Code)
+	}
+}
+
+func TestPrivateSiteMiddlewareFailsClosedOnCorruptConfig(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	originalDB := dbcore.GetDBInstance()
+	testDB, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("failed to open isolated config database: %v", err)
+	}
+	if err := config.SetDb(testDB); err != nil {
+		t.Fatalf("failed to initialize isolated config database: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := config.SetDb(originalDB); err != nil {
+			t.Errorf("failed to restore config database: %v", err)
+		}
+	})
+
+	const corruptValue = `{not-json`
+	if err := testDB.Create(&config.ConfigItem{Key: config.PrivateSiteKey, Value: corruptValue}).Error; err != nil {
+		t.Fatalf("failed to seed corrupt private-site config: %v", err)
+	}
+
+	handlerCalled := false
+	router := gin.New()
+	router.Use(PrivateSiteMiddleware())
+	router.GET("/api/rpc2", func(c *gin.Context) {
+		handlerCalled = true
+		c.Status(http.StatusOK)
+	})
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/rpc2", nil))
+
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("expected corrupt private-site config to fail closed with 500, got %d", w.Code)
+	}
+	if handlerCalled {
+		t.Fatal("protected handler ran despite private-site configuration failure")
+	}
+	var stored config.ConfigItem
+	if err := testDB.First(&stored, "key = ?", config.PrivateSiteKey).Error; err != nil {
+		t.Fatalf("failed to reload private-site config: %v", err)
+	}
+	if stored.Value != corruptValue {
+		t.Fatalf("corrupt private-site config was overwritten: got %q", stored.Value)
 	}
 }
 

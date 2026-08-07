@@ -37,8 +37,15 @@ func RegisterRoutes(r *gin.Engine) {
 	r.GET("/api/clients", api.GetClients)
 	r.GET("/api/nodes", publicReadLimiter.Middleware(), public_api.GetNodesInformation)
 	r.GET("/api/public", public_api.GetPublicSettings)
-	r.GET("/api/oauth", public_api.OAuth)
-	r.GET("/api/oauth_callback", public_api.OAuthCallback)
+	// 未认证端点，每次调用都会往 provider 的 state 缓存里写一条记录。
+	// review-2026-07-26 P1-7
+	r.GET("/api/oauth", publicReadLimiter.Middleware(), public_api.OAuth)
+	r.GET("/api/oauth_callback", publicReadLimiter.Middleware(), public_api.OAuthCallback)
+	// OAuth 登录的第二因素（review-2026-07-26 P1-3）。回调只会把用户置为
+	// "待验证"，会话要等这里校验通过才签发。
+	r.GET("/api/oauth/2fa", publicReadLimiter.Middleware(), public_api.OAuth2FAStatus)
+	r.POST("/api/oauth/2fa", publicReadLimiter.Middleware(), public_api.OAuth2FAVerify)
+	r.POST("/api/oauth/2fa/cancel", publicReadLimiter.Middleware(), public_api.OAuth2FACancel)
 	r.POST("/api/logout", api.RequireCSRF(), public_api.Logout)
 	r.GET("/api/version", public_api.GetVersion)
 	r.GET("/api/recent/:uuid", publicReadLimiter.Middleware(), public_api.GetClientRecentRecords)
@@ -48,7 +55,9 @@ func RegisterRoutes(r *gin.Engine) {
 	r.GET("/api/task/ping", publicReadLimiter.Middleware(), public_api.GetPublicPingTasks)
 	r.GET("/api/rpc2", publicReadLimiter.Middleware(), jsonRpc.OnRpcRequest)
 	r.POST("/api/rpc2", publicReadLimiter.Middleware(), jsonRpc.OnRpcRequest)
-	r.GET("/api/mjpeg_live", public_api.MjpegLiveHandler)
+	// MJPEG 是全部公开路由里最贵的一个（未认证、无限流式响应、2s 一帧 1280px JPEG），
+	// 上一轮给 6 个公开读接口挂限流时漏掉了它。review-2026-07-26 P0-2
+	r.GET("/api/mjpeg_live", publicReadLimiter.Middleware(), public_api.MjpegLiveHandler)
 
 	// Agent routes
 	r.POST("/api/clients/register", client.RegisterClient)
@@ -68,6 +77,7 @@ func RegisterRoutes(r *gin.Engine) {
 	adminJSON := adminAuthrized.Group("", api.LimitRequestBody(1<<20))
 	{
 		adminAuthrized.GET("/download/backup", admin.DownloadBackup)
+		adminAuthrized.GET("/download/export", admin.DownloadSanitizedExport)
 		adminAuthrized.POST("/upload/backup", admin.UploadBackup)
 
 		// test
@@ -129,7 +139,11 @@ func RegisterRoutes(r *gin.Engine) {
 			clientGroup.POST("/:uuid/edit", admin.EditClient)
 			clientGroup.POST("/:uuid/remove", admin.RemoveClient)
 			clientGroup.POST("/:uuid/force-remove", admin.ForceRemoveClient)
-			clientGroup.GET("/:uuid/token", admin.GetClientToken)
+			// 这个接口会**轮换** agent token（处理器内部调的是 clients.ResetClientToken），
+			// 所以必须是 POST：GET 被 RequireCSRF 豁免，而且浏览器预取、爬虫、任何
+			// 幂等重放都会静默换掉线上 agent 的凭证让节点掉线。
+			// review-2026-07-26 P1-1
+			clientGroup.POST("/:uuid/token/reset", admin.ResetClientToken)
 			clientGroup.POST("/order", admin.OrderWeight)
 			clientGroup.GET("/:uuid/terminal", terminal.RequestTerminal)
 		}

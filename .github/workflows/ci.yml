@@ -15,7 +15,7 @@ jobs:
 
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.26.4"
+          go-version: "1.26.5"
           cache-dependency-path: go.sum
 
       - name: Run tests
@@ -23,6 +23,18 @@ jobs:
 
       - name: Run vet
         run: go vet ./...
+
+      # 已知漏洞门禁（review-2026-07-26）。
+      #
+      # 没有这一步，golang.org/x/text 的 GO-2026-5970 和一整批 stdlib 漏洞在两轮
+      # 人工审查之间一直没人发现。govulncheck 只报「你的代码真正调用得到」的漏洞，
+      # 所以噪音很低，适合直接当门禁。
+      - name: Run govulncheck
+        run: |
+          # 固定版本而非 @latest：latest 会随上游发版漂移，同一 commit 在不同时间
+          # 的 CI 结果可能不同（wait-agent-main 已同样处理）。
+          go install golang.org/x/vuln/cmd/govulncheck@v1.6.0
+          "$(go env GOPATH)/bin/govulncheck" ./...
 
       - name: Build
         run: go build -o /dev/null .

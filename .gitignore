@@ -12,6 +12,7 @@ __debug*
 # local development data
 wait.db
 /data
+/api/public/data
 /utils/geoip/data
 .vscode/
 /backup

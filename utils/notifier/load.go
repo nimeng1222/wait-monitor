@@ -57,6 +57,15 @@ func (m *LoadNotificationService) Reload(loadNotifications []models.LoadNotifica
 
 	// 为每个唯一的Interval创建定时器
 	for interval, tasks := range taskGroups {
+		// time.NewTicker 对 <=0 的间隔直接 panic，而 interval 来自数据库的
+		// load_notifications.interval —— 历史数据或手工改库都可能留下 0/负数。
+		// 这段代码跑在启动路径上，一条脏数据就能让整个进程起不来。
+		// review-2026-07-26 P2
+		if interval <= 0 {
+			log.Printf("[notifier] skipping load notification group with non-positive interval %d (%d task(s)); "+
+				"fix the interval column for these rows", interval, len(tasks))
+			continue
+		}
 		ticker := time.NewTicker(time.Duration(interval) * time.Minute)
 		m.tickers[interval] = ticker
 		m.tasks[interval] = tasks

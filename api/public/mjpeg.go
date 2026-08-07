@@ -33,7 +33,6 @@ import (
 
 const (
 	fontURL      = "https://hyperos.mi.com/font-download/MiSans.zip"
-	fontPath     = "./data/font.ttf"
 	fontZipEntry = "MiSans/ttf/MiSans-Normal.ttf"
 
 	// 渲染参数
@@ -49,6 +48,11 @@ const (
 	footerFontSize  = 12
 	refreshInterval = 2 * time.Second
 )
+
+// fontPath 是包级变量而非常量（可测试接缝）：没有 ./data/font.ttf 的环境里 initFont
+// 会去 fontURL 真实下载，测试因此带上外部网络依赖。测试把它指向本地生成的字体文件，
+// 还原由测试方负责（见 mjpeg_font_test.go）。
+var fontPath = "./data/font.ttf"
 
 // 语言包
 type langPack struct {
@@ -172,13 +176,65 @@ var langZH = langPack{
 }
 
 func getLangPack(lang string) langPack {
-	switch strings.ToLower(lang) {
-	case "zh_cn", "zh-cn", "zh":
+	switch normalizeLang(lang) {
+	case langKeyZH:
 		return langZH
 	default:
 		return langEN
 	}
 }
+
+const (
+	langKeyZH = "zh"
+	langKeyEN = "en"
+
+	// tz_offset 的单位是小时（formatTimeWithOffset 里 offset*3600），
+	// 真实世界的 UTC 偏移落在 [-12, +14]。
+	minTZOffsetHours = -12
+	maxTZOffsetHours = 14
+
+	// 同时在线的 MJPEG 流上限。每条流各自持有一个 goroutine + 2s ticker，
+	// 且这是未认证端点，必须有硬上限。review-2026-07-26 P0-2
+	maxConcurrentMjpegStreams = 16
+
+	// 单条流的最长存活时间与单帧写超时。两者共同保证并发名额一定会被回收：
+	// 没有它们，一个不读数据的客户端就能永久占住一个名额。review-2026-07-26 复审
+	maxMjpegStreamDuration  = 30 * time.Minute
+	mjpegFrameWriteDeadline = 10 * time.Second
+)
+
+// normalizeLang 把任意用户输入折叠成有限的语言标识集合。
+// 这个返回值会进入帧缓存的 key，所以它的取值域必须是有限的——否则
+// 攻击者只要每次换一个 ?lang= 就能让 2 秒帧缓存永远 miss，强制服务端
+// 反复做整帧 1280px JPEG 渲染。review-2026-07-26 P0-2
+func normalizeLang(lang string) string {
+	switch strings.ToLower(strings.TrimSpace(lang)) {
+	case "zh_cn", "zh-cn", "zh":
+		return langKeyZH
+	default:
+		return langKeyEN
+	}
+}
+
+// normalizeTZOffset 解析并钳制 tz_offset。超出真实偏移范围或无法解析的输入
+// 一律退化为 nil（服务端本地时区），使 tzKey 的取值域同样有限。
+func normalizeTZOffset(raw string) *int {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	offset, err := strconv.Atoi(raw)
+	if err != nil {
+		return nil
+	}
+	if offset < minTZOffsetHours || offset > maxTZOffsetHours {
+		return nil
+	}
+	return &offset
+}
+
+// mjpegStreams 统计当前活跃的 MJPEG 流数量。
+var mjpegStreams atomic.Int64
 
 var (
 	fontFace     font.Face
@@ -209,7 +265,10 @@ type frameCacheEntry struct {
 }
 
 type cacheRenderMutex struct {
-	mu   sync.Mutex
+	mu sync.Mutex
+	// refs 记录有多少个 goroutine 已经从 map 里取到这个指针、正在用或即将用它。
+	// 由 cacheKeysMu 保护，不是 mu。review-2026-07-27 复审
+	refs int
 	once atomic.Bool
 }
 
@@ -472,42 +531,92 @@ func (r *progressReader) Read(p []byte) (int, error) {
 
 // MjpegLiveHandler 处理 MJPEG 流请求
 func MjpegLiveHandler(c *gin.Context) {
+	// 未认证的长连接端点：先占坑再干活，避免任意数量的并发流各自起
+	// goroutine + ticker。review-2026-07-26 P0-2
+	if mjpegStreams.Add(1) > maxConcurrentMjpegStreams {
+		mjpegStreams.Add(-1)
+		c.Header("Retry-After", "5")
+		c.String(http.StatusServiceUnavailable, "too many concurrent streams")
+		return
+	}
+	defer mjpegStreams.Add(-1)
+
 	initFont()
 
-	// 获取参数
-	lang := c.DefaultQuery("lang", "en")
-	tzOffsetStr := c.DefaultQuery("tz_offset", "")
-
-	// 解析时区偏移
-	var tzOffset *int
-	if tzOffsetStr != "" {
-		if offset, err := strconv.Atoi(tzOffsetStr); err == nil {
-			tzOffset = &offset
-		}
-	}
+	// 获取参数。两者都会进入帧缓存 key，所以必须先归一化到有限取值域。
+	lang := normalizeLang(c.DefaultQuery("lang", langKeyEN))
+	tzOffset := normalizeTZOffset(c.DefaultQuery("tz_offset", ""))
 
 	c.Header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
 	c.Header("Cache-Control", "no-cache")
 	c.Header("Connection", "keep-alive")
 
-	ctx := c.Request.Context()
+	// 每条流都必须有硬性的生命周期上限。
+	//
+	// 光有并发数上限不够：这是未认证端点，一个不读 socket 的客户端会让 sendFrame
+	// 阻塞在 ResponseWriter 上，占着的名额永远不释放 —— 16 个 slow-loris 连接就能
+	// 让所有人永久拿到 503。写超时负责单帧不卡死，最大时长负责名额一定会回收。
+	// review-2026-07-26 复审
+	ctx, cancel := context.WithTimeout(c.Request.Context(), maxMjpegStreamDuration)
+	defer cancel()
+
+	// 单帧写超时：底层连接不接收时，写调用必须返回错误而不是无限期阻塞。
+	rc := http.NewResponseController(c.Writer)
+
 	ticker := time.NewTicker(refreshInterval)
 	defer ticker.Stop()
 
 	// 立即发送第一帧
-	sendFrame(c.Writer, ctx, lang, tzOffset)
+	if !writeFrameWithDeadline(rc, c.Writer, ctx, lang, tzOffset) {
+		return
+	}
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			sendFrame(c.Writer, ctx, lang, tzOffset)
+			if !writeFrameWithDeadline(rc, c.Writer, ctx, lang, tzOffset) {
+				return
+			}
 		}
 	}
 }
 
+// writeFrameWithDeadline 写一帧，写失败即结束这条流（返回 false），从而释放并发名额。
+//
+// 帧内容**先备好再设截止时间**。原实现在 sendFrame 之前就开始计时，而 sendFrame 里
+// 包含渲染以及等待共享渲染锁 —— 于是这个"写超时"实际计的是"渲染 + 排队 + 写"，
+// 一次慢渲染就能把一个连接正常的观看者判死。review-2026-07-27 low
+func writeFrameWithDeadline(rc *http.ResponseController, w http.ResponseWriter, ctx context.Context, lang string, tzOffset *int) bool {
+	data, ok := renderFrameBytes(ctx, lang, tzOffset)
+	if !ok {
+		return false
+	}
+	// SetWriteDeadline 在某些 ResponseWriter 包装下不被支持，此时退化为无超时行为
+	// （仍受 maxMjpegStreamDuration 兜底），不应因此中断服务。
+	_ = rc.SetWriteDeadline(time.Now().Add(mjpegFrameWriteDeadline))
+	writeMJPEGFrame(w, data)
+	if err := rc.Flush(); err != nil {
+		return false
+	}
+	return ctx.Err() == nil
+}
+
+// sendFrame 渲染并直接写出一帧（供不需要写超时控制的调用方使用）。
 func sendFrame(w http.ResponseWriter, ctx context.Context, lang string, tzOffset *int) {
+	if data, ok := renderFrameBytes(ctx, lang, tzOffset); ok {
+		writeMJPEGFrame(w, data)
+	}
+}
+
+// renderFrameBytes 返回可以直接写出的一帧 JPEG。
+//
+// 它与写操作分离，是为了让共享渲染锁 renderMu 在**任何客户端 I/O 之前**就释放：
+// 原实现 defer Unlock 一直持有到 writeMJPEGFrame 结束，于是一个不读 socket 的客户端
+// 会在自己那 10 秒写超时里一直占着渲染锁，同一 cacheKey 上的其他观看者全部排队等待，
+// 而它们的写超时早已开始计时 —— 一个坏客户端连带拖死其他人。review-2026-07-27 low
+func renderFrameBytes(ctx context.Context, lang string, tzOffset *int) ([]byte, bool) {
 	// Build cache key from lang + tzOffset + fontReady state
 	fontMutex.RLock()
 	fontReadyNow := fontReady
@@ -526,19 +635,32 @@ func sendFrame(w http.ResponseWriter, ctx context.Context, lang string, tzOffset
 
 	now := time.Now()
 	if found && now.Sub(entry.createdAt) < frameCacheTTLDuration {
-		// Cache hit: write frame directly
-		writeMJPEGFrame(w, entry.data)
-		return
+		// Cache hit: no lock, no render.
+		return entry.data, true
 	}
 
 	// Cache miss or expired: acquire per-key lock to avoid duplicate rendering
+	// 取指针与 refs++ 必须在同一个 cacheKeysMu 临界区里完成。
+	//
+	// review-2026-07-27 复审：下面的清理逻辑原来用 TryLock 判断"有没有人在用"，
+	// 但存在一个窗口 —— 本 goroutine 已经拿到指针、还没来得及 renderMu.mu.Lock()，
+	// 此时 TryLock 会成功，key 被删掉；随后本 goroutine 锁的是一把已经从 map 里摘掉的
+	// 互斥量，而下一个 goroutine 会为同一个 cacheKey 新建一把 —— 两者同时渲染同一帧，
+	// 正好破坏这个 map 存在的唯一目的。改用引用计数：refs>0 就不删。
 	cacheKeysMu.Lock()
 	renderMu, exists := cacheRenderMu[cacheKey]
 	if !exists {
 		renderMu = &cacheRenderMutex{}
 		cacheRenderMu[cacheKey] = renderMu
 	}
+	renderMu.refs++
 	cacheKeysMu.Unlock()
+
+	defer func() {
+		cacheKeysMu.Lock()
+		renderMu.refs--
+		cacheKeysMu.Unlock()
+	}()
 
 	renderMu.mu.Lock()
 	defer renderMu.mu.Unlock()
@@ -548,22 +670,25 @@ func sendFrame(w http.ResponseWriter, ctx context.Context, lang string, tzOffset
 	entry, found = frameCache[cacheKey]
 	frameCacheMu.RUnlock()
 	if found && now.Sub(entry.createdAt) < frameCacheTTLDuration {
-		writeMJPEGFrame(w, entry.data)
-		return
+		return entry.data, true
 	}
 
 	// Render and encode
 	img := renderFrame(ctx, lang, tzOffset)
 	var buf bytes.Buffer
 	if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: 90}); err != nil {
-		return
+		return nil, false
 	}
 	jpegData := make([]byte, buf.Len())
 	copy(jpegData, buf.Bytes())
 
 	// Update cache
+	// createdAt 用**渲染完成后**的时间，而不是进函数时抓的 now：慢渲染会让条目一出生
+	// 就已经消耗掉一部分 TTL，极端情况下（渲染耗时超过 TTL）缓存直接等于没有。
+	// 下面的过期清理仍用 now，那是"清理发起时刻"，语义正确。review-2026-07-27 复审
+	renderedAt := time.Now()
 	frameCacheMu.Lock()
-	frameCache[cacheKey] = frameCacheEntry{data: jpegData, createdAt: now}
+	frameCache[cacheKey] = frameCacheEntry{data: jpegData, createdAt: renderedAt}
 	// Prune stale entries
 	for k, v := range frameCache {
 		if now.Sub(v.createdAt) >= frameCacheTTLDuration {
@@ -574,22 +699,21 @@ func sendFrame(w http.ResponseWriter, ctx context.Context, lang string, tzOffset
 
 	// 顺带清理 cacheRenderMu（review-P2 #42）：原实现只清 frameCache，
 	// cacheRenderMu 只增不删，每个新 tz_offset 都会留下一个 *cacheRenderMutex。
-	// 这里在 frameCache 清理后，去掉 cacheRenderMu 里 frameCache 已不存在的 key。
-	// 两个 map 的 key 集合应该一致（同一 cacheKey），所以以 frameCache 为准。
+	// 这里在 frameCache 清理后，去掉 cacheRenderMu 里 frameCache 已不存在、
+	// 且当前没有任何 goroutine 持有其指针（refs == 0）的 key。
+	// refs 与本循环都在 cacheKeysMu 下，所以"判断为 0"和"删除"之间没有窗口。
 	cacheKeysMu.Lock()
-	for k := range cacheRenderMu {
-		if _, ok := frameCache[k]; !ok {
-			// 还要确认没有其他 goroutine 正在用这个 mutex（renderMu 锁未占用）。
-			// 用 TryLock 避免阻塞：拿不到说明正在渲染，跳过本次清理。
-			if mu := cacheRenderMu[k]; mu != nil && mu.mu.TryLock() {
-				mu.mu.Unlock()
-				delete(cacheRenderMu, k)
-			}
+	for k, mu := range cacheRenderMu {
+		if _, ok := frameCache[k]; ok {
+			continue
+		}
+		if mu == nil || mu.refs == 0 {
+			delete(cacheRenderMu, k)
 		}
 	}
 	cacheKeysMu.Unlock()
 
-	writeMJPEGFrame(w, jpegData)
+	return jpegData, true
 }
 
 func writeMJPEGFrame(w http.ResponseWriter, data []byte) {
@@ -610,10 +734,19 @@ func renderFrame(ctx context.Context, lang string, tzOffset *int) *image.RGBA {
 	ferr := fontError
 	fontMutex.RUnlock()
 
-	// 检查是否正在下载
+	// 检查是否正在下载。
+	//
+	// 这里必须在锁内拷贝**值**而不是指针：downloadFont 的进度回调会持续修改
+	// Total/Downloaded/Speed，而 renderDownloadProgress 在锁外读这些字段 ——
+	// 只拷指针等于把并发读写原样带出临界区（-race 可复现，条件是 ./data/font.ttf
+	// 不存在因而真的走下载分支）。review-2026-07-26 复审
 	downloadMutex.Lock()
 	isDownloading := downloading
-	progress := downloadProgress
+	var progress *DownloadProgress
+	if downloadProgress != nil {
+		snapshot := *downloadProgress
+		progress = &snapshot
+	}
 	downloadMutex.Unlock()
 
 	if !ready {
@@ -1446,19 +1579,6 @@ func formatBytes(b int64) string {
 	return fmt.Sprintf("%.2f%s", val, units[exp])
 }
 
-func formatUptime(seconds int64) string {
-	days := seconds / 86400
-	if days > 0 {
-		return fmt.Sprintf("%d天", days)
-	}
-	hours := seconds / 3600
-	if hours > 0 {
-		return fmt.Sprintf("%d时", hours)
-	}
-	minutes := seconds / 60
-	return fmt.Sprintf("%d分", minutes)
-}
-
 func formatUptimeL(seconds int64, lp langPack) string {
 	days := seconds / 86400
 	if days > 0 {
@@ -1470,45 +1590,6 @@ func formatUptimeL(seconds int64, lp langPack) string {
 	}
 	minutes := seconds / 60
 	return fmt.Sprintf("%d%s", minutes, lp.Minutes)
-}
-
-func formatPrice(price float64, cycle int, currency string) string {
-	if price < 0 {
-		return "免费/一次性"
-	}
-	if price == 0 {
-		return "免费"
-	}
-
-	if currency == "" {
-		currency = "$"
-	}
-
-	var cycleStr string
-	switch cycle {
-	case 30:
-		cycleStr = "月"
-	case 90:
-		cycleStr = "季"
-	case 180:
-		cycleStr = "半年"
-	case 360, 365:
-		cycleStr = "年"
-	case -1:
-		cycleStr = "年"
-	default:
-		if cycle > 0 {
-			cycleStr = fmt.Sprintf("%d天", cycle)
-		} else {
-			cycleStr = "年"
-		}
-	}
-
-	// 如果是整数，不显示小数点
-	if price == float64(int(price)) {
-		return fmt.Sprintf("%s%d/%s", currency, int(price), cycleStr)
-	}
-	return fmt.Sprintf("%s%.2f/%s", currency, price, cycleStr)
 }
 
 func formatPriceL(price float64, cycle int, currency string, lp langPack) string {
@@ -1550,29 +1631,6 @@ func formatPriceL(price float64, cycle int, currency string, lp langPack) string
 	return fmt.Sprintf("%s%.2f/%s", currency, price, cycleStr)
 }
 
-func formatRemaining(expiredAt time.Time, autoRenewal bool) string {
-	if autoRenewal {
-		return "长期"
-	}
-
-	now := time.Now()
-	if expiredAt.IsZero() || expiredAt.Year() > 2200 {
-		return "长期"
-	}
-
-	diff := expiredAt.Sub(now)
-	if diff <= 0 {
-		return "已过期"
-	}
-
-	days := int(diff.Hours() / 24)
-	if days > 365 {
-		years := days / 365
-		return fmt.Sprintf("%d年+", years)
-	}
-	return fmt.Sprintf("%d天", days)
-}
-
 func formatRemainingL(expiredAt time.Time, autoRenewal bool, lp langPack) string {
 	if autoRenewal {
 		return lp.LongTerm
@@ -1594,20 +1652,6 @@ func formatRemainingL(expiredAt time.Time, autoRenewal bool, lp langPack) string
 		return fmt.Sprintf("%d%s", years, lp.YearPlus)
 	}
 	return fmt.Sprintf("%d%s", days, lp.Days)
-}
-
-func getNetworkType(ipv4, ipv6 string) string {
-	hasV4 := ipv4 != ""
-	hasV6 := ipv6 != ""
-
-	if hasV4 && hasV6 {
-		return "双栈"
-	} else if hasV4 {
-		return "IPv4"
-	} else if hasV6 {
-		return "IPv6"
-	}
-	return "-"
 }
 
 func getNetworkTypeL(ipv4, ipv6 string, lp langPack) string {
@@ -1695,27 +1739,6 @@ func truncateString(s string, maxLen int) string {
 		return s
 	}
 	return string(runes[:maxLen-1]) + "…"
-}
-
-func minInt(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
-}
-
-func maxInt(a, b int) int {
-	if a > b {
-		return a
-	}
-	return b
-}
-
-func absInt(x int) int {
-	if x < 0 {
-		return -x
-	}
-	return x
 }
 
 func clamp(v, lo, hi float64) float64 {

@@ -1,6 +1,7 @@
 package records
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"sort"
@@ -132,19 +133,49 @@ func GetFirstRecordAtOrAfter(uuid string, start, end time.Time) (models.Record, 
 // 中间能让出连接给 drain。
 const recordDeletionBatchSize = 1000
 
+// resolveTableName 解析 model 对应的物理表名；tableName 非空时直接沿用。
+func resolveTableName(db *gorm.DB, tableName string, model interface{}) (string, error) {
+	if tableName != "" {
+		return tableName, nil
+	}
+	stmt := &gorm.Statement{DB: db}
+	if err := stmt.Parse(model); err != nil {
+		return "", fmt.Errorf("resolve table name: %w", err)
+	}
+	if stmt.Schema == nil || stmt.Schema.Table == "" {
+		return "", fmt.Errorf("resolve table name: empty schema for %T", model)
+	}
+	return stmt.Schema.Table, nil
+}
+
 // deleteByTimeInBatches 分批删除 time < before 的行：每批 recordDeletionBatchSize 条、
 // 每批一个独立事务（及时释放 WAL 单写锁），直到删空。tableName 非空时覆盖 model 默认表。
 // 统一 DeleteRecordBefore 与压缩收尾删除的删法，避免任何一处退化为无 LIMIT 的巨型
 // DELETE 长时间独占单写者（review-fix P-H1）。
+//
+// 这里必须用原生 SQL 而不是 GORM 的 .Limit()。
+//
+// gorm.io/driver/sqlite 注册的 DeleteClauses 是 {"DELETE","FROM","WHERE","RETURNING"} ——
+// 不含 "LIMIT"，所以 tx.Where(...).Limit(n).Delete(...) 里的 LIMIT 会被**静默丢弃**，
+// 生成的仍是无界的 DELETE FROM t WHERE time < ?。也就是说上面那段"分批"注释描述的
+// 保护，在 SQLite 驱动下从来没有生效过：一次数百万行的 DELETE 会在
+// SetMaxOpenConns(1) 下独占唯一连接直到结束，期间所有 agent 上报与看板广播全部阻塞。
+// 改用 rowid 子查询显式限量。review-2026-07-26 P0-5
 func deleteByTimeInBatches(db *gorm.DB, label, tableName string, model interface{}, before time.Time) error {
+	table, err := resolveTableName(db, tableName, model)
+	if err != nil {
+		return fmt.Errorf("delete %s: %w", label, err)
+	}
+	// table 只来自内部常量或 GORM schema，不含用户输入；仍用引号包裹避免关键字冲突。
+	stmt := fmt.Sprintf(
+		`DELETE FROM "%s" WHERE rowid IN (SELECT rowid FROM "%s" WHERE time < ? LIMIT ?)`,
+		table, table,
+	)
+
 	for {
 		var affected int64
 		err := db.Transaction(func(tx *gorm.DB) error {
-			q := tx.Where("time < ?", before).Limit(recordDeletionBatchSize)
-			if tableName != "" {
-				q = q.Table(tableName)
-			}
-			r := q.Delete(model)
+			r := tx.Exec(stmt, before, recordDeletionBatchSize)
 			affected = r.RowsAffected
 			return r.Error
 		})
@@ -227,22 +258,48 @@ func GetRecordsByClientAndTime(uuid string, start, end time.Time) ([]models.Reco
 	return records, nil
 }
 
-// getLoadRecordsCombinedStream streams records for a client (or all clients) within a time range,
-// applying 15-min bucket aggregation for recent records. Records are sent to callback in batches,
-// bounded by maxCount total output. This avoids loading all records into memory at once.
-// The caller parameter allows the caller to inject a specific DB connection (e.g., for testing).
-func getLoadRecordsCombinedStream(callerDB *gorm.DB, uuid string, start, end time.Time, maxCount int, callback func([]models.Record) error) error {
+const (
+	defaultHistoryResultLimit = 4000
+	// Recent records are reduced into 15-minute buckets, so allow a bounded
+	// amount of raw input per requested output point while retaining a hard cap.
+	historyScanRowsPerResult  = 16
+	maxHistoryRawRowsPerQuery = 100000
+)
+
+func historyScanLimit(maxCount int) int {
 	if maxCount <= 0 {
-		maxCount = 4000
+		maxCount = defaultHistoryResultLimit
+	}
+	if maxCount >= maxHistoryRawRowsPerQuery/historyScanRowsPerResult {
+		return maxHistoryRawRowsPerQuery
+	}
+	return maxCount * historyScanRowsPerResult
+}
+
+func getLoadRecordsCombinedStream(callerDB *gorm.DB, uuid string, start, end time.Time, maxCount int, callback func([]models.Record) error) error {
+	return getLoadRecordsCombinedStreamContext(context.Background(), callerDB, uuid, start, end, maxCount, callback)
+}
+
+// getLoadRecordsCombinedStreamContext streams records for a client (or all clients)
+// within a time range. Both emitted records and raw rows read from SQLite are bounded.
+// callerDB allows tests to inject an isolated database.
+func getLoadRecordsCombinedStreamContext(ctx context.Context, callerDB *gorm.DB, uuid string, start, end time.Time, maxCount int, callback func([]models.Record) error) error {
+	if maxCount <= 0 {
+		maxCount = defaultHistoryResultLimit
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	db := callerDB
 	if db == nil {
 		db = dbcore.GetDBInstance()
 	}
+	db = db.WithContext(ctx)
 	fourHoursAgo := time.Now().Add(-4*time.Hour - time.Minute)
 
 	// Track total records sent via callback; enforce maxCount ceiling.
 	totalSent := 0
+	scanRemaining := historyScanLimit(maxCount)
 
 	// Build base query conditions
 	var recentStart time.Time
@@ -255,8 +312,8 @@ func getLoadRecordsCombinedStream(callerDB *gorm.DB, uuid string, start, end tim
 	}
 
 	// Process recent records with 15-min bucket aggregation via streaming
-	if recentHasData {
-		query := db.Table("records").Where("time >= ? AND time <= ?", recentStart, end).Order("client ASC, time ASC")
+	if recentHasData && scanRemaining > 0 {
+		query := db.Table("records").Where("time >= ? AND time <= ?", recentStart, end).Order("time DESC").Limit(scanRemaining)
 		if uuid != "" {
 			query = query.Where("client = ?", uuid)
 		}
@@ -264,13 +321,12 @@ func getLoadRecordsCombinedStream(callerDB *gorm.DB, uuid string, start, end tim
 		if err != nil {
 			return err
 		}
-		defer rows.Close() // SQLite safety: close cursor before any writes
-
 		type bucketKey struct {
 			c    string
 			slot time.Time
 		}
 		grouped := make(map[bucketKey]models.Record)
+		scanned := 0
 		for rows.Next() {
 			var rec models.Record
 			if err := rows.Scan(
@@ -280,13 +336,23 @@ func getLoadRecordsCombinedStream(callerDB *gorm.DB, uuid string, start, end tim
 				&rec.NetIn, &rec.NetOut, &rec.NetTotalUp, &rec.NetTotalDown,
 				&rec.Process, &rec.Connections, &rec.ConnectionsUdp,
 			); err != nil {
+				_ = rows.Close()
 				return err
 			}
+			scanned++
 			k := bucketKey{c: rec.Client, slot: rec.Time.ToTime().Truncate(15 * time.Minute)}
 			if old, ok := grouped[k]; !ok || rec.Time.ToTime().After(old.Time.ToTime()) {
 				grouped[k] = rec
 			}
 		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+		scanRemaining -= scanned
 
 		batch := make([]models.Record, 0, len(grouped))
 		for _, rec := range grouped {
@@ -311,12 +377,12 @@ func getLoadRecordsCombinedStream(callerDB *gorm.DB, uuid string, start, end tim
 	}
 
 	// If already at limit, skip long-term records
-	if totalSent >= maxCount {
+	if totalSent >= maxCount || scanRemaining <= 0 {
 		return nil
 	}
 
 	// Stream long-term records directly
-	query := db.Table("records_long_term").Where("time >= ? AND time <= ?", start, end).Order("client ASC, time ASC")
+	query := db.Table("records_long_term").Where("time >= ? AND time <= ?", start, end).Order("time DESC").Limit(scanRemaining)
 	if uuid != "" {
 		query = query.Where("client = ?", uuid)
 	}
@@ -324,8 +390,6 @@ func getLoadRecordsCombinedStream(callerDB *gorm.DB, uuid string, start, end tim
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
-
 	batch := make([]models.Record, 0, 256)
 	for rows.Next() {
 		var rec models.Record
@@ -336,6 +400,7 @@ func getLoadRecordsCombinedStream(callerDB *gorm.DB, uuid string, start, end tim
 			&rec.NetIn, &rec.NetOut, &rec.NetTotalUp, &rec.NetTotalDown,
 			&rec.Process, &rec.Connections, &rec.ConnectionsUdp,
 		); err != nil {
+			_ = rows.Close()
 			return err
 		}
 		batch = append(batch, rec)
@@ -345,6 +410,7 @@ func getLoadRecordsCombinedStream(callerDB *gorm.DB, uuid string, start, end tim
 				batch = batch[:remaining]
 			}
 			if err := callback(batch); err != nil {
+				_ = rows.Close()
 				return err
 			}
 			totalSent += len(batch)
@@ -354,10 +420,18 @@ func getLoadRecordsCombinedStream(callerDB *gorm.DB, uuid string, start, end tim
 			}
 		}
 	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
 	if totalSent < maxCount && len(batch) > 0 {
 		if err := callback(batch); err != nil {
 			return err
 		}
+		totalSent += len(batch)
 	}
 	return nil
 }
@@ -365,6 +439,12 @@ func getLoadRecordsCombinedStream(callerDB *gorm.DB, uuid string, start, end tim
 // GetLoadRecordsCombinedStream is the exported wrapper for getLoadRecordsCombinedStream.
 func GetLoadRecordsCombinedStream(callerDB *gorm.DB, uuid string, start, end time.Time, maxCount int, callback func([]models.Record) error) error {
 	return getLoadRecordsCombinedStream(callerDB, uuid, start, end, maxCount, callback)
+}
+
+// GetLoadRecordsCombinedStreamContext is the request-aware variant used by
+// public history APIs so a disconnected caller cancels an in-progress DB read.
+func GetLoadRecordsCombinedStreamContext(ctx context.Context, callerDB *gorm.DB, uuid string, start, end time.Time, maxCount int, callback func([]models.Record) error) error {
+	return getLoadRecordsCombinedStreamContext(ctx, callerDB, uuid, start, end, maxCount, callback)
 }
 
 // 压缩数据库

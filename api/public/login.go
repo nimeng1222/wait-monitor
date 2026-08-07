@@ -225,7 +225,10 @@ func Login(c *gin.Context) {
 }
 func Logout(c *gin.Context) {
 	session, _ := c.Cookie("session_token")
-	accounts.DeleteSession(session)
+	if err := accounts.DeleteSession(session); err != nil {
+		api.RespondErrorInternal(c, http.StatusInternalServerError, "Failed to revoke session", err)
+		return
+	}
 	utils.SetCookieSameSite(c, "session_token", "", -1, "/", "", true, http.SameSiteStrictMode)
 	api.ClearCSRFCookie(c)
 	auditLoginEvent(c.ClientIP(), "", "logged out", "logout")

@@ -10,7 +10,9 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/wait/wait/config"
+	"github.com/wait/wait/database/clients"
 	"github.com/wait/wait/database/dbcore"
+	"github.com/wait/wait/database/models"
 )
 
 func TestExtractClientTokenPrefersAuthorizationHeader(t *testing.T) {
@@ -122,6 +124,59 @@ func TestExtractClientTokenRejectsLegacyTransportOutsideCompatPaths(t *testing.T
 	token, source := extractClientToken(queryContext)
 	if token != "" || source != clientTokenSourceNone {
 		t.Fatalf("expected legacy transports to be rejected on unsupported paths, got token=%q source=%q", token, source)
+	}
+}
+
+func TestIdentityMiddlewareAcceptsPlaintextClientTokensAndRejectsStoredDigest(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	db := dbcore.GetDBInstance()
+
+	clientUUID, plainToken, err := clients.CreateClient()
+	if err != nil {
+		t.Fatalf("failed to create hashed-token client: %v", err)
+	}
+	var stored models.Client
+	if err := db.Select("uuid, token").First(&stored, "uuid = ?", clientUUID).Error; err != nil {
+		t.Fatalf("failed to load stored client token: %v", err)
+	}
+	if stored.Token == plainToken {
+		t.Fatal("test fixture did not store a token digest")
+	}
+
+	legacyUUID := "legacy-token-client-" + clientUUID
+	legacyToken := "legacy-plain-token-" + clientUUID
+	if err := db.Create(&models.Client{UUID: legacyUUID, Name: "legacy", Token: legacyToken}).Error; err != nil {
+		t.Fatalf("failed to create legacy plaintext client: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = db.Delete(&models.Client{}, "uuid IN ?", []string{clientUUID, legacyUUID}).Error
+	})
+
+	router := gin.New()
+	router.Use(IdentityMiddleware())
+	router.GET("/identity", func(c *gin.Context) {
+		c.String(http.StatusOK, GetRole(c))
+	})
+	requestRole := func(token string) string {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/identity", nil)
+		req.Header.Set("Authorization", "Token "+token)
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("identity request returned %d", w.Code)
+		}
+		return w.Body.String()
+	}
+
+	if role := requestRole(plainToken); role != RoleClient {
+		t.Fatalf("expected plaintext token against hashed storage to authenticate, got role %q", role)
+	}
+	if role := requestRole(legacyToken); role != RoleClient {
+		t.Fatalf("expected plaintext token against legacy storage to authenticate, got role %q", role)
+	}
+	if role := requestRole(stored.Token); role != RoleGuest {
+		t.Fatalf("stored digest authenticated via HTTP (pass-the-hash), got role %q", role)
 	}
 }
 

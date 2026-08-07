@@ -88,6 +88,15 @@ func ClientUUIDFromContext(c *gin.Context) string {
 	return ContextString(c, "client_uuid")
 }
 
+// IsAPIKeyRequest 表示本次请求是用面板 API Key 认证的，而不是用户会话。
+//
+// 用于区分「一个人拿着自己的会话在操作」和「一个自动化凭证在操作」：API Key 没有
+// 密码可以二次出示，所以改密码这类需要重新证明身份的操作必须走会话。
+// review-2026-07-26 P1-2
+func IsAPIKeyRequest(c *gin.Context) bool {
+	return ContextString(c, "api_key") != ""
+}
+
 func SaveClientReportToDB() error {
 	// Single timestamp for the entire drain cycle: consistent timestamps across
 	// AverageReport/AverageGPUReports, and avoids repeated time.Now() calls.

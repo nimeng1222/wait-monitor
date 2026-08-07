@@ -2,11 +2,13 @@ package dbcore
 
 import (
 	"archive/zip"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -33,6 +35,7 @@ const (
 var (
 	ErrBackupArchiveMissingMarkup = errors.New("invalid backup file: missing wait-backup-markup")
 	ErrBackupArchiveMissingDB     = errors.New("invalid backup file: missing wait.db")
+	ErrRestoreRollbackFailed      = errors.New("backup restore rollback failed")
 )
 
 func validateBackupArchiveEntries(files []*zip.File) error {
@@ -69,6 +72,146 @@ func ValidateBackupArchive(zipPath string) error {
 	defer zr.Close()
 
 	return validateBackupArchiveEntries(zr.File)
+}
+
+func validateBackupSQLite(dbPath string) error {
+	absPath, err := filepath.Abs(dbPath)
+	if err != nil {
+		return err
+	}
+	dsnURL := &url.URL{Scheme: "file", Path: absPath}
+	query := dsnURL.Query()
+	query.Set("mode", "ro")
+	query.Set("immutable", "1")
+	dsnURL.RawQuery = query.Encode()
+
+	db, err := sql.Open("sqlite3", dsnURL.String())
+	if err != nil {
+		return fmt.Errorf("open restored sqlite database: %w", err)
+	}
+	defer db.Close()
+	if err := db.Ping(); err != nil {
+		return fmt.Errorf("open restored sqlite database: %w", err)
+	}
+
+	rows, err := db.Query("PRAGMA quick_check")
+	if err != nil {
+		return fmt.Errorf("run sqlite quick_check: %w", err)
+	}
+	quickCheckOK := false
+	for rows.Next() {
+		var result string
+		if err := rows.Scan(&result); err != nil {
+			rows.Close()
+			return fmt.Errorf("read sqlite quick_check: %w", err)
+		}
+		if strings.EqualFold(strings.TrimSpace(result), "ok") {
+			quickCheckOK = true
+			continue
+		}
+		rows.Close()
+		return fmt.Errorf("sqlite quick_check failed: %s", result)
+	}
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf("close sqlite quick_check: %w", err)
+	}
+	if !quickCheckOK {
+		return errors.New("sqlite quick_check returned no successful result")
+	}
+
+	var coreTables int
+	if err := db.QueryRow(`
+		SELECT COUNT(*)
+		FROM sqlite_master
+		WHERE type = 'table' AND name IN ('users', 'configs')
+	`).Scan(&coreTables); err != nil {
+		return fmt.Errorf("validate restored schema: %w", err)
+	}
+	var clientTables int
+	if err := db.QueryRow(`
+		SELECT COUNT(*)
+		FROM sqlite_master
+		WHERE type = 'table' AND name IN ('clients', 'client_infos')
+	`).Scan(&clientTables); err != nil {
+		return fmt.Errorf("validate restored client schema: %w", err)
+	}
+	if coreTables != 2 || clientTables < 1 {
+		return fmt.Errorf("restored database is missing expected wait schema")
+	}
+	return nil
+}
+
+type pendingBackupRestore struct {
+	dataDir string
+	oldDir  string
+}
+
+func stageBackupRestore(backupZipPath, dataDir, backupDir string) (*pendingBackupRestore, error) {
+	if err := ValidateBackupArchive(backupZipPath); err != nil {
+		return nil, err
+	}
+	restoreTmpDir := dataDir + ".restore.tmp"
+	oldDir := dataDir + ".old.tmp"
+	if _, err := os.Stat(oldDir); err == nil {
+		return nil, fmt.Errorf("preserved rollback directory already exists: %s", oldDir)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("inspect rollback directory: %w", err)
+	}
+	if err := os.RemoveAll(restoreTmpDir); err != nil {
+		return nil, fmt.Errorf("clean restore staging directory: %w", err)
+	}
+	if err := unzipToDir(backupZipPath, restoreTmpDir); err != nil {
+		_ = os.RemoveAll(restoreTmpDir)
+		return nil, fmt.Errorf("extract backup: %w", err)
+	}
+	if err := validateBackupSQLite(filepath.Join(restoreTmpDir, backupDatabaseFileName)); err != nil {
+		_ = os.RemoveAll(restoreTmpDir)
+		return nil, fmt.Errorf("validate backup database: %w", err)
+	}
+
+	if err := os.MkdirAll(backupDir, 0o700); err != nil {
+		_ = os.RemoveAll(restoreTmpDir)
+		return nil, fmt.Errorf("create safety backup directory: %w", err)
+	}
+	safetyBackupPath := filepath.Join(backupDir, fmt.Sprintf("%s.zip", time.Now().Format("20060102-150405.000000000")))
+	if err := zipDirectoryExcluding(dataDir, safetyBackupPath, map[string]struct{}{backupZipPath: {}}); err != nil {
+		_ = os.Remove(safetyBackupPath)
+		_ = os.RemoveAll(restoreTmpDir)
+		return nil, fmt.Errorf("create safety backup: %w", err)
+	}
+
+	if err := os.Rename(dataDir, oldDir); err != nil {
+		_ = os.RemoveAll(restoreTmpDir)
+		return nil, fmt.Errorf("preserve current data directory: %w", err)
+	}
+	if err := os.Rename(restoreTmpDir, dataDir); err != nil {
+		if rollbackErr := os.Rename(oldDir, dataDir); rollbackErr != nil {
+			return nil, errors.Join(ErrRestoreRollbackFailed, err, rollbackErr)
+		}
+		return nil, fmt.Errorf("activate restored data directory: %w", err)
+	}
+	log.Printf("[restore] staged validated backup; current data remains at %s until initialization succeeds", oldDir)
+	log.Printf("[restore] pre-restore safety backup retained at %s", safetyBackupPath)
+	return &pendingBackupRestore{dataDir: dataDir, oldDir: oldDir}, nil
+}
+
+func (p *pendingBackupRestore) commit() {
+	_ = os.Remove(filepath.Join(p.dataDir, backupMarkupFileName))
+	if err := os.RemoveAll(p.oldDir); err != nil {
+		log.Printf("[restore] restored database initialized, but preserved old data could not be removed: %v", err)
+		return
+	}
+	log.Printf("[restore] restored database initialized successfully")
+}
+
+func (p *pendingBackupRestore) rollback() error {
+	if err := os.RemoveAll(p.dataDir); err != nil {
+		return fmt.Errorf("%w: remove failed restored directory: %v", ErrRestoreRollbackFailed, err)
+	}
+	if err := os.Rename(p.oldDir, p.dataDir); err != nil {
+		return fmt.Errorf("%w: restore original data directory: %v", ErrRestoreRollbackFailed, err)
+	}
+	return nil
 }
 
 func normalizeTaskResultRows(db *gorm.DB) error {
@@ -538,70 +681,44 @@ func GetDB() (*gorm.DB, error) {
 	return db, nil
 }
 
-func initializeDatabase() (*gorm.DB, error) {
+func initializeDatabase() (database *gorm.DB, returnErr error) {
 	var err error
+	var openedDB *gorm.DB
 
-	// 在数据库初始化前执行：如果存在 ./data/backup.zip，则进行恢复逻辑
-	// 使用原子交换：先解压到临时目录，验证成功后再替换，避免解压失败导致数据丢失
-	func() {
-		backupZipPath := filepath.Join(".", "data", "backup.zip")
-		if _, statErr := os.Stat(backupZipPath); statErr == nil {
-			restoreTmpDir := "./data.restore.tmp"
-
-			// 清理可能残留的上次失败的临时目录
-			os.RemoveAll(restoreTmpDir)
-
-			if validateErr := ValidateBackupArchive(backupZipPath); validateErr != nil {
-				log.Printf("[restore] invalid backup.zip: %v, aborting restore", validateErr)
-				return
+	var pendingRestore *pendingBackupRestore
+	backupZipPath := filepath.Join(".", "data", "backup.zip")
+	if _, statErr := os.Stat(backupZipPath); statErr == nil {
+		restoredDBPath, pathErr := filepath.Abs(filepath.Join(".", "data", backupDatabaseFileName))
+		configuredDBPath, configuredPathErr := filepath.Abs(flags.DatabaseFile)
+		if pathErr != nil || configuredPathErr != nil || flags.DatabaseFile == "" || configuredDBPath != restoredDBPath {
+			return nil, fmt.Errorf("backup restore requires --database %s; configured path is %q", restoredDBPath, flags.DatabaseFile)
+		}
+		pendingRestore, err = stageBackupRestore(backupZipPath, "./data", "./backup")
+		if err != nil {
+			if errors.Is(err, ErrRestoreRollbackFailed) {
+				return nil, err
 			}
-
-			// 1. 先将 backup.zip 解压到临时目录进行验证
-			if unzipErr := unzipToDir(backupZipPath, restoreTmpDir); unzipErr != nil {
-				log.Printf("[restore] failed to unzip backup to temp dir: %v, aborting restore", unzipErr)
-				os.RemoveAll(restoreTmpDir)
-				return
+			log.Printf("[restore] backup restore aborted; continuing with current data: %v", err)
+			pendingRestore = nil
+		}
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return nil, fmt.Errorf("inspect backup archive: %w", statErr)
+	}
+	defer func() {
+		if pendingRestore == nil {
+			return
+		}
+		if returnErr == nil {
+			pendingRestore.commit()
+			return
+		}
+		if openedDB != nil {
+			if sqlDB, dbErr := openedDB.DB(); dbErr == nil {
+				_ = sqlDB.Close()
 			}
-			log.Printf("[restore] backup.zip extracted to temp dir %s", restoreTmpDir)
-
-			// 3. 备份当前 ./data 到 ./backup/{time}.zip（排除 backup.zip 本身）
-			if mkErr := os.MkdirAll("./backup", 0o700); mkErr != nil {
-				log.Printf("[restore] failed to create backup dir: %v", mkErr)
-			} else {
-				tsName := time.Now().Format("20060102-150405")
-				bakPath := filepath.Join("./backup", fmt.Sprintf("%s.zip", tsName))
-				if zipErr := zipDirectoryExcluding("./data", bakPath, map[string]struct{}{backupZipPath: {}}); zipErr != nil {
-					log.Printf("[restore] failed to zip current data: %v", zipErr)
-				} else {
-					log.Printf("[restore] current data zipped to %s", bakPath)
-				}
-			}
-
-			// 4. 原子交换：重命名 ./data -> ./data.old.tmp，然后 ./data.restore.tmp -> ./data
-			dataOldDir := "./data.old.tmp"
-			os.RemoveAll(dataOldDir)
-
-			if renameErr := os.Rename("./data", dataOldDir); renameErr != nil {
-				log.Printf("[restore] failed to rename ./data to ./data.old.tmp: %v, aborting restore", renameErr)
-				os.RemoveAll(restoreTmpDir)
-				return
-			}
-
-			if renameErr := os.Rename(restoreTmpDir, "./data"); renameErr != nil {
-				// 回滚：恢复原始 ./data
-				log.Printf("[restore] failed to rename temp dir to ./data: %v, rolling back", renameErr)
-				if rbErr := os.Rename(dataOldDir, "./data"); rbErr != nil {
-					log.Printf("[restore] CRITICAL: rollback also failed: %v, manual intervention required", rbErr)
-				}
-				return
-			}
-
-			log.Printf("[restore] backup restored successfully via atomic swap")
-
-			// 5. 清理：删除旧数据和标记文件
-			os.RemoveAll(dataOldDir)
-			os.Remove(filepath.Join("./data", "backup.zip"))
-			os.Remove(filepath.Join("./data", backupMarkupFileName))
+		}
+		if rollbackErr := pendingRestore.rollback(); rollbackErr != nil {
+			returnErr = errors.Join(returnErr, rollbackErr)
 		}
 	}()
 
@@ -636,6 +753,7 @@ func initializeDatabase() (*gorm.DB, error) {
 		if err != nil {
 			return nil, fmt.Errorf("failed to connect to SQLite3 database: %w", err)
 		}
+		openedDB = db
 		log.Printf("Using SQLite database file: %s", flags.DatabaseFile)
 		// auto_vacuum=INCREMENTAL：删数据后能通过 incremental_vacuum 回收磁盘空间，
 		// 避免 DB 文件只涨不缩（review-P1 #11）。注意：auto_vacuum 只能在数据库
@@ -743,5 +861,6 @@ func initializeDatabase() (*gorm.DB, error) {
 		log.Printf("Failed to create Subscription table, it may already exist: %v", err)
 	}
 
-	return db, nil
+	database = db
+	return database, nil
 }

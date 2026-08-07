@@ -15,14 +15,27 @@ import (
 	"github.com/wait/wait/utils/cloudflared"
 )
 
+const (
+	serverReadHeaderTimeout = 10 * time.Second
+	serverIdleTimeout       = 2 * time.Minute
+	serverMaxHeaderBytes    = 1 << 20
+)
+
+func newHTTPServer(addr string, handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: serverReadHeaderTimeout,
+		IdleTimeout:       serverIdleTimeout,
+		MaxHeaderBytes:    serverMaxHeaderBytes,
+	}
+}
+
 // listenAndServe starts the HTTP server and blocks until the stop context is
 // cancelled or a fatal listen error occurs. On shutdown it flushes state and
 // gives in-flight requests up to 5 seconds to complete.
 func listenAndServe(r *gin.Engine, stopCtx context.Context, stop context.CancelFunc) error {
-	srv := &http.Server{
-		Addr:    flags.Listen,
-		Handler: r,
-	}
+	srv := newHTTPServer(flags.Listen, r)
 	log.Printf("Starting server on %s ...", flags.Listen)
 
 	serverErrCh := make(chan error, 1)

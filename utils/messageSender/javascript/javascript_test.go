@@ -2,8 +2,11 @@ package javascript
 
 import (
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/wait/wait/database/models"
 )
 
 func TestJavaScriptSenderSupportsSetTimeoutPromise(t *testing.T) {
@@ -22,6 +25,81 @@ func TestJavaScriptSenderSupportsSetTimeoutPromise(t *testing.T) {
 
 	if err := sender.SendTextMessage("hello", "title"); err != nil {
 		t.Fatalf("expected setTimeout promise to resolve, got %v", err)
+	}
+}
+
+func TestJavaScriptSenderSerializesConcurrentSendAndDestroy(t *testing.T) {
+	sender := &JavaScriptSender{Addition: Addition{Script: `
+		function sendMessage() {
+			return new Promise((resolve) => setTimeout(() => resolve(true), 0));
+		}
+		function sendEvent() {
+			return new Promise((resolve) => setTimeout(() => resolve(true), 0));
+		}
+	`}}
+	defer sender.Destroy()
+
+	var wg sync.WaitGroup
+	errorsCh := make(chan error, 24)
+	for i := 0; i < 8; i++ {
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			errorsCh <- sender.SendTextMessage("hello", "title")
+		}()
+		go func() {
+			defer wg.Done()
+			errorsCh <- sender.SendEvent(models.EventMessage{Event: "test", Time: time.Now()})
+		}()
+		go func() {
+			defer wg.Done()
+			errorsCh <- sender.Destroy()
+		}()
+	}
+	wg.Wait()
+	close(errorsCh)
+	for err := range errorsCh {
+		if err != nil {
+			t.Fatalf("concurrent operation failed: %v", err)
+		}
+	}
+}
+
+func TestJavaScriptSenderFetchAndXHRCallbacksReturnToOwner(t *testing.T) {
+	tests := []struct {
+		name   string
+		script string
+	}{
+		{
+			name: "fetch rejection",
+			script: `
+				function sendMessage() {
+					return fetch("file:///etc/passwd").then(() => false, () => true);
+				}
+			`,
+		},
+		{
+			name: "xhr error callback",
+			script: `
+				function sendMessage() {
+					return new Promise((resolve) => {
+						const xhr = new XMLHttpRequest();
+						xhr.onerror = () => resolve(true);
+						xhr.open("GET", "file:///etc/passwd", true);
+						xhr.send();
+					});
+				}
+			`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			sender := &JavaScriptSender{Addition: Addition{Script: tt.script}}
+			defer sender.Destroy()
+			if err := sender.SendTextMessage("hello", "title"); err != nil {
+				t.Fatalf("send failed: %v", err)
+			}
+		})
 	}
 }
 

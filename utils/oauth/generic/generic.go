@@ -9,9 +9,9 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/patrickmn/go-cache"
 	"github.com/wait/wait/utils"
 	"github.com/wait/wait/utils/oauth/factory"
-	"github.com/patrickmn/go-cache"
 )
 
 func (g *Generic) GetName() string {
@@ -43,12 +43,16 @@ func (g *Generic) OnCallback(ctx *gin.Context, state string, query map[string]st
 	if g.stateCache == nil {
 		return factory.OidcCallback{}, fmt.Errorf("state cache not initialized")
 	}
-	if _, ok := g.stateCache.Get(state); !ok {
-		return factory.OidcCallback{}, fmt.Errorf("invalid state")
-	}
 	if state == "" {
 		return factory.OidcCallback{}, fmt.Errorf("invalid state")
 	}
+	if _, ok := g.stateCache.Get(state); !ok {
+		return factory.OidcCallback{}, fmt.Errorf("invalid state")
+	}
+	// 消费 state，使其一次性生效（与 github/qq provider 一致）。
+	// 少了这一步，同一个 callback URL 在缓存有效期内可被反复重放。
+	// review-2026-07-26 复审
+	g.stateCache.Delete(state)
 
 	// 获取code
 	if code == "" {

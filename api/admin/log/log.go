@@ -38,6 +38,9 @@ func applyLogFilters(db *gorm.DB, msgType, uuid, keyword string) *gorm.DB {
 	return query
 }
 
+// maxLogPageSize 是单页审计日志的最大条数。
+const maxLogPageSize = 500
+
 func GetLogs(c *gin.Context) {
 	limit := c.Query("limit")
 	if limit == "" {
@@ -53,6 +56,11 @@ func GetLogs(c *gin.Context) {
 	if err != nil || limitInt <= 0 {
 		api.RespondError(c, 400, "Invalid limit: "+limit)
 		return
+	}
+	// limit 原本没有上限：?limit=99999999 会把整张审计表一次读进内存再序列化成
+	// JSON，单个请求就能把进程顶到 OOM。分页接口必须有硬上限。review-2026-07-26 P2
+	if limitInt > maxLogPageSize {
+		limitInt = maxLogPageSize
 	}
 	pageInt, err := strconv.Atoi(page)
 	if err != nil || pageInt <= 0 {

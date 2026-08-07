@@ -33,6 +33,33 @@ When any of these switches is enabled, the server logs a `[DANGER]` warning at s
 | Risk    | Theme archives downloaded over plaintext HTTP can be modified by a network attacker (MITM). |
 | When to use | Only for development or testing with local HTTP theme servers. |
 
+### WAIT_ALLOW_PRIVATE_WEBHOOK
+
+| Default | `false` |
+|---------|---------|
+| Source  | `utils/messageSender/webhook/webhook.go` |
+| Effect  | When `true`, notification webhooks may target private/loopback/link-local addresses. By default webhook delivery goes through `utils/httpguard`, which resolves the host and refuses RFC1918, loopback, link-local and cloud-metadata addresses (169.254.169.254). |
+| Risk    | This is the switch that disables SSRF protection. An admin-configurable webhook URL becomes a way to make the server issue requests into its own private network — including the cloud metadata endpoint, which on many providers hands out instance credentials. |
+| When to use | Only when the notification receiver genuinely lives on the same private network as the server, and the panel's admin surface is trusted. Prefer putting the receiver on a routable address instead. |
+
+### WAIT_NEZHA_COMPAT_ALLOW_INSECURE_BIND
+
+| Default | `false` |
+|---------|---------|
+| Source  | `cmd/nezha_compat.go` |
+| Effect  | When `true`, the Nezha gRPC compatibility listener may bind to a non-loopback address in plaintext. Without it, a non-loopback bind is refused. |
+| Risk    | The compatibility listener carries agent credentials without TLS; exposing it beyond loopback puts those credentials on the wire in the clear. |
+| When to use | Only when the listener is confined to a trusted network segment, or fronted by a TLS terminator. |
+
+### WAIT_FORCE_SECURE_COOKIES
+
+| Default | auto-detected |
+|---------|---------|
+| Source  | `utils/` cookie helpers |
+| Effect  | Forces the `Secure` attribute on session/CSRF cookies regardless of how the request scheme is detected. |
+| Risk    | Not a danger switch — this one *tightens* behaviour. Set it when the server sits behind a TLS-terminating proxy and therefore sees plaintext HTTP itself, otherwise session cookies may be issued without `Secure`. |
+| When to use | Any deployment where TLS is terminated upstream. |
+
 ### WAIT_ALLOW_LEGACY_CLIENT_TOKEN_TRANSPORT
 
 | Default | `false` |

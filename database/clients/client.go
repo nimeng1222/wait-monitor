@@ -2,6 +2,7 @@ package clients
 
 import (
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -44,22 +45,22 @@ func tokenStorageValue(token string) string {
 	return tokenHashPrefix + base64.RawURLEncoding.EncodeToString(sum[:])
 }
 
-// tokenLookupCandidates 返回认证查询的候选值：优先哈希值，兼容未迁移的明文。
+// tokenLookupCandidates 返回明文凭据的认证查询候选值：优先哈希值，兼容未迁移的明文。
+// 已带存储前缀的值只能来自数据库，绝不能作为 agent 出示的凭据使用，否则数据库
+// 泄露后攻击者可直接提交摘要完成 pass-the-hash。
 func tokenLookupCandidates(token string) []string {
-	if token == "" {
+	if token == "" || strings.HasPrefix(token, tokenHashPrefix) {
 		return nil
-	}
-	if strings.HasPrefix(token, tokenHashPrefix) {
-		return []string{token}
 	}
 	return []string{tokenStorageValue(token), token}
 }
 
 // TokenMatches 判断库中存储值 stored 与请求出示的 token presented 是否匹配：
-// stored 等于 presented 或其哈希存储值即视为匹配（兼容未惰性迁移的存量明文）。
+// 明文 presented 的哈希或原值与 stored 相等即视为匹配（兼容未迁移的明文记录）。
+// presented 若已经是存储摘要则始终拒绝，防止 pass-the-hash。
 func TokenMatches(stored, presented string) bool {
 	for _, candidate := range tokenLookupCandidates(presented) {
-		if stored == candidate {
+		if subtle.ConstantTimeCompare([]byte(stored), []byte(candidate)) == 1 {
 			return true
 		}
 	}
@@ -304,22 +305,22 @@ func ValidateClientBasicInfoUpdate(update map[string]interface{}) error {
 // 仅允许 agent 更新自身硬件/系统/网络等信息字段，
 // 严禁写入 token/hidden/weight/price/group/tags 等管理字段（防 mass-assignment）。
 var clientInfoUpdatableFields = map[string]struct{}{
-	"name":            {},
-	"cpu_name":        {},
-	"virtualization":  {},
-	"arch":            {},
-	"cpu_cores":       {},
-	"os":              {},
-	"kernel_version":  {},
-	"gpu_name":        {},
-	"ipv4":            {},
-	"ipv6":            {},
-	"region":          {},
-	"mem_total":       {},
-	"swap_total":      {},
-	"disk_total":      {},
-	"version":         {},
-	"updated_at":      {},
+	"name":           {},
+	"cpu_name":       {},
+	"virtualization": {},
+	"arch":           {},
+	"cpu_cores":      {},
+	"os":             {},
+	"kernel_version": {},
+	"gpu_name":       {},
+	"ipv4":           {},
+	"ipv6":           {},
+	"region":         {},
+	"mem_total":      {},
+	"swap_total":     {},
+	"disk_total":     {},
+	"version":        {},
+	"updated_at":     {},
 }
 
 // applyClientInfoWhitelist 按白名单过滤 agent 上报的字段，返回只含可写字段的新 map。
@@ -414,12 +415,22 @@ func EditClientToken(clientUUID, token string) error {
 
 // ResetClientToken 为指定客户端生成新的明文 token 并返回（仅此一次），库中存其哈希（audit-M1）。
 // token 哈希化后无法还原明文，因此 admin"获取 token"语义改为"重置并返回新明文"。
+// ErrClientNotFound 表示目标 client 不存在。
+//
+// GORM 的 Update 在命中 0 行时返回 nil error，所以原实现对一个不存在的 UUID 会
+// "成功"并返回一个刚生成的、不属于任何 client 的 token。
+// review-2026-07-26 P1-1
+var ErrClientNotFound = errors.New("client not found")
+
 func ResetClientToken(clientUUID string) (string, error) {
 	db := dbcore.GetDBInstance()
 	plainToken := utils.GenerateToken()
-	err := db.Model(&models.Client{}).Where("uuid = ?", clientUUID).Update("token", tokenStorageValue(plainToken)).Error
-	if err != nil {
-		return "", err
+	result := db.Model(&models.Client{}).Where("uuid = ?", clientUUID).Update("token", tokenStorageValue(plainToken))
+	if result.Error != nil {
+		return "", result.Error
+	}
+	if result.RowsAffected == 0 {
+		return "", ErrClientNotFound
 	}
 	invalidateTokenCacheByClientUUID(clientUUID)
 	InvalidateClientCache()

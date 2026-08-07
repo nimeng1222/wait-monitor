@@ -8,10 +8,13 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
+	"github.com/wait/wait/api"
 	"github.com/wait/wait/config"
+	"github.com/wait/wait/database/accounts"
 	"github.com/wait/wait/database/auditlog"
 	"github.com/wait/wait/database/clients"
 	"github.com/wait/wait/utils"
+	"github.com/wait/wait/utils/connectionregistry"
 	logutil "github.com/wait/wait/utils/log"
 	"github.com/wait/wait/ws"
 )
@@ -117,6 +120,17 @@ func RequestTerminal(c *gin.Context) {
 		conn.Close()
 		return
 	}
+	revokeTerminal := func() {
+		DeleteTerminalSession(id)
+		session.CloseConnections()
+	}
+	if api.IsAPIKeyRequest(c) {
+		session.AddRevocationRelease(connectionregistry.RegisterAPIKeyAdmin(revokeTerminal))
+	} else {
+		sessionID := accounts.SessionPublicID(api.ContextString(c, "session"))
+		session.AddRevocationRelease(connectionregistry.RegisterAdmin(sessionID, userUUID, revokeTerminal))
+	}
+	session.AddRevocationRelease(connectionregistry.RegisterAgent(uuid, revokeTerminal))
 	auditlog.Log(c.ClientIP(), userUUID, buildTerminalRequestAuditMessage(id, session.UUID), "terminal")
 	conn.SetCloseHandler(func(code int, text string) error {
 		logutil.Info("TERMINAL", "browser terminal connection closed",

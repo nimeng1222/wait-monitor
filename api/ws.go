@@ -11,7 +11,9 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/wait/wait/common"
 	"github.com/wait/wait/config"
+	"github.com/wait/wait/database/accounts"
 	dbclients "github.com/wait/wait/database/clients"
+	"github.com/wait/wait/utils/connectionregistry"
 	logutil "github.com/wait/wait/utils/log"
 	"github.com/wait/wait/ws"
 )
@@ -28,10 +30,56 @@ var (
 	// 公开端点，慢/卡读的客户端会让 WriteJSON 永久阻塞、泄漏 goroutine 与连接。
 	wsWriteDeadline = 10 * time.Second
 
+	// wsReadLimit 是 /api/clients 单帧读取上限。该端点未认证即可连接，协议只接受
+	// "get" / "get <uuid>"，64KB 已远超实际需要。review-2026-07-26 P1-5
+	wsReadLimit int64 = 64 << 10
+
 	hiddenClientMapCacheMu        sync.RWMutex
 	hiddenClientMapCache          map[string]bool
 	hiddenClientMapCacheExpiresAt time.Time
+
+	publicClientsWSQuota = newWSAdmissionQuota(128, 8)
 )
+
+type wsAdmissionQuota struct {
+	mu       sync.Mutex
+	global   int
+	perIP    map[string]int
+	maxTotal int
+	maxPerIP int
+}
+
+func newWSAdmissionQuota(maxTotal, maxPerIP int) *wsAdmissionQuota {
+	return &wsAdmissionQuota{
+		perIP:    make(map[string]int),
+		maxTotal: maxTotal,
+		maxPerIP: maxPerIP,
+	}
+}
+
+func (q *wsAdmissionQuota) acquire(ip string) (func(), bool) {
+	q.mu.Lock()
+	if q.global >= q.maxTotal || q.perIP[ip] >= q.maxPerIP {
+		q.mu.Unlock()
+		return func() {}, false
+	}
+	q.global++
+	q.perIP[ip]++
+	q.mu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			q.mu.Lock()
+			q.global--
+			q.perIP[ip]--
+			if q.perIP[ip] == 0 {
+				delete(q.perIP, ip)
+			}
+			q.mu.Unlock()
+		})
+	}, true
+}
 
 func cloneHiddenClientMap(input map[string]bool) map[string]bool {
 	if len(input) == 0 {
@@ -94,6 +142,12 @@ func GetClients(c *gin.Context) {
 		RespondError(c, http.StatusBadRequest, "Require WebSocket upgrade")
 		return
 	}
+	releaseQuota, admitted := publicClientsWSQuota.acquire(c.ClientIP())
+	if !admitted {
+		RespondError(c, http.StatusTooManyRequests, "Too many WebSocket connections")
+		return
+	}
+	defer releaseQuota()
 
 	hiddenMap := map[string]bool{}
 	isAdmin := GetRole(c) == RoleAdmin
@@ -119,6 +173,22 @@ func GetClients(c *gin.Context) {
 		return
 	}
 	defer conn.Close()
+	if isAdmin {
+		releaseRevocation := func() {}
+		if IsAPIKeyRequest(c) {
+			releaseRevocation = connectionregistry.RegisterAPIKeyAdmin(func() { _ = conn.Close() })
+		} else {
+			sessionID := accounts.SessionPublicID(ContextString(c, "session"))
+			releaseRevocation = connectionregistry.RegisterAdmin(sessionID, RequesterUUIDFromContext(c), func() { _ = conn.Close() })
+		}
+		defer releaseRevocation()
+	}
+
+	// 单帧读上限：gorilla 的 readLimit 默认是 0（不限），而这是一个未认证即可
+	// 建立的连接——不设上限时，攻击者持续推送一个巨型帧就能让 ReadMessage 在
+	// 内存里无界累积。协议本身只接受 "get" 或 "get <uuid>"，64KB 绰绰有余。
+	// review-2026-07-26 P1-5
+	conn.SetReadLimit(wsReadLimit)
 
 	// 请求
 	for {

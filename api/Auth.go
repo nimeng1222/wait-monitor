@@ -148,7 +148,12 @@ var publicPaths = []string{
 	"/api/oauth",
 	"/api/oauth_callback",
 	"/api/version",
-	"/api/recent",
+	// "/api/recent" 曾经在这里，但它返回的是节点完整的实时上报缓冲区
+	// （CPU/内存/交换/磁盘/负载/网络计数器/进程与连接数）。前缀白名单会在
+	// privateSite 判断之前就放行，于是私有站点模式对它完全无效：任何知道
+	// 节点 UUID 的人不带 cookie 也能读到全部遥测。它的同类接口
+	// （/api/nodes、/api/records/*、/api/rpc2）都没有被白名单，行为本就不一致。
+	// review-2026-07-26 P1-4
 	"/api/admin",    // 由 RequireRole 处理
 	"/api/clients/", // 由 RequireRole 处理
 }

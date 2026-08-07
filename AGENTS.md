@@ -15,7 +15,7 @@ wait-main/
 ├── compat/nezha/ # Protobuf generated (DO NOT EDIT)
 ├── common/       # Module registration
 ├── public/       # Static assets (defaultTheme = built frontend)
-└── utils/gin.go  # Gin helper (CORS, CSRF, auth middlewares)
+└── utils/gin.go  # Gin scheme/cookie helpers
 ```
 
 ## WHERE TO LOOK
@@ -31,14 +31,14 @@ wait-main/
 ## CONVENTIONS
 - Handler pattern: `api/{group}/{feature}.go` + `_test.go` colocated
 - DB access: GORM with `database/models/` structs, services in `database/{subdomain}/`
-- Middleware: `utils/gin.go` exports `Auth()` and `CSRF()` middleware
+- Middleware: auth/role checks live in `api/Auth.go`; CSRF middleware is `api.RequireCSRF()` in `api/csrf.go`
 - gRPC: `utils/rpc/` uses protobuf in `compat/nezha/proto/`
 - `ws/` 并发状态（connectedClients/presenceOnly/latestReport）用包级 `sync.RWMutex` 保护普通 map（见 `ws/existingConnection.go`）；原 `utils/safeMap.go` 的泛型 SafeMap 已删除
 - Go module: `github.com/wait/wait` (see root for details)
 
 ## ANTI-PATTERNS
 - `compat/nezha/` — protobuf generated, DO NOT EDIT
-- No `utils/gin.go` middleware bypass (use exported `Auth()`, `CSRF()`)
+- Register HTTP routes through `cmd/server_routes.go`; protected writes use `api.RequireRole()` and `api.RequireCSRF()`
 
 ## COMMANDS
 ```bash

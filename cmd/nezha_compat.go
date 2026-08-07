@@ -19,6 +19,7 @@ import (
 	"github.com/wait/wait/database/clients"
 	"github.com/wait/wait/database/dbcore"
 	"github.com/wait/wait/database/models"
+	"github.com/wait/wait/utils/connectionregistry"
 	"github.com/wait/wait/utils/geoip"
 	"github.com/wait/wait/utils/notifier"
 	"github.com/wait/wait/ws"
@@ -280,7 +281,13 @@ func authStreamInterceptor(srvIface interface{}, ss grpc.ServerStream, info *grp
 	if err := validateClientToken(uuid, secret); err != nil {
 		return err
 	}
-	return handler(srvIface, &authedServerStream{ServerStream: ss, ctx: withAuth(ctx, uuid, secret)})
+	streamCtx, cancel := context.WithCancel(withAuth(ctx, uuid, secret))
+	releaseRevocation := connectionregistry.RegisterAgent(uuid, cancel)
+	defer func() {
+		releaseRevocation()
+		cancel()
+	}()
+	return handler(srvIface, &authedServerStream{ServerStream: ss, ctx: streamCtx})
 }
 
 // authedServerStream wraps a grpc.ServerStream so that Context() returns the
@@ -323,7 +330,24 @@ func (s *nezhaCompatServer) ReportSystemState(stream proto.NezhaService_ReportSy
 		notifier.OfflineNotification(uuid, connID)
 	}()
 	for {
-		st, err := stream.Recv()
+		type recvResult struct {
+			state *proto.State
+			err   error
+		}
+		recvCh := make(chan recvResult, 1)
+		go func() {
+			state, err := stream.Recv()
+			recvCh <- recvResult{state: state, err: err}
+		}()
+
+		var st *proto.State
+		var err error
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case result := <-recvCh:
+			st, err = result.state, result.err
+		}
 		if err == io.EOF {
 			return nil
 		}

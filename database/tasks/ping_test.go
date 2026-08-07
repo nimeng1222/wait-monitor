@@ -1,6 +1,7 @@
 package tasks
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -81,5 +82,39 @@ func TestSavePingRecordKeepsPastFinishedAt(t *testing.T) {
 	// LocalTime 落库精度到秒级小数，按 Unix 秒比较即可。
 	if got.Time.ToTime().Unix() != past.Unix() {
 		t.Fatalf("expected past FinishedAt to be preserved (%v), got %v", past, got.Time.ToTime())
+	}
+}
+
+func TestGetPingRecordsLimitedAppliesLimitInDatabaseQuery(t *testing.T) {
+	db := dbcore.GetDBInstance()
+	clientUUID := uuid.NewString()
+	const taskID = 424244
+	now := time.Now()
+	t.Cleanup(func() {
+		_ = db.Where("client = ?", clientUUID).Delete(&models.PingRecord{}).Error
+	})
+
+	for i := 0; i < 20; i++ {
+		if err := SavePingRecord(models.PingRecord{
+			Client: clientUUID,
+			TaskId: taskID,
+			Value:  i,
+			Time:   models.FromTime(now.Add(-time.Duration(i) * time.Minute)),
+		}); err != nil {
+			t.Fatalf("failed to seed ping record %d: %v", i, err)
+		}
+	}
+
+	records, err := GetPingRecordsLimited(context.Background(), clientUUID, int(taskID), now.Add(-time.Hour), now.Add(time.Second), 5)
+	if err != nil {
+		t.Fatalf("limited ping query failed: %v", err)
+	}
+	if len(records) != 5 {
+		t.Fatalf("expected database query to return at most 5 rows, got %d", len(records))
+	}
+	for i := 1; i < len(records); i++ {
+		if records[i].Time.ToTime().After(records[i-1].Time.ToTime()) {
+			t.Fatalf("records are not ordered newest-first at indexes %d/%d", i-1, i)
+		}
 	}
 }

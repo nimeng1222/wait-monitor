@@ -2,6 +2,8 @@ package cmd
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -12,6 +14,7 @@ import (
 	"github.com/wait/wait/database/clients"
 	"github.com/wait/wait/database/dbcore"
 	"github.com/wait/wait/database/models"
+	"github.com/wait/wait/utils/connectionregistry"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
@@ -383,6 +386,30 @@ func TestValidateClientTokenAcceptsHashedToken(t *testing.T) {
 	}
 }
 
+func TestValidateClientTokenRejectsStoredDigest(t *testing.T) {
+	db, restore := withNezhaMemDB(t)
+	defer restore()
+
+	const clientUUID = "digest-client"
+	const plainToken = "digest-client-secret"
+	sum := sha256.Sum256([]byte(plainToken))
+	storedDigest := "sha256:" + base64.RawURLEncoding.EncodeToString(sum[:])
+	if err := db.Create(&models.Client{UUID: clientUUID, Token: storedDigest}).Error; err != nil {
+		t.Fatalf("failed to seed digest client: %v", err)
+	}
+
+	if err := validateClientToken(clientUUID, plainToken); err != nil {
+		t.Fatalf("expected plaintext credential to match digest storage: %v", err)
+	}
+	err := validateClientToken(clientUUID, storedDigest)
+	if err == nil {
+		t.Fatal("stored digest authenticated via gRPC (pass-the-hash)")
+	}
+	if st, ok := status.FromError(err); !ok || st.Code() != codes.Unauthenticated {
+		t.Fatalf("expected Unauthenticated for stored digest, got %v", err)
+	}
+}
+
 // TestAuthUnaryInterceptorDeniesMissingMetadata 验证：缺少 client_uuid/client_secret
 // 的请求在进入 handler 之前就被拦截，返回 Unauthenticated。
 func TestAuthUnaryInterceptorDeniesMissingMetadata(t *testing.T) {
@@ -441,5 +468,47 @@ func TestAuthUnaryInterceptorPassesAuthIntoContext(t *testing.T) {
 	}
 	if gotUUID != "client-1" || gotSecret != "secret-1" {
 		t.Fatalf("expected injected creds client-1/secret-1, got %q/%q", gotUUID, gotSecret)
+	}
+}
+
+type revocationTestServerStream struct{ ctx context.Context }
+
+func (s *revocationTestServerStream) SetHeader(metadata.MD) error  { return nil }
+func (s *revocationTestServerStream) SendHeader(metadata.MD) error { return nil }
+func (s *revocationTestServerStream) SetTrailer(metadata.MD)       {}
+func (s *revocationTestServerStream) Context() context.Context     { return s.ctx }
+func (s *revocationTestServerStream) SendMsg(interface{}) error    { return nil }
+func (s *revocationTestServerStream) RecvMsg(interface{}) error    { return nil }
+
+func TestAuthStreamInterceptorCancelsOnAgentRevocation(t *testing.T) {
+	db, restore := withNezhaMemDB(t)
+	defer restore()
+	seedNezhaClient(t, db, "stream-client", "stream-secret")
+	ctx := metadata.NewIncomingContext(context.Background(), metadata.Pairs(
+		"client_uuid", "stream-client", "client_secret", "stream-secret",
+	))
+	stream := &revocationTestServerStream{ctx: ctx}
+	done := make(chan error, 1)
+	started := make(chan struct{})
+	go func() {
+		done <- authStreamInterceptor(nil, stream, &grpc.StreamServerInfo{FullMethod: "/stream"}, func(_ interface{}, ss grpc.ServerStream) error {
+			close(started)
+			<-ss.Context().Done()
+			return ss.Context().Err()
+		})
+	}()
+	select {
+	case <-time.After(time.Second):
+		t.Fatal("stream handler did not start")
+	case <-started:
+	}
+	connectionregistry.RevokeAgent("stream-client")
+	select {
+	case err := <-done:
+		if err == nil || err != context.Canceled {
+			t.Fatalf("stream interceptor result = %v, want context canceled", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("stream handler was not canceled after agent revocation")
 	}
 }

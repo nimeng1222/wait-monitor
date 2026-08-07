@@ -2,6 +2,7 @@ package config
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"reflect"
@@ -173,7 +174,7 @@ func Get(key string, defaul ...any) (any, error) {
 		return val, nil
 	})
 	if err != nil {
-		if len(defaul) > 0 {
+		if len(defaul) > 0 && errors.Is(err, gorm.ErrRecordNotFound) {
 			v := defaul[0]
 			err = Set(key, v)
 			return v, err
@@ -216,7 +217,7 @@ func GetAs[T any](key string, defaul ...any) (T, error) {
 		return generic, nil
 	})
 	if err != nil {
-		if len(defaul) > 0 {
+		if len(defaul) > 0 && errors.Is(err, gorm.ErrRecordNotFound) {
 			// 尝试直接类型断言
 			if v, ok := defaul[0].(T); ok {
 				err = Set(key, v)
@@ -262,11 +263,12 @@ func GetMany(keys map[string]any) (map[string]any, error) {
 
 	foundKeys := make(map[string]bool)
 	for _, item := range items {
+		foundKeys[item.Key] = true
 		var parsed any
-		if err := json.Unmarshal([]byte(item.Value), &parsed); err == nil {
-			result[item.Key] = parsed
-			foundKeys[item.Key] = true
+		if err := json.Unmarshal([]byte(item.Value), &parsed); err != nil {
+			return nil, fmt.Errorf("unmarshal config %q: %w", item.Key, err)
 		}
+		result[item.Key] = parsed
 	}
 
 	// 收集需要写入数据库的默认值
@@ -278,8 +280,7 @@ func GetMany(keys map[string]any) (map[string]any, error) {
 				// 序列化后加入待写入列表
 				jsonBytes, err := json.Marshal(def)
 				if err != nil {
-					slog.Warn("marshal default value failed", "key", k, "error", err)
-					continue
+					return nil, fmt.Errorf("marshal default config %q: %w", k, err)
 				}
 				toInsert = append(toInsert, ConfigItem{
 					Key:   k,
@@ -293,9 +294,9 @@ func GetMany(keys map[string]any) (map[string]any, error) {
 	if len(toInsert) > 0 {
 		if err := db.Clauses(clause.OnConflict{
 			Columns:   []clause.Column{{Name: "key"}},
-			DoUpdates: clause.AssignmentColumns([]string{"value"}),
+			DoNothing: true,
 		}).Create(&toInsert).Error; err != nil {
-			slog.Warn("batch insert default config failed", "error", err)
+			return nil, fmt.Errorf("insert default configs: %w", err)
 		}
 	}
 
@@ -373,19 +374,17 @@ func GetManyAs[T any]() (*T, error) {
 		if dbValue, found := foundItems[fi.key]; found {
 			// 数据库中存在，使用数据库值
 			if err := unmarshalToField(dbValue, fieldVal); err != nil {
-				slog.Warn("unmarshal config failed", "key", fi.key, "error", err)
+				return nil, fmt.Errorf("unmarshal config %q: %w", fi.key, err)
 			}
 		} else if fi.hasDefault {
 			// 数据库中不存在，但有 default tag，解析默认值并写入数据库
 			if err := parseDefaultToField(fi.defaultVal, fieldVal); err != nil {
-				slog.Warn("parse default value failed", "key", fi.key, "error", err)
-				continue
+				return nil, fmt.Errorf("parse default config %q: %w", fi.key, err)
 			}
 			// 序列化后写入数据库
 			jsonBytes, err := json.Marshal(fieldVal.Interface())
 			if err != nil {
-				slog.Warn("marshal default value failed", "key", fi.key, "error", err)
-				continue
+				return nil, fmt.Errorf("marshal default config %q: %w", fi.key, err)
 			}
 			toInsert = append(toInsert, ConfigItem{
 				Key:   fi.key,
@@ -399,9 +398,9 @@ func GetManyAs[T any]() (*T, error) {
 	if len(toInsert) > 0 {
 		if err := db.Clauses(clause.OnConflict{
 			Columns:   []clause.Column{{Name: "key"}},
-			DoUpdates: clause.AssignmentColumns([]string{"value"}),
+			DoNothing: true,
 		}).Create(&toInsert).Error; err != nil {
-			slog.Warn("batch insert default config failed", "error", err)
+			return nil, fmt.Errorf("insert default configs: %w", err)
 		}
 	}
 
@@ -537,9 +536,10 @@ func GetAll() (map[string]any, error) {
 
 	for _, item := range items {
 		var parsed any
-		if err := json.Unmarshal([]byte(item.Value), &parsed); err == nil {
-			result[item.Key] = parsed
+		if err := json.Unmarshal([]byte(item.Value), &parsed); err != nil {
+			return nil, fmt.Errorf("unmarshal config %q: %w", item.Key, err)
 		}
+		result[item.Key] = parsed
 	}
 	return result, nil
 }

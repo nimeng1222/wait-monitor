@@ -55,15 +55,30 @@ func TestTokenLookupCandidates(t *testing.T) {
 		t.Fatal("first candidate should be the hashed value")
 	}
 
-	// 已哈希 token：候选值应为单个（其自身）
+	// 已哈希 token 是数据库存储格式，不是可提交的凭据；必须拒绝 pass-the-hash。
 	hashed := tokenStorageValue("plain-token")
 	hashedCandidates := tokenLookupCandidates(hashed)
-	if len(hashedCandidates) != 1 || hashedCandidates[0] != hashed {
-		t.Fatalf("expected single self-candidate for hashed token, got %v", hashedCandidates)
+	if hashedCandidates != nil {
+		t.Fatalf("expected no candidates for stored digest, got %v", hashedCandidates)
 	}
 
 	// 空 token：无候选值
 	if candidates := tokenLookupCandidates(""); candidates != nil {
 		t.Fatalf("expected nil candidates for empty token, got %v", candidates)
+	}
+}
+
+func TestTokenMatchesAcceptsPlaintextAndRejectsStoredDigest(t *testing.T) {
+	plain := "plain-token"
+	hashed := tokenStorageValue(plain)
+
+	if !TokenMatches(hashed, plain) {
+		t.Fatal("expected plaintext credential to match hashed storage")
+	}
+	if !TokenMatches(plain, plain) {
+		t.Fatal("expected plaintext credential to match legacy plaintext storage")
+	}
+	if TokenMatches(hashed, hashed) {
+		t.Fatal("stored digest must not be accepted as a presented credential")
 	}
 }

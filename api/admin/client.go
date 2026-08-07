@@ -12,6 +12,7 @@ import (
 	"github.com/wait/wait/database/clients"
 	"github.com/wait/wait/database/models"
 	"github.com/wait/wait/database/records"
+	"github.com/wait/wait/utils/connectionregistry"
 	"github.com/wait/wait/ws"
 )
 
@@ -25,7 +26,7 @@ var (
 			Keyword: keyword,
 		})
 	}
-	adminGetClientTokenByUUID = clients.ResetClientToken
+	adminResetClientTokenByUUID = clients.ResetClientToken
 )
 
 const (
@@ -180,6 +181,7 @@ func RemoveClient(c *gin.Context) {
 	}
 	auditlog.Log(c.ClientIP(), requesterUUID, "delete client:"+uuid, "warn")
 	c.JSON(200, gin.H{"status": "success"})
+	connectionregistry.RevokeAgent(uuid)
 	ws.DeleteConnectedClients(uuid)
 	ws.ClearPresence(uuid) // 清理非 WS agent（gRPC/HTTP POST）的在线状态残留
 	ws.DeleteLatestReport(uuid)
@@ -354,9 +356,14 @@ func parseClientListPage(value string) int {
 	return page
 }
 
-// GetClientToken 重置并返回客户端的明文 token（audit-M1：token 哈希化后无法回显旧明文，
-// 故"获取 token"语义改为"重置并返回新明文"，一次性展示）。
-func GetClientToken(c *gin.Context) {
+// ResetClientToken 轮换指定 client 的 agent token 并一次性返回明文。
+//
+// 库里只存 token 的 sha256，面板拿不回原值，所以「查看 token」在实现上必然是
+// 「重置并返回新值」。原来这个接口叫 GetClientToken 且注册在 GET 上，名字和
+// HTTP 语义都在说谎：GET 被 RequireCSRF 豁免，且任何幂等重放（浏览器预取、
+// 巡检爬虫、带 API Key 的清单同步）都会静默轮换凭证，让线上 agent 掉线到重装为止。
+// review-2026-07-26 P1-1
+func ResetClientToken(c *gin.Context) {
 	uuid := c.Param("uuid")
 	if uuid == "" {
 		api.RespondError(c, http.StatusBadRequest, "Invalid or missing UUID")
@@ -370,12 +377,19 @@ func GetClientToken(c *gin.Context) {
 		return
 	}
 
-	token, err := adminGetClientTokenByUUID(uuid)
+	token, err := adminResetClientTokenByUUID(uuid)
+	if errors.Is(err, clients.ErrClientNotFound) {
+		api.RespondError(c, http.StatusNotFound, "Client not found")
+		return
+	}
 	if err != nil {
 		api.RespondErrorInternal(c, http.StatusInternalServerError, "Request failed", err)
 		return
 	}
 
+	connectionregistry.RevokeAgent(uuid)
+	ws.DeleteConnectedClients(uuid)
+	ws.ClearPresence(uuid)
 	auditlog.Log(c.ClientIP(), requesterUUIDStr, "reset client token:"+uuid, "warn")
 	c.JSON(http.StatusOK, gin.H{"status": "success", "token": token, "message": ""})
 }

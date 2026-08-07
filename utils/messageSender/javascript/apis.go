@@ -130,94 +130,92 @@ func (j *JavaScriptSender) createFetchFunction() func(goja.FunctionCall) goja.Va
 			}
 		}
 
-		// 创建 Promise
-		promise, resolve, reject := j.vm.NewPromise()
+		vm := j.vm
+		queue := j.scheduledCallbacks
+		promise, resolve, reject := vm.NewPromise()
+		method := options["method"].(string)
+		requestBody := options["body"].(string)
+		headers := options["headers"].(map[string]string)
 
 		go func() {
+			type fetchResult struct {
+				statusCode int
+				status     string
+				headers    http.Header
+				body       []byte
+				err        error
+			}
+			result := fetchResult{}
 			defer func() {
-				if r := recover(); r != nil {
-					reject(j.vm.ToValue(fmt.Sprintf("fetch panic: %v", r)))
+				if recovered := recover(); recovered != nil {
+					result.err = fmt.Errorf("fetch panic: %v", recovered)
 				}
+				enqueueVMCallback(queue, func() error {
+					if result.err != nil {
+						return reject(vm.ToValue(result.err.Error()))
+					}
+					responseObj := vm.NewObject()
+					_ = responseObj.Set("status", result.statusCode)
+					_ = responseObj.Set("statusText", result.status)
+					_ = responseObj.Set("ok", result.statusCode >= 200 && result.statusCode < 300)
+					headersObj := vm.NewObject()
+					for key, values := range result.headers {
+						if len(values) > 0 {
+							_ = headersObj.Set(key, values[0])
+						}
+					}
+					_ = responseObj.Set("headers", headersObj)
+					_ = responseObj.Set("text", func(goja.FunctionCall) goja.Value {
+						textPromise, textResolve, _ := vm.NewPromise()
+						_ = textResolve(vm.ToValue(string(result.body)))
+						return vm.ToValue(textPromise)
+					})
+					_ = responseObj.Set("json", func(goja.FunctionCall) goja.Value {
+						jsonPromise, jsonResolve, jsonReject := vm.NewPromise()
+						var parsed interface{}
+						if err := json.Unmarshal(result.body, &parsed); err != nil {
+							_ = jsonReject(vm.ToValue(fmt.Sprintf("Failed to parse JSON: %v", err)))
+						} else {
+							_ = jsonResolve(vm.ToValue(parsed))
+						}
+						return vm.ToValue(jsonPromise)
+					})
+					return resolve(responseObj)
+				})
 			}()
 
 			if err := validateURL(url); err != nil {
-				reject(j.vm.ToValue(fmt.Sprintf("Fetch blocked: %v", err)))
+				result.err = fmt.Errorf("Fetch blocked: %w", err)
 				return
 			}
-
-			// 创建 HTTP 请求
-			method := options["method"].(string)
 			var body io.Reader
-			if options["body"].(string) != "" {
-				body = strings.NewReader(options["body"].(string))
+			if requestBody != "" {
+				body = strings.NewReader(requestBody)
 			}
-
 			req, err := http.NewRequest(method, url, body)
 			if err != nil {
-				reject(j.vm.ToValue(fmt.Sprintf("Failed to create request: %v", err)))
+				result.err = fmt.Errorf("failed to create request: %w", err)
 				return
 			}
-
-			// 设置请求头
-			headers := options["headers"].(map[string]string)
 			for key, value := range headers {
 				req.Header.Set(key, value)
 			}
-
-			// 发送请求
-			client := newSafeHTTPClient()
-			resp, err := client.Do(req)
+			resp, err := newSafeHTTPClient().Do(req)
 			if err != nil {
-				reject(j.vm.ToValue(fmt.Sprintf("Fetch failed: %v", err)))
+				result.err = fmt.Errorf("fetch failed: %w", err)
 				return
 			}
 			defer resp.Body.Close()
-
-			// 读取响应体
-			bodyBytes, err := readResponseBodyWithLimit(resp.Body, maxResponseBodyBytes)
+			result.statusCode = resp.StatusCode
+			result.status = resp.Status
+			result.headers = resp.Header.Clone()
+			result.body, err = readResponseBodyWithLimit(resp.Body, maxResponseBodyBytes)
 			if err != nil {
-				reject(j.vm.ToValue(fmt.Sprintf("Failed to read response: %v", err)))
-				return
+				result.err = fmt.Errorf("failed to read response: %w", err)
 			}
-
-			// 创建响应对象
-			responseObj := j.vm.NewObject()
-			responseObj.Set("status", resp.StatusCode)
-			responseObj.Set("statusText", resp.Status)
-			responseObj.Set("ok", resp.StatusCode >= 200 && resp.StatusCode < 300)
-
-			// 响应头
-			headersObj := j.vm.NewObject()
-			for key, values := range resp.Header {
-				if len(values) > 0 {
-					headersObj.Set(key, values[0])
-				}
-			}
-			responseObj.Set("headers", headersObj)
-
-			// text() 方法
-			responseObj.Set("text", func(goja.FunctionCall) goja.Value {
-				textPromise, textResolve, _ := j.vm.NewPromise()
-				textResolve(j.vm.ToValue(string(bodyBytes)))
-				return j.vm.ToValue(textPromise)
-			})
-
-			// json() 方法
-			responseObj.Set("json", func(goja.FunctionCall) goja.Value {
-				jsonPromise, jsonResolve, jsonReject := j.vm.NewPromise()
-				var result interface{}
-				if err := json.Unmarshal(bodyBytes, &result); err != nil {
-					jsonReject(j.vm.ToValue(fmt.Sprintf("Failed to parse JSON: %v", err)))
-				} else {
-					jsonResolve(j.vm.ToValue(result))
-				}
-				return j.vm.ToValue(jsonPromise)
-			})
-
-			resolve(responseObj)
 		}()
 
-		return j.vm.ToValue(promise)
+		return vm.ToValue(promise)
 	}
 }
 
@@ -276,91 +274,71 @@ func (j *JavaScriptSender) createXHRConstructor() func(goja.ConstructorCall) *go
 				requestBody = call.Argument(0).String()
 			}
 
-			sendFunc := func() {
-				defer func() {
-					if r := recover(); r != nil {
-						xhr.Set("readyState", 4)
-						xhr.Set("status", 0)
-						xhr.Set("statusText", fmt.Sprintf("Error: %v", r))
-						j.callHandler(xhr, "onerror")
-						j.callHandler(xhr, "onreadystatechange")
-					}
-				}()
-
-				if err := validateURL(url); err != nil {
-					xhr.Set("readyState", 4)
-					xhr.Set("status", 0)
-					xhr.Set("statusText", err.Error())
-					j.callHandler(xhr, "onerror")
-					j.callHandler(xhr, "onreadystatechange")
-					return
+			type xhrResult struct {
+				statusCode int
+				status     string
+				body       []byte
+				err        error
+			}
+			requestMethod := method
+			requestURL := url
+			requestBodyCopy := requestBody
+			requestHeaders := make(map[string]string, len(headers))
+			for key, value := range headers {
+				requestHeaders[key] = value
+			}
+			performRequest := func() xhrResult {
+				if err := validateURL(requestURL); err != nil {
+					return xhrResult{err: err}
 				}
-
-				// 创建请求
 				var body io.Reader
-				if requestBody != "" {
-					body = bytes.NewReader([]byte(requestBody))
+				if requestBodyCopy != "" {
+					body = bytes.NewReader([]byte(requestBodyCopy))
 				}
-
-				req, err := http.NewRequest(method, url, body)
+				req, err := http.NewRequest(requestMethod, requestURL, body)
 				if err != nil {
-					xhr.Set("readyState", 4)
-					xhr.Set("status", 0)
-					xhr.Set("statusText", err.Error())
-					j.callHandler(xhr, "onerror")
-					j.callHandler(xhr, "onreadystatechange")
-					return
+					return xhrResult{err: err}
 				}
-
-				// 设置请求头
-				for key, value := range headers {
+				for key, value := range requestHeaders {
 					req.Header.Set(key, value)
 				}
-
-				// 发送请求
-				xhr.Set("readyState", 2)
-				j.callHandler(xhr, "onreadystatechange")
-
-				client := newSafeHTTPClient()
-				resp, err := client.Do(req)
+				resp, err := newSafeHTTPClient().Do(req)
 				if err != nil {
-					xhr.Set("readyState", 4)
-					xhr.Set("status", 0)
-					xhr.Set("statusText", err.Error())
-					j.callHandler(xhr, "onerror")
-					j.callHandler(xhr, "onreadystatechange")
-					return
+					return xhrResult{err: err}
 				}
 				defer resp.Body.Close()
-
-				// 读取响应
-				xhr.Set("readyState", 3)
-				j.callHandler(xhr, "onreadystatechange")
-
 				bodyBytes, err := readResponseBodyWithLimit(resp.Body, maxResponseBodyBytes)
-				if err != nil {
-					xhr.Set("readyState", 4)
-					xhr.Set("status", resp.StatusCode)
-					xhr.Set("statusText", err.Error())
+				return xhrResult{statusCode: resp.StatusCode, status: resp.Status, body: bodyBytes, err: err}
+			}
+			applyResult := func(result xhrResult) error {
+				_ = xhr.Set("readyState", 3)
+				j.callHandler(xhr, "onreadystatechange")
+				_ = xhr.Set("readyState", 4)
+				_ = xhr.Set("status", result.statusCode)
+				if result.err != nil {
+					_ = xhr.Set("statusText", result.err.Error())
 					j.callHandler(xhr, "onerror")
 					j.callHandler(xhr, "onreadystatechange")
-					return
+					return nil
 				}
-
-				// 完成
-				xhr.Set("readyState", 4)
-				xhr.Set("status", resp.StatusCode)
-				xhr.Set("statusText", resp.Status)
-				xhr.Set("responseText", string(bodyBytes))
-				xhr.Set("response", string(bodyBytes))
+				_ = xhr.Set("statusText", result.status)
+				_ = xhr.Set("responseText", string(result.body))
+				_ = xhr.Set("response", string(result.body))
 				j.callHandler(xhr, "onreadystatechange")
 				j.callHandler(xhr, "onload")
+				return nil
 			}
 
+			_ = xhr.Set("readyState", 2)
+			j.callHandler(xhr, "onreadystatechange")
 			if async {
-				go sendFunc()
+				queue := j.scheduledCallbacks
+				go func() {
+					result := performRequest()
+					enqueueVMCallback(queue, func() error { return applyResult(result) })
+				}()
 			} else {
-				sendFunc()
+				_ = applyResult(performRequest())
 			}
 
 			return goja.Undefined()

@@ -8,9 +8,9 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/patrickmn/go-cache"
 	"github.com/wait/wait/utils"
 	"github.com/wait/wait/utils/oauth/factory"
-	"github.com/patrickmn/go-cache"
 )
 
 func init() {
@@ -33,7 +33,10 @@ func (g *Github) GetAuthorizationURL(_ string) (string, string) {
 		url.QueryEscape(g.Addition.ClientId),
 		url.QueryEscape(state),
 	)
-	g.stateCache.Set(state, true, cache.NoExpiration)
+	// 必须带过期时间。cache.NoExpiration 的条目 janitor 永远不会回收，而
+	// GET /api/oauth 是未认证端点：反复请求就能让这个 map 无界增长直到 OOM。
+	// generic/qq 两个 provider 用的都是 DefaultExpiration。review-2026-07-26 P1-7
+	g.stateCache.Set(state, true, cache.DefaultExpiration)
 	return authURL, state
 }
 func (g *Github) OnCallback(ctx *gin.Context, state string, query map[string]string, _ string) (factory.OidcCallback, error) {
@@ -44,12 +47,14 @@ func (g *Github) OnCallback(ctx *gin.Context, state string, query map[string]str
 	if g.stateCache == nil {
 		return factory.OidcCallback{}, fmt.Errorf("state cache not initialized")
 	}
-	if _, ok := g.stateCache.Get(state); !ok {
-		return factory.OidcCallback{}, fmt.Errorf("invalid state")
-	}
 	if state == "" {
 		return factory.OidcCallback{}, fmt.Errorf("invalid state")
 	}
+	if _, ok := g.stateCache.Get(state); !ok {
+		return factory.OidcCallback{}, fmt.Errorf("invalid state")
+	}
+	// 消费 state，使其一次性生效（与 qq provider 一致）。review-2026-07-26 P1-7
+	g.stateCache.Delete(state)
 
 	// 获取code
 	//code := c.Query("code")

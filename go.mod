@@ -2,6 +2,14 @@ module github.com/wait/wait
 
 go 1.25.0
 
+// 固定构建工具链（review-2026-07-26）。
+//
+// release-unified.sh 在发布机上直接 go build，用的是操作员本机装的任何 Go 版本。
+// go1.26.2 带有 9 个可达的 stdlib 漏洞，其中包括两个 html/template 转义绕过 XSS
+// (GO-2026-4980 / GO-2026-4982)。CI 固定了版本，但 CI 并不产出发布产物。
+// 声明 toolchain 后，任何低于该版本的本机 Go 都会自动下载并改用这个版本来构建。
+toolchain go1.26.5
+
 require (
 	github.com/coreos/go-oidc/v3 v3.15.0
 	github.com/dop251/goja v0.0.0-20251008123653-cf18d89f3cf6
@@ -16,8 +24,8 @@ require (
 	github.com/stretchr/testify v1.10.0
 	golang.org/x/image v0.42.0
 	golang.org/x/sync v0.22.0
-	google.golang.org/grpc v1.79.3
-	google.golang.org/protobuf v1.36.10
+	google.golang.org/grpc v1.82.1
+	google.golang.org/protobuf v1.36.11
 	gorm.io/driver/sqlite v1.5.7
 	gorm.io/gorm v1.26.1
 )
@@ -66,8 +74,8 @@ require (
 	golang.org/x/arch v0.15.0 // indirect
 	golang.org/x/oauth2 v0.36.0 // indirect
 	golang.org/x/sys v0.46.0 // indirect
-	golang.org/x/text v0.38.0 // indirect
-	google.golang.org/genproto/googleapis/rpc v0.0.0-20251202230838-ff82c1b0f217 // indirect
+	golang.org/x/text v0.39.0 // indirect
+	google.golang.org/genproto/googleapis/rpc v0.0.0-20260414002931-afd174a4e478 // indirect
 	gopkg.in/check.v1 v1.0.0-20201130134442-10cb98267c6c // indirect
 	gopkg.in/yaml.v3 v3.0.1 // indirect
 )

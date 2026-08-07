@@ -33,6 +33,7 @@ type TerminalSession struct {
 	LastActivityAt    time.Time
 	BrowserInputBytes int64
 	AgentOutputBytes  int64
+	revokeReleases    []func()
 }
 
 type TerminalSessionStats struct {
@@ -56,6 +57,35 @@ func (s *TerminalSession) SnapshotConns() (*websocket.Conn, *websocket.Conn) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.Browser, s.Agent
+}
+
+func (s *TerminalSession) AddRevocationRelease(release func()) {
+	if release == nil {
+		return
+	}
+	s.mu.Lock()
+	s.revokeReleases = append(s.revokeReleases, release)
+	s.mu.Unlock()
+}
+
+func (s *TerminalSession) releaseRevocations() {
+	s.mu.Lock()
+	releases := s.revokeReleases
+	s.revokeReleases = nil
+	s.mu.Unlock()
+	for _, release := range releases {
+		release()
+	}
+}
+
+func (s *TerminalSession) CloseConnections() {
+	browser, agent := s.SnapshotConns()
+	if agent != nil {
+		_ = agent.Close()
+	}
+	if browser != nil {
+		_ = browser.Close()
+	}
 }
 
 func (s *TerminalSession) AgentConn() *websocket.Conn {
@@ -171,8 +201,12 @@ func CreateTerminalSession(id string, session *TerminalSession) error {
 
 func DeleteTerminalSession(id string) {
 	TerminalSessionsMutex.Lock()
-	defer TerminalSessionsMutex.Unlock()
+	session := TerminalSessions[id]
 	delete(TerminalSessions, id)
+	TerminalSessionsMutex.Unlock()
+	if session != nil {
+		session.releaseRevocations()
+	}
 }
 
 func HasActiveTerminalSessionForClient(clientUUID string) bool {
