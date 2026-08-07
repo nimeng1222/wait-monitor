@@ -878,7 +878,7 @@ func UpdateTheme(c *gin.Context) {
 	}
 
 	// 如果原始URL下载失败，尝试其他方式下载
-	if themeData == nil || len(themeData) == 0 {
+	if len(themeData) == 0 {
 		// 方式3: 如果提供了GitHub仓库信息，尝试从GitHub最新release下载
 		// 这种方式允许用户只需提供owner和repo信息，系统会自动获取最新release的下载链接
 		if req.GitOwner != "" && req.GitRepo != "" {
@@ -914,7 +914,7 @@ func UpdateTheme(c *gin.Context) {
 	}
 
 	// 如果没有成功下载主题数据
-	if themeData == nil || len(themeData) == 0 {
+	if len(themeData) == 0 {
 		api.RespondError(c, http.StatusBadRequest, "无法下载主题，请提供有效的URL或GitHub仓库信息")
 		return
 	}

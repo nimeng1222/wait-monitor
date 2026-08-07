@@ -124,7 +124,6 @@ func TestMJPEGFrameCacheConcurrent(t *testing.T) {
 
 	cacheKey := makeCacheKey("en", nil, false)
 	renderCount := 0
-	var mu sync.Mutex
 
 	// Simulate concurrent requests with per-key mutex
 	cacheKeysMu.Lock()
@@ -138,10 +137,8 @@ func TestMJPEGFrameCacheConcurrent(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			renderMu.mu.Lock()
-			renderMu.mu.Unlock()
-			mu.Lock()
 			renderCount++
-			mu.Unlock()
+			renderMu.mu.Unlock()
 		}()
 	}
 	wg.Wait()

@@ -9,7 +9,6 @@ import (
 	"image/color"
 	"image/jpeg"
 	"io"
-	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -269,7 +268,6 @@ type cacheRenderMutex struct {
 	// refs 记录有多少个 goroutine 已经从 map 里取到这个指针、正在用或即将用它。
 	// 由 cacheKeysMu 保护，不是 mu。review-2026-07-27 复审
 	refs int
-	once atomic.Bool
 }
 
 var (
@@ -1549,11 +1547,6 @@ func drawCenteredStringBasic(img *image.RGBA, s string, centerX, y int, c color.
 	d.DrawString(s)
 }
 
-// drawBasicString 简单的字符串渲染（无字体时使用）- 保留用于兼容
-func drawBasicString(img *image.RGBA, s string, x, y int, c color.Color) {
-	drawStringBasic(img, s, x, y, c)
-}
-
 // 格式化辅助函数
 
 func formatBytes(b int64) string {
@@ -1739,8 +1732,4 @@ func truncateString(s string, maxLen int) string {
 		return s
 	}
 	return string(runes[:maxLen-1]) + "…"
-}
-
-func clamp(v, lo, hi float64) float64 {
-	return math.Max(lo, math.Min(hi, v))
 }

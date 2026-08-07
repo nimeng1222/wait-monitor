@@ -333,10 +333,8 @@ func GetManyAs[T any]() (*T, error) {
 			continue
 		}
 
-		defaultTag := field.Tag.Get("default")
-		hasDefault := defaultTag != "" || field.Tag.Get("default") == ""
-		// 检查是否显式定义了 default tag (即使值为空)
-		_, hasDefault = field.Tag.Lookup("default")
+		// 检查是否显式定义了 default tag（即使值为空）。
+		defaultTag, hasDefault := field.Tag.Lookup("default")
 
 		fields = append(fields, fieldInfo{
 			index:      i,

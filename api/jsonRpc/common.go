@@ -207,141 +207,9 @@ func mapKeys[T any](input map[string]T) []string {
 	return keys
 }
 
-// getPingStatsForNode 计算并缓存节点最近 1 小时 ping 统计
-func getPingStatsForNode(uuid string, pingTasks []models.PingTask) map[string]pingStat {
-	if uuid == "" {
-		return map[string]pingStat{}
-	}
-	key := fmt.Sprintf("pingstats:%s", uuid)
-	if v, ok := pingStatsCache.Get(key); ok {
-		if m, ok2 := v.(map[string]pingStat); ok2 {
-			return m
-		}
-	}
-	// 筛选属于该节点的任务
-	assigned := make([]models.PingTask, 0, 4)
-	for _, t := range pingTasks {
-		for _, c := range t.Clients {
-			if c == uuid {
-				assigned = append(assigned, t)
-				break
-			}
-		}
-	}
-	if len(assigned) == 0 {
-		empty := map[string]pingStat{}
-		pingStatsCache.Set(key, empty, cache.DefaultExpiration)
-		return empty
-	}
-	end := time.Now()
-	start := end.Add(-1 * time.Hour)
-	recs, err := tasks.GetPingRecords(uuid, -1, start, end)
-	if err != nil || len(recs) == 0 {
-		empty := map[string]pingStat{}
-		pingStatsCache.Set(key, empty, cache.DefaultExpiration)
-		return empty
-	}
-	grouped := make(map[uint][]models.PingRecord)
-	for _, r := range recs {
-		for _, t := range assigned {
-			if r.TaskId == t.Id {
-				grouped[r.TaskId] = append(grouped[r.TaskId], r)
-				break
-			}
-		}
-	}
-	result := make(map[string]pingStat, len(grouped))
-	for _, t := range assigned {
-		records := grouped[t.Id]
-		if len(records) == 0 {
-			continue
-		}
-		latest := -1
-		var latestTs time.Time
-		values := make([]int, 0, len(records))
-		sum := 0
-		valid := 0
-		total := 0
-		lossCount := 0
-		minLat := 0
-		maxLat := 0
-		for _, r := range records {
-			total++
-			if r.Value < 0 { // 丢包
-				lossCount++
-				continue
-			}
-			values = append(values, r.Value)
-			sum += r.Value
-			valid++
-			if minLat == 0 || r.Value < minLat {
-				minLat = r.Value
-			}
-			if r.Value > maxLat {
-				maxLat = r.Value
-			}
-			ts := r.Time.ToTime()
-			if latestTs.IsZero() || ts.After(latestTs) {
-				latestTs = ts
-				latest = r.Value
-			}
-		}
-		avg := 0
-		if valid > 0 {
-			avg = sum / valid
-		}
-		p50, p99 := 0, 0
-		if len(values) > 0 {
-			sort.Ints(values)
-			percentile := func(vals []int, pct float64) int {
-				if len(vals) == 0 {
-					return 0
-				}
-				if pct <= 0 {
-					return vals[0]
-				}
-				if pct >= 1 {
-					return vals[len(vals)-1]
-				}
-				pos := (float64(len(vals) - 1)) * pct
-				lo := int(math.Floor(pos))
-				hi := int(math.Ceil(pos))
-				if lo == hi {
-					return vals[lo]
-				}
-				frac := pos - float64(lo)
-				v := float64(vals[lo]) + (float64(vals[hi])-float64(vals[lo]))*frac
-				return int(math.Round(v))
-			}
-			p50 = percentile(values, 0.50)
-			p99 = percentile(values, 0.99)
-		}
-		tail := 0.0
-		if p50 > 0 && p99 >= p50 {
-			tail = float64(p99-p50) / float64(p50)
-		}
-		lossRate := 0.0
-		if total > 0 {
-			lossRate = float64(lossCount) / float64(total) * 100
-		}
-		result[fmt.Sprintf("%d", t.Id)] = pingStat{
-			Name:   t.Name,
-			Latest: latest,
-			Avg:    avg,
-			Tail:   tail,
-			Loss:   lossRate,
-			Min:    minLat,
-			Max:    maxLat,
-		}
-	}
-	pingStatsCache.Set(key, result, cache.DefaultExpiration)
-	return result
-}
-
 // getPingStatsForClients fetches ping stats for multiple clients in a single DB query.
 // It checks pingStatsCache first for each uuid, then batch-queries only cache misses.
-// It preserves the same semantics as getPingStatsForNode: if a task has no records,
-// the task is still included in the result with empty/default stat values.
+// If a task has no records, the task is still included with empty/default stat values.
 func getPingStatsForClients(uuids []string, pingTasks []models.PingTask) map[string]map[string]pingStat {
 	if len(uuids) == 0 {
 		return nil
@@ -414,9 +282,6 @@ func getPingStatsForClients(uuids []string, pingTasks []models.PingTask) map[str
 	}
 
 	result := cachedResult // reuse the map we already populated
-	if result == nil {
-		result = make(map[string]map[string]pingStat, len(uuids))
-	}
 
 	for _, uuid := range uncached {
 		assignedIds := uuidTaskMap[uuid]
@@ -432,7 +297,7 @@ func getPingStatsForClients(uuids []string, pingTasks []models.PingTask) map[str
 			}
 			records := grouped[key{uuid: uuid, taskId: tid}]
 			if len(records) == 0 {
-				// No records for this task → skip, matching old getPingStatsForNode behavior
+				// No records for this task: skip, matching the previous single-node behavior.
 				continue
 			}
 			stat := computePingStatFromRecords(task, records)
@@ -443,16 +308,6 @@ func getPingStatsForClients(uuids []string, pingTasks []models.PingTask) map[str
 	}
 
 	return result
-}
-
-// contains returns true if s is in list.
-func contains(list []string, s string) bool {
-	for _, v := range list {
-		if v == s {
-			return true
-		}
-	}
-	return false
 }
 
 // computePingStatFromRecords computes pingStat from a slice of PingRecord.
@@ -887,10 +742,8 @@ func getNodeRecentStatus(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rp
 	isLogin := meta.Permission == "admin"
 
 	// 仅在未登录时需要 Hidden 信息做过滤
-	hiddenMap := map[string]bool{}
 	if !isLogin {
-		var err error
-		hiddenMap, err = loadHiddenClientUUIDMap()
+		hiddenMap, err := loadHiddenClientUUIDMap()
 		if err != nil {
 			log.Printf("[jsonRpc] getHiddenClientInfo failed: %v", err)
 			return nil, rpc.MakeError(rpc.InternalError, "Failed to get hidden client info", nil)

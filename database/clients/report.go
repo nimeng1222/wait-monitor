@@ -225,13 +225,13 @@ func ReportVerify(report common.Report) error {
 	}
 	// 拒绝所有负数Int
 	if report.Process < 0 {
-		return fmt.Errorf("Process must be non-negative: %d", report.Process)
+		return fmt.Errorf("process must be non-negative: %d", report.Process)
 	}
 	if report.Connections.TCP < 0 {
-		return fmt.Errorf("Connections.TCP must be non-negative: %d", report.Connections.TCP)
+		return fmt.Errorf("connections.TCP must be non-negative: %d", report.Connections.TCP)
 	}
 	if report.Connections.UDP < 0 {
-		return fmt.Errorf("Connections.UDP must be non-negative: %d", report.Connections.UDP)
+		return fmt.Errorf("connections.UDP must be non-negative: %d", report.Connections.UDP)
 	}
 	return nil
 }

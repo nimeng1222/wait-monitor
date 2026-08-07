@@ -310,7 +310,7 @@ func (j *JavaScriptSender) awaitBooleanResult(result goja.Value, falseMessage st
 				}
 				return nil
 			case goja.PromiseStateRejected:
-				return fmt.Errorf("Promise rejected: %v", promise.Result())
+				return fmt.Errorf("promise rejected: %v", promise.Result())
 			}
 
 			<-ticker.C

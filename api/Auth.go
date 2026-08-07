@@ -323,11 +323,6 @@ func validateAPIKeyHeader(header string) (string, bool) {
 	return candidate, true
 }
 
-func isApiKeyValid(apiKey string) bool {
-	_, ok := validateAPIKeyHeader(apiKey)
-	return ok
-}
-
 // DeriveAPIKeyAuditUUID 基于已验证的 API Key 派生稳定的审计 UUID（review-2026-07-21 N4）。
 // 用 SHA-256 的前 16 字节按 UUID 格式组装，使审计日志可区分不同 API Key 的请求，
 // 且不暴露原始 key。同一 key 的所有请求获得相同 UUID（可追溯）。

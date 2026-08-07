@@ -36,11 +36,7 @@ func GetPublicSettings(c *gin.Context) {
 			return false
 		}
 		now := time.Now().Unix()
-		if tempKeyExpireTime < now {
-			return false
-		}
-
-		return true
+		return tempKeyExpireTime >= now
 	}() {
 		p["private_site"] = false
 	}

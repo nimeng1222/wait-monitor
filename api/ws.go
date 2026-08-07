@@ -174,7 +174,7 @@ func GetClients(c *gin.Context) {
 	}
 	defer conn.Close()
 	if isAdmin {
-		releaseRevocation := func() {}
+		var releaseRevocation func()
 		if IsAPIKeyRequest(c) {
 			releaseRevocation = connectionregistry.RegisterAPIKeyAdmin(func() { _ = conn.Close() })
 		} else {

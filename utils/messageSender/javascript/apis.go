@@ -185,7 +185,7 @@ func (j *JavaScriptSender) createFetchFunction() func(goja.FunctionCall) goja.Va
 			}()
 
 			if err := validateURL(url); err != nil {
-				result.err = fmt.Errorf("Fetch blocked: %w", err)
+				result.err = fmt.Errorf("fetch blocked: %w", err)
 				return
 			}
 			var body io.Reader

@@ -269,10 +269,6 @@ func ForceRemoveClient(c *gin.Context) {
 	})
 }
 
-func usesWindowsShell(targetOS string) bool {
-	return strings.Contains(strings.ToLower(targetOS), "windows")
-}
-
 func ClearRecord(c *gin.Context) {
 	if err := records.DeleteAll(); err != nil {
 		api.RespondErrorInternal(c, http.StatusInternalServerError, "Failed to delete Record", err)

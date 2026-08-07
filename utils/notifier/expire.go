@@ -12,8 +12,8 @@ import (
 	"github.com/wait/wait/database/models"
 	messageevent "github.com/wait/wait/database/models/messageEvent"
 	"github.com/wait/wait/database/subscriptions"
-	"github.com/wait/wait/utils/messageSender"
 	logutil "github.com/wait/wait/utils/log"
+	"github.com/wait/wait/utils/messageSender"
 	"github.com/wait/wait/utils/renewal"
 )
 
@@ -79,18 +79,12 @@ func runExpireCycle(ctx context.Context) (ctxCancelled bool) {
 		config.ExpireNotificationLeadDaysKey: 7,
 	})
 	if err != nil {
-		if waitOrCancel(ctx, time.Second) {
-			return true
-		}
-		return false
+		return waitOrCancel(ctx, time.Second)
 	}
 
 	clients_all, err := clients.GetAllClientBasicInfo()
 	if err != nil {
-		if waitOrCancel(ctx, time.Second) {
-			return true
-		}
-		return false
+		return waitOrCancel(ctx, time.Second)
 	}
 
 	checkTime := time.Now()
