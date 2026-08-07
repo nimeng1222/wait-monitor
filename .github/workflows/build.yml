@@ -101,6 +101,8 @@ jobs:
           path: wait-${{ matrix.goos }}-${{ matrix.goarch }}*
 
       - name: Attest binary provenance
+        # review-2026-08-07: User-owned private repositories cannot persist attestations.
+        if: github.event.repository.private == false
         uses: actions/attest-build-provenance@v1
         with:
           subject-path: wait-${{ matrix.goos }}-${{ matrix.goarch }}
