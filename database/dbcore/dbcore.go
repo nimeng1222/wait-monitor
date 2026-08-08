@@ -783,6 +783,7 @@ func initializeDatabase() (database *gorm.DB, returnErr error) {
 		&models.MessageSenderProvider{},
 		&models.ThemeConfiguration{},
 		&models.Incident{},
+		&models.OpenAIRelay{},
 		&models.SyntheticCheck{},
 		&models.SyntheticResult{},
 		&models.MaintenanceWindow{},
@@ -810,6 +811,8 @@ func initializeDatabase() (database *gorm.DB, returnErr error) {
 	db.Exec("CREATE INDEX IF NOT EXISTS idx_ping_records_task_time ON ping_records (task_id, time)")
 	db.Exec("CREATE INDEX IF NOT EXISTS idx_ping_records_client_task_time ON ping_records (client, task_id, time)")
 	db.Exec("CREATE INDEX IF NOT EXISTS idx_synthetic_results_check_time ON synthetic_results (check_id, checked_at)")
+	db.Exec("CREATE INDEX IF NOT EXISTS idx_synthetic_results_check_status_time ON synthetic_results (check_id, status, checked_at)")
+	db.Exec("CREATE INDEX IF NOT EXISTS idx_synthetic_results_check_success_time ON synthetic_results (check_id, success, checked_at)")
 	db.Exec("CREATE INDEX IF NOT EXISTS idx_incidents_status_last_seen ON incidents (status, last_seen_at)")
 	db.Exec("CREATE INDEX IF NOT EXISTS idx_gpu_records_client_device_time ON gpu_records (client, device_index, device_name, time)")
 	// 清理历史 GORM 自动创建的单列索引（P-M3 移除了对应标签，但 AutoMigrate 不会

@@ -230,6 +230,11 @@ func RegisterRoutes(r *gin.Engine) {
 			monitoringGroup.POST("/maintenance", admin_monitoring.CreateMaintenanceWindow)
 			monitoringGroup.POST("/maintenance/:id", admin_monitoring.UpdateMaintenanceWindow)
 			monitoringGroup.POST("/maintenance/:id/delete", admin_monitoring.DeleteMaintenanceWindow)
+			monitoringGroup.GET("/openai/relays", admin_monitoring.ListOpenAIRelays)
+			monitoringGroup.POST("/openai/relays", admin_monitoring.CreateOpenAIRelay)
+			monitoringGroup.POST("/openai/relays/:id", admin_monitoring.UpdateOpenAIRelay)
+			monitoringGroup.POST("/openai/relays/:id/delete", admin_monitoring.DeleteOpenAIRelay)
+			monitoringGroup.GET("/openai/status", admin_monitoring.GetOpenAIStatus)
 		}
 
 		subscriptionGroup := adminJSON.Group("/subscription")

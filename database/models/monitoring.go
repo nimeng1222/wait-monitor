@@ -42,8 +42,12 @@ type SyntheticCheck struct {
 	LastSuccess          bool      `json:"last_success" gorm:"not null;default:false"`
 	LastLatencyMS        int64     `json:"last_latency_ms" gorm:"not null;default:0"`
 	LastMessage          string    `json:"last_message" gorm:"type:text"`
+	LastStatus           string    `json:"last_status" gorm:"type:varchar(32);not null;default:'';index"`
 	LastCheckedAt        LocalTime `json:"last_checked_at" gorm:"index"`
 	LastNotifiedAt       LocalTime `json:"last_notified_at"`
+	OpenAIRelayID        uint      `json:"relay_id,omitempty" gorm:"not null;default:0;index:idx_synthetic_openai_relay_model,unique,where:open_ai_relay_id > 0"`
+	Model                string    `json:"model,omitempty" gorm:"type:varchar(255);not null;default:'';index:idx_synthetic_openai_relay_model,unique,where:open_ai_relay_id > 0"`
+	LatencyThresholdMS   int64     `json:"latency_threshold_ms,omitempty" gorm:"not null;default:2000"`
 }
 
 type SyntheticResult struct {
@@ -52,8 +56,26 @@ type SyntheticResult struct {
 	CheckedAt       LocalTime `json:"checked_at" gorm:"not null;index"`
 	Success         bool      `json:"success" gorm:"not null;index"`
 	LatencyMS       int64     `json:"latency_ms" gorm:"not null;default:0"`
+	Status          string    `json:"status" gorm:"type:varchar(32);not null;default:'';index"`
+	HTTPStatus      int       `json:"http_status" gorm:"not null;default:0"`
 	Message         string    `json:"message" gorm:"type:text"`
 	CertificateEnds LocalTime `json:"certificate_ends"`
+}
+
+// OpenAIRelay stores one OpenAI-compatible upstream. The API key is never
+// serialized and is encrypted before it reaches this model.
+type OpenAIRelay struct {
+	Id                 uint   `json:"id" gorm:"primaryKey;autoIncrement"`
+	Name               string `json:"name" gorm:"type:varchar(255);not null;uniqueIndex"`
+	BaseURL            string `json:"base_url" gorm:"type:varchar(2048);not null"`
+	APIKeyCiphertext   string `json:"-" gorm:"type:text;not null"`
+	IntervalSeconds    int    `json:"interval_seconds" gorm:"not null;default:300"`
+	TimeoutSeconds     int    `json:"timeout_seconds" gorm:"not null;default:30"`
+	LatencyThresholdMS int64  `json:"latency_threshold_ms" gorm:"not null;default:2000"`
+	FailureThreshold   int    `json:"failure_threshold" gorm:"not null;default:3"`
+	RecoveryThreshold  int    `json:"recovery_threshold" gorm:"not null;default:2"`
+	CooldownSeconds    int    `json:"cooldown_seconds" gorm:"not null;default:1800"`
+	Enabled            bool   `json:"enabled" gorm:"not null;default:true;index"`
 }
 
 // MaintenanceWindow suppresses incident escalation and notifications while

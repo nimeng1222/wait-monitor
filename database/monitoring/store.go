@@ -12,7 +12,10 @@ import (
 	"gorm.io/gorm"
 )
 
-const resultRetentionPerCheck = 500
+const (
+	resultRetentionPerCheck       = 2500
+	openAIResultRetentionPerCheck = 10080
+)
 
 var getDB = dbcore.GetDBInstance
 
@@ -63,14 +66,14 @@ func UpdateCheck(check *models.SyntheticCheck) error {
 func DeleteCheck(id uint) error {
 	db := getDB()
 	return db.Transaction(func(tx *gorm.DB) error {
-		if err := tx.Where("check_id = ?", id).Delete(&models.SyntheticResult{}).Error; err != nil {
+		var check models.SyntheticCheck
+		if err := tx.First(&check, id).Error; err != nil {
 			return err
 		}
-		result := tx.Delete(&models.SyntheticCheck{}, id)
-		if result.Error != nil {
-			return result.Error
+		if err := deleteSyntheticCheckTx(tx, id); err != nil {
+			return err
 		}
-		if result.RowsAffected == 0 {
+		if check.Id == 0 {
 			return gorm.ErrRecordNotFound
 		}
 		return nil
@@ -211,6 +214,13 @@ func DeleteMaintenanceWindow(id uint) error {
 // RecordResult atomically advances alert counters and the incident state machine.
 // It returns a notification only when the threshold/cooldown policy allows one.
 func RecordResult(checkID uint, result models.SyntheticResult, now time.Time) (*Notification, error) {
+	if result.Status == "" {
+		if result.Success {
+			result.Status = "healthy"
+		} else {
+			result.Status = "service_error"
+		}
+	}
 	var notification *Notification
 	err := getDB().Transaction(func(tx *gorm.DB) error {
 		var check models.SyntheticCheck
@@ -222,10 +232,14 @@ func RecordResult(checkID uint, result models.SyntheticResult, now time.Time) (*
 		if err := tx.Create(&result).Error; err != nil {
 			return err
 		}
+		retention := resultRetentionPerCheck
+		if check.Type == "openai" {
+			retention = openAIResultRetentionPerCheck
+		}
 		// SQLite ignores LIMIT on DELETE. Retain the newest rows through a subquery.
 		if err := tx.Exec(`DELETE FROM synthetic_results WHERE check_id = ? AND id NOT IN (
 			SELECT id FROM synthetic_results WHERE check_id = ? ORDER BY checked_at DESC, id DESC LIMIT ?
-		)`, checkID, checkID, resultRetentionPerCheck).Error; err != nil {
+		)`, checkID, checkID, retention).Error; err != nil {
 			return err
 		}
 
@@ -264,6 +278,7 @@ func RecordResult(checkID uint, result models.SyntheticResult, now time.Time) (*
 			"consecutive_failures":  check.ConsecutiveFailures,
 			"consecutive_successes": check.ConsecutiveSuccesses,
 			"last_notified_at":      check.LastNotifiedAt,
+			"last_status":           result.Status,
 		}).Error
 	})
 	return notification, err

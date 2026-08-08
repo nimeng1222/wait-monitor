@@ -15,6 +15,7 @@ import (
 	"github.com/wait/wait/api"
 	"github.com/wait/wait/cmd/flags"
 	"github.com/wait/wait/database/dbcore"
+	"github.com/wait/wait/utils/secretstore"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 )
@@ -46,6 +47,7 @@ func copyFile(srcPath, destPath string) error {
 // copyDataToTempExcludingDB 将 ./data 下除了 .db/.db-wal/.db-shm 之外的所有文件复制到临时目录
 func copyDataToTempExcludingDB(tempDir string) error {
 	dataRoot := "./data"
+	secretKeyPath, _ := filepath.Abs(secretstore.KeyFilePath())
 
 	// 如果 data 目录不存在，视为无文件可复制
 	if stat, err := os.Stat(dataRoot); err != nil {
@@ -72,6 +74,10 @@ func copyDataToTempExcludingDB(tempDir string) error {
 
 		// 跳过数据库相关文件
 		name := info.Name()
+		absolutePath, _ := filepath.Abs(p)
+		if shouldExcludeBackupFile(absolutePath, name, secretKeyPath) {
+			return nil
+		}
 		if strings.HasSuffix(strings.ToLower(name), ".db") ||
 			strings.HasSuffix(strings.ToLower(name), ".db-wal") ||
 			strings.HasSuffix(strings.ToLower(name), ".db-shm") {
@@ -84,6 +90,10 @@ func copyDataToTempExcludingDB(tempDir string) error {
 		}
 		return copyFile(p, dst)
 	})
+}
+
+func shouldExcludeBackupFile(absolutePath, name, secretKeyPath string) bool {
+	return name == ".wait-secrets.key" || (secretKeyPath != "" && absolutePath == secretKeyPath)
 }
 
 // backupSQLiteTo 使用 SQLite VACUUM INTO 将当前数据库一致性备份到指定路径
@@ -123,7 +133,10 @@ func sanitizeBackupDatabase(destDBPath string, sanitizedExport bool) error {
 	}()
 
 	// 容错：表/列可能因 schema 演进而缺失，用 Exec 忽略单条失败继续后续。
-	statements := []string{`DELETE FROM sessions`}
+	statements := []string{
+		`DELETE FROM sessions`,
+		`UPDATE open_ai_relays SET api_key_ciphertext = ''`,
+	}
 	if sanitizedExport {
 		// Keep rows structurally valid and unique while making the credential
 		// unusable: presented values with the sha256: storage prefix are rejected.

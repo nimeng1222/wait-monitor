@@ -15,7 +15,7 @@ func setupMonitoringTestDB(t *testing.T) *gorm.DB {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := db.AutoMigrate(&models.SyntheticCheck{}, &models.SyntheticResult{}, &models.Incident{}, &models.MaintenanceWindow{}); err != nil {
+	if err := db.AutoMigrate(&models.OpenAIRelay{}, &models.SyntheticCheck{}, &models.SyntheticResult{}, &models.Incident{}, &models.MaintenanceWindow{}); err != nil {
 		t.Fatal(err)
 	}
 	original := getDB

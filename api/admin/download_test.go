@@ -6,6 +6,19 @@ import (
 	"testing"
 )
 
+func TestBackupExcludesSecretKeyFiles(t *testing.T) {
+	custom := filepath.Join(t.TempDir(), "relay.key")
+	if !shouldExcludeBackupFile(custom, "relay.key", custom) {
+		t.Fatal("custom secret key path was not excluded")
+	}
+	if !shouldExcludeBackupFile(filepath.Join(t.TempDir(), ".wait-secrets.key"), ".wait-secrets.key", "") {
+		t.Fatal("default secret key file was not excluded")
+	}
+	if shouldExcludeBackupFile(filepath.Join(t.TempDir(), "asset.png"), "asset.png", custom) {
+		t.Fatal("ordinary data file was excluded")
+	}
+}
+
 func createBackupSanitizerFixture(t *testing.T) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "wait.db")
@@ -20,12 +33,14 @@ func createBackupSanitizerFixture(t *testing.T) string {
 		`CREATE TABLE configs (key TEXT PRIMARY KEY, value TEXT)`,
 		`CREATE TABLE oidc_providers (name TEXT PRIMARY KEY, addition TEXT)`,
 		`CREATE TABLE message_sender_providers (name TEXT PRIMARY KEY, addition TEXT)`,
+		`CREATE TABLE open_ai_relays (id INTEGER PRIMARY KEY, api_key_ciphertext TEXT NOT NULL)`,
 		`INSERT INTO clients (uuid, token) VALUES ('client-1', 'sha256:agent-token-hash')`,
 		`INSERT INTO sessions (session) VALUES ('sha256:admin-session-hash')`,
 		`INSERT INTO users (uuid, passwd, sso_id, sso_type, two_factor) VALUES ('user-1', 'bcrypt-hash', 'sso-id', 'github', 'totp-secret')`,
 		`INSERT INTO configs (key, value) VALUES ('api_key_hash', '"sha256:api-key-hash"')`,
 		`INSERT INTO oidc_providers (name, addition) VALUES ('github', '{"client_secret":"secret"}')`,
 		`INSERT INTO message_sender_providers (name, addition) VALUES ('webhook', '{"token":"secret"}')`,
+		`INSERT INTO open_ai_relays (id, api_key_ciphertext) VALUES (1, 'v1:encrypted-secret')`,
 	} {
 		if _, err := db.Exec(statement); err != nil {
 			db.Close()
@@ -54,6 +69,20 @@ func readBackupCredentials(t *testing.T, path string) (token string, sessionCoun
 	return token, sessionCount
 }
 
+func readRelayCiphertext(t *testing.T, path string) string {
+	t.Helper()
+	db, err := sql.Open("sqlite3", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var ciphertext string
+	if err := db.QueryRow(`SELECT api_key_ciphertext FROM open_ai_relays WHERE id = 1`).Scan(&ciphertext); err != nil {
+		t.Fatal(err)
+	}
+	return ciphertext
+}
+
 func TestRecoverableBackupRetainsAgentTokenHash(t *testing.T) {
 	path := createBackupSanitizerFixture(t)
 	if err := sanitizeBackupDatabase(path, false); err != nil {
@@ -66,6 +95,9 @@ func TestRecoverableBackupRetainsAgentTokenHash(t *testing.T) {
 	if sessionCount != 0 {
 		t.Fatalf("live sessions retained in backup: %d", sessionCount)
 	}
+	if ciphertext := readRelayCiphertext(t, path); ciphertext != "" {
+		t.Fatalf("relay API key ciphertext retained in backup: %q", ciphertext)
+	}
 }
 
 func TestSanitizedExportRemovesAgentTokenHash(t *testing.T) {
@@ -76,6 +108,9 @@ func TestSanitizedExportRemovesAgentTokenHash(t *testing.T) {
 	token, sessionCount := readBackupCredentials(t, path)
 	if token != "sha256:redacted-client-1" || sessionCount != 0 {
 		t.Fatalf("sanitized export credentials = token %q sessions %d", token, sessionCount)
+	}
+	if ciphertext := readRelayCiphertext(t, path); ciphertext != "" {
+		t.Fatalf("relay API key ciphertext retained in export: %q", ciphertext)
 	}
 	db, err := sql.Open("sqlite3", path)
 	if err != nil {

@@ -25,6 +25,7 @@ wait-monitor 是一个轻量级、自托管的服务器监控系统，由服务�
 - **告警通知**：离线、负载、到期续费提醒，可配置通知渠道
 - **账单管理**：节点价格、计费周期、剩余价值与续费提醒
 - **Ping 拨测**：ICMP / TCP / HTTP 任务与网络质量图表
+- **API 模型监控**：监控 OpenAI 兼容中转站的模型可用率、延迟与故障状态，登录后可在前台查看
 - **账户安全**：登录限流、2FA、OAuth SSO、审计日志
 - **安装安全**：安装脚本对二进制做 SHA-256 + ECDSA 签名校验，校验失败拒绝安装
 
@@ -80,6 +81,10 @@ chmod +x wait
 | `WAIT_WS_DISABLE_ORIGIN` | 设为 `true` 可禁用所有 WebSocket Origin 校验（仅限调试） | `false` |
 | `WAIT_ENABLE_CLOUDFLARED` | 设为 `true` 随服务启动 Cloudflare Tunnel（需配合 `WAIT_CLOUDFLARED_TOKEN`） | `false` |
 | `WAIT_CLOUDFLARED_TOKEN` | Cloudflare Tunnel 的 token，`WAIT_ENABLE_CLOUDFLARED=true` 时必填 | 空 |
+| `WAIT_SECRET_ENCRYPTION_KEY` | 用于加密中转站 API Key 的 32 字节密钥（标准 Base64）；未设置时自动生成本地密钥文件 | 空 |
+| `WAIT_SECRET_KEY_FILE` | 自动生成/读取密钥文件的路径 | SQLite 数据库目录下的 `.wait-secrets.key` |
+
+下载备份和脱敏导出时，中转站 API Key 密文与本地加密密钥都会被排除；从备份恢复后需在“综合监控 → API 模型”中重新填写 API Key。
 
 ### Agent 心跳间隔兼容行为
 
@@ -113,6 +118,7 @@ wait-monitor is a lightweight, self-hosted server monitoring system composed of 
 - **Alerting** — offline, load and renewal-due notifications with configurable channels
 - **Billing** — node pricing, billing cycles, remaining value and renewal reminders
 - **Ping probes** — ICMP / TCP / HTTP tasks with network-quality charts
+- **API model monitoring** — availability, latency, and failure states for models exposed by OpenAI-compatible relays, with a signed-in status view
 - **Account security** — login rate-limiting, 2FA, OAuth SSO, audit logs
 - **Install security** — the installer verifies SHA-256 checksums and ECDSA signatures, refusing to install on mismatch
 
@@ -168,6 +174,10 @@ Open: `http://<your_server_ip>:25774`
 | `WAIT_WS_DISABLE_ORIGIN` | Set to `true` to disable all WebSocket Origin validation (debug only) | `false` |
 | `WAIT_ENABLE_CLOUDFLARED` | Set to `true` to start a Cloudflare Tunnel alongside the server (requires `WAIT_CLOUDFLARED_TOKEN`) | `false` |
 | `WAIT_CLOUDFLARED_TOKEN` | Cloudflare Tunnel token, required when `WAIT_ENABLE_CLOUDFLARED=true` | empty |
+| `WAIT_SECRET_ENCRYPTION_KEY` | Standard-Base64 32-byte key used to encrypt relay API keys; when unset, a local key file is generated | empty |
+| `WAIT_SECRET_KEY_FILE` | Path used to generate/read the local encryption key | `.wait-secrets.key` beside the SQLite database |
+
+Downloaded backups and sanitized exports exclude both relay API-key ciphertext and the local encryption key. Re-enter relay API keys under **Service Monitoring → API Models** after restoring a backup.
 
 ### Agent Heartbeat Interval Compatibility
 

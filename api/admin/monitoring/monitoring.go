@@ -1,6 +1,7 @@
 package monitoring
 
 import (
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -10,6 +11,7 @@ import (
 	"github.com/wait/wait/database/models"
 	dmonitoring "github.com/wait/wait/database/monitoring"
 	"github.com/wait/wait/utils/synthetic"
+	"gorm.io/gorm"
 )
 
 func ListChecks(c *gin.Context) {
@@ -18,7 +20,13 @@ func ListChecks(c *gin.Context) {
 		api.RespondErrorInternal(c, http.StatusInternalServerError, "Failed to list checks", err)
 		return
 	}
-	api.RespondSuccess(c, checks)
+	visible := make([]models.SyntheticCheck, 0, len(checks))
+	for _, check := range checks {
+		if check.Type != "openai" {
+			visible = append(visible, check)
+		}
+	}
+	api.RespondSuccess(c, visible)
 }
 
 func CreateCheck(c *gin.Context) {
@@ -28,6 +36,13 @@ func CreateCheck(c *gin.Context) {
 		return
 	}
 	check.Id = 0
+	if strings.EqualFold(strings.TrimSpace(check.Type), "openai") {
+		api.RespondError(c, http.StatusBadRequest, "OpenAI checks must be managed through relay settings")
+		return
+	}
+	check.OpenAIRelayID = 0
+	check.Model = ""
+	check.LatencyThresholdMS = 0
 	if err := synthetic.NormalizeAndValidate(&check); err != nil {
 		api.RespondError(c, http.StatusBadRequest, err.Error())
 		return
@@ -44,12 +59,28 @@ func UpdateCheck(c *gin.Context) {
 	if !ok {
 		return
 	}
+	existing, err := dmonitoring.GetCheck(id)
+	if err != nil {
+		respondStoreError(c, "Failed to load check", err)
+		return
+	}
+	if existing.Type == "openai" {
+		api.RespondError(c, http.StatusBadRequest, "OpenAI checks must be managed through relay settings")
+		return
+	}
 	var check models.SyntheticCheck
 	if err := c.ShouldBindJSON(&check); err != nil {
 		api.RespondErrorInternal(c, http.StatusBadRequest, "Invalid request body", err)
 		return
 	}
 	check.Id = id
+	if strings.EqualFold(strings.TrimSpace(check.Type), "openai") {
+		api.RespondError(c, http.StatusBadRequest, "OpenAI checks must be managed through relay settings")
+		return
+	}
+	check.OpenAIRelayID = 0
+	check.Model = ""
+	check.LatencyThresholdMS = 0
 	if err := synthetic.NormalizeAndValidate(&check); err != nil {
 		api.RespondError(c, http.StatusBadRequest, err.Error())
 		return
@@ -66,11 +97,28 @@ func DeleteCheck(c *gin.Context) {
 	if !ok {
 		return
 	}
+	check, err := dmonitoring.GetCheck(id)
+	if err != nil {
+		respondStoreError(c, "Failed to load check", err)
+		return
+	}
+	if check.Type == "openai" {
+		api.RespondError(c, http.StatusBadRequest, "OpenAI checks must be managed through relay settings")
+		return
+	}
 	if err := dmonitoring.DeleteCheck(id); err != nil {
 		api.RespondErrorInternal(c, http.StatusInternalServerError, "Failed to delete check", err)
 		return
 	}
 	api.RespondSuccess(c, nil)
+}
+
+func respondStoreError(c *gin.Context, message string, err error) {
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		api.RespondError(c, http.StatusNotFound, "Resource not found")
+		return
+	}
+	api.RespondErrorInternal(c, http.StatusInternalServerError, message, err)
 }
 
 func RunCheck(c *gin.Context) {

@@ -236,6 +236,16 @@ maximum-duration watchdog, and structured audit records on accept, reject and di
 | POST | `/ping/edit` | Edit a ping task |
 | POST | `/ping/order` | Reorder ping task priority |
 
+### Service Monitoring
+
+| Method | Path | Description |
+|--------|------|-------------|
+| GET | `/monitoring/openai/relays` | List OpenAI-compatible relay settings and model checks; API keys are never returned |
+| POST | `/monitoring/openai/relays` | Create a relay and its model checks |
+| POST | `/monitoring/openai/relays/:id` | Update relay settings and synchronize model checks; a blank API key preserves the current key |
+| POST | `/monitoring/openai/relays/:id/delete` | Delete a relay, its checks, incidents, and result history |
+| GET | `/monitoring/openai/status` | Read-only relay/model status, 24h/7d availability, P95 latency, and recent results; omits Base URLs and credentials |
+
 ### Subscriptions
 
 | Method | Path | Description |

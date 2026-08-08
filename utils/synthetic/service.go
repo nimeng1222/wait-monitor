@@ -1,8 +1,11 @@
 package synthetic
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -19,11 +22,17 @@ import (
 	dmonitoring "github.com/wait/wait/database/monitoring"
 	"github.com/wait/wait/utils/httpguard"
 	"github.com/wait/wait/utils/messageSender"
+	"github.com/wait/wait/utils/secretstore"
 )
 
 const maxHTTPResponseBytes = 1 << 20
 
-var running sync.Map
+var (
+	running                sync.Map
+	getOpenAIRelay         = dmonitoring.GetOpenAIRelay
+	decryptOpenAIAPIKey    = secretstore.Decrypt
+	newSyntheticHTTPClient = httpguard.NewSafeClient
+)
 
 // NormalizeAndValidate applies stable defaults and rejects configurations that
 // could panic schedulers, create excessive work, or bypass outbound safeguards.
@@ -88,8 +97,24 @@ func NormalizeAndValidate(check *models.SyntheticCheck) error {
 		default:
 			return fmt.Errorf("dns_record_type must be A, AAAA, CNAME, TXT, or MX")
 		}
+	case "openai":
+		parsed, err := url.Parse(check.Target)
+		if err != nil || parsed.Hostname() == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.User != nil {
+			return fmt.Errorf("OpenAI target must be an http(s) URL without credentials")
+		}
+		if check.OpenAIRelayID == 0 {
+			return fmt.Errorf("relay_id is required for OpenAI checks")
+		}
+		check.Model = strings.TrimSpace(check.Model)
+		if check.Model == "" || len(check.Model) > 255 {
+			return fmt.Errorf("model must be between 1 and 255 characters")
+		}
+		if check.LatencyThresholdMS < 1 || check.LatencyThresholdMS > 300000 {
+			return fmt.Errorf("latency_threshold_ms must be between 1 and 300000")
+		}
+		check.Method = http.MethodPost
 	default:
-		return fmt.Errorf("type must be http, tcp, dns, or tls")
+		return fmt.Errorf("type must be http, tcp, dns, tls, or openai")
 	}
 	return nil
 }
@@ -187,14 +212,25 @@ func probe(ctx context.Context, check models.SyntheticCheck) models.SyntheticRes
 		err = probeDNS(ctx, check)
 	case "tls":
 		result.CertificateEnds, err = probeTLS(ctx, check)
+	case "openai":
+		result = probeOpenAI(ctx, check)
 	default:
 		err = fmt.Errorf("unsupported probe type %q", check.Type)
 	}
 	result.LatencyMS = max(time.Since(started).Milliseconds(), 0)
+	if check.Type == "openai" {
+		if result.Success && result.LatencyMS > check.LatencyThresholdMS {
+			result.Status = "slow"
+			result.Message = "API request succeeded but exceeded the latency threshold"
+		}
+		return result
+	}
 	result.Success = err == nil
 	if err != nil {
+		result.Status = "service_error"
 		result.Message = err.Error()
 	} else {
+		result.Status = "healthy"
 		result.Message = "Probe succeeded"
 	}
 	return result
@@ -206,7 +242,7 @@ func probeHTTP(ctx context.Context, check models.SyntheticCheck) error {
 		return err
 	}
 	req.Header.Set("User-Agent", "wait-synthetic-monitor/1.0")
-	response, err := httpguard.NewSafeClient(time.Duration(check.TimeoutSeconds) * time.Second).Do(req)
+	response, err := newSyntheticHTTPClient(time.Duration(check.TimeoutSeconds) * time.Second).Do(req)
 	if err != nil {
 		return err
 	}
@@ -227,6 +263,128 @@ func probeHTTP(ctx context.Context, check models.SyntheticCheck) error {
 		}
 	}
 	return nil
+}
+
+type openAIRequest struct {
+	Model     string          `json:"model"`
+	Messages  []openAIMessage `json:"messages"`
+	MaxTokens int             `json:"max_tokens"`
+}
+
+type openAIMessage struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+}
+
+type openAIResponse struct {
+	Choices []struct {
+		Message json.RawMessage `json:"message"`
+	} `json:"choices"`
+}
+
+func probeOpenAI(ctx context.Context, check models.SyntheticCheck) models.SyntheticResult {
+	relay, err := getOpenAIRelay(check.OpenAIRelayID)
+	if err != nil {
+		return openAIFailure("service_error", 0, "Relay configuration is unavailable")
+	}
+	apiKey, err := decryptOpenAIAPIKey(relay.APIKeyCiphertext)
+	if err != nil {
+		return openAIFailure("auth_error", 0, "Relay API key cannot be decrypted")
+	}
+	body, err := json.Marshal(openAIRequest{
+		Model:     check.Model,
+		Messages:  []openAIMessage{{Role: "user", Content: "Reply with OK."}},
+		MaxTokens: 1,
+	})
+	if err != nil {
+		return openAIFailure("invalid_response", 0, "Failed to prepare API request")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, check.Target, bytes.NewReader(body))
+	if err != nil {
+		return openAIFailure("network_error", 0, "Failed to prepare API request")
+	}
+	req.Header.Set("Authorization", "Bearer "+apiKey)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", "wait-openai-monitor/1.0")
+
+	response, err := newSyntheticHTTPClient(time.Duration(check.TimeoutSeconds) * time.Second).Do(req)
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return openAIFailure("timeout", 0, "API request timed out")
+		}
+		var netErr net.Error
+		if errors.As(err, &netErr) && netErr.Timeout() {
+			return openAIFailure("timeout", 0, "API request timed out")
+		}
+		return openAIFailure("network_error", 0, "API request failed")
+	}
+	defer response.Body.Close()
+	result := classifyOpenAIResponse(response)
+	result.HTTPStatus = response.StatusCode
+	return result
+}
+
+func classifyOpenAIResponse(response *http.Response) models.SyntheticResult {
+	statusCode := response.StatusCode
+	body, err := io.ReadAll(io.LimitReader(response.Body, maxHTTPResponseBytes+1))
+	if err != nil || len(body) > maxHTTPResponseBytes {
+		return openAIFailure("invalid_response", statusCode, "API response could not be read safely")
+	}
+	if statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden {
+		return openAIFailure("auth_error", statusCode, fmt.Sprintf("API authentication failed (HTTP %d)", statusCode))
+	}
+	if statusCode == http.StatusTooManyRequests {
+		return openAIFailure("rate_limited", statusCode, "API rate limit exceeded (HTTP 429)")
+	}
+	if statusCode == http.StatusNotFound {
+		return openAIFailure("model_unavailable", statusCode, "Model or endpoint is unavailable (HTTP 404)")
+	}
+	if statusCode < 200 || statusCode >= 300 {
+		if (statusCode == http.StatusBadRequest || statusCode == http.StatusUnprocessableEntity) && openAIErrorMentionsModel(body) {
+			return openAIFailure("model_unavailable", statusCode, fmt.Sprintf("Model is unavailable (HTTP %d)", statusCode))
+		}
+		return openAIFailure("service_error", statusCode, fmt.Sprintf("API returned HTTP %d", statusCode))
+	}
+	var payload openAIResponse
+	if err := json.Unmarshal(body, &payload); err != nil || !hasValidOpenAIChoice(payload) {
+		return openAIFailure("invalid_response", statusCode, "API returned an invalid OpenAI response")
+	}
+	return models.SyntheticResult{Success: true, Status: "healthy", HTTPStatus: statusCode, Message: "API request succeeded"}
+}
+
+func hasValidOpenAIChoice(payload openAIResponse) bool {
+	for _, choice := range payload.Choices {
+		var message map[string]json.RawMessage
+		if json.Unmarshal(choice.Message, &message) != nil {
+			continue
+		}
+		if content, exists := message["content"]; exists && len(content) > 0 && string(content) != "null" {
+			return true
+		}
+	}
+	return false
+}
+
+func openAIErrorMentionsModel(body []byte) bool {
+	if len(body) == 0 || len(body) > maxHTTPResponseBytes {
+		return false
+	}
+	var payload struct {
+		Error struct {
+			Code    string `json:"code"`
+			Type    string `json:"type"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(body, &payload) != nil {
+		return false
+	}
+	text := strings.ToLower(payload.Error.Code + " " + payload.Error.Type + " " + payload.Error.Message)
+	return strings.Contains(text, "model")
+}
+
+func openAIFailure(status string, httpStatus int, message string) models.SyntheticResult {
+	return models.SyntheticResult{Success: false, Status: status, HTTPStatus: httpStatus, Message: message}
 }
 
 func probeTCP(ctx context.Context, target string) error {
