@@ -3,6 +3,7 @@ package public
 import (
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -14,7 +15,9 @@ import (
 
 const (
 	// maxHoursPublic is the maximum time window for public API record queries.
-	maxHoursPublic = 168 // 7 days
+	maxHoursPublic      = 168 // 7 days
+	maxPingBatchHours   = 24
+	maxPingBatchClients = 50
 )
 
 func GetRecordsByUUID(c *gin.Context) {
@@ -188,6 +191,97 @@ type pingTaskAggregate struct {
 	TotalCount int
 }
 
+type pingBatchRecord struct {
+	TaskID uint   `json:"task_id"`
+	Time   string `json:"time"`
+	Value  int    `json:"value"`
+}
+
+type pingBatchTask struct {
+	ID       uint    `json:"id"`
+	Name     string  `json:"name"`
+	Interval int     `json:"interval"`
+	Loss     float64 `json:"loss"`
+	Min      int     `json:"min"`
+	Max      int     `json:"max"`
+	Avg      int     `json:"avg"`
+	Total    int     `json:"total"`
+}
+
+type pingBatchNode struct {
+	Records []pingBatchRecord `json:"records"`
+	Tasks   []pingBatchTask   `json:"tasks"`
+}
+
+func emptyPingBatchNode() pingBatchNode {
+	return pingBatchNode{
+		Records: []pingBatchRecord{},
+		Tasks:   []pingBatchTask{},
+	}
+}
+
+func parsePingBatchUUIDs(raw string) ([]string, string) {
+	if raw == "" {
+		return nil, "UUIDs are required"
+	}
+
+	seen := make(map[string]struct{})
+	uuids := make([]string, 0, maxPingBatchClients)
+	for _, value := range strings.Split(raw, ",") {
+		uuid := strings.TrimSpace(value)
+		if uuid == "" {
+			continue
+		}
+		if len(uuid) > 64 {
+			return nil, "Invalid UUID parameter"
+		}
+		if _, exists := seen[uuid]; exists {
+			continue
+		}
+		if len(uuids) >= maxPingBatchClients {
+			return nil, "Too many UUIDs"
+		}
+		seen[uuid] = struct{}{}
+		uuids = append(uuids, uuid)
+	}
+	if len(uuids) == 0 {
+		return nil, "UUIDs are required"
+	}
+	return uuids, ""
+}
+
+func buildPingBatchNode(uuid string, records []models.PingRecord, pingTasks []models.PingTask) pingBatchNode {
+	node := emptyPingBatchNode()
+	for _, record := range records {
+		if record.Client != uuid {
+			continue
+		}
+		node.Records = append(node.Records, pingBatchRecord{
+			TaskID: record.TaskId,
+			Time:   record.Time.ToTime().Format(time.RFC3339),
+			Value:  record.Value,
+		})
+	}
+
+	for _, task := range pingTasks {
+		if !slices.Contains(task.Clients, uuid) {
+			continue
+		}
+		aggregate := summarizePingTaskRecords(records, task.Id, uuid, nil)
+		node.Tasks = append(node.Tasks, pingBatchTask{
+			ID:       task.Id,
+			Name:     task.Name,
+			Interval: task.Interval,
+			Loss:     aggregate.LossRate,
+			Min:      aggregate.MinLatency,
+			Max:      aggregate.MaxLatency,
+			Avg:      aggregate.AvgLatency,
+			Total:    aggregate.TotalCount,
+		})
+	}
+	return node
+}
+
 func summarizePingTaskRecords(records []models.PingRecord, taskID uint, uuid string, hiddenMap map[string]bool) pingTaskAggregate {
 	totalCount := 0
 	lossCount := 0
@@ -239,6 +333,73 @@ func summarizePingTaskRecords(records []models.PingRecord, taskID uint, uuid str
 		AvgLatency: avgLatency,
 		TotalCount: totalCount,
 	}
+}
+
+// GetPingRecordsBatch serves the latency cards through one bounded query. It
+// intentionally stays outside api.Auth.go publicPaths, matching the existing
+// single-node records endpoint in private-site mode. review-2026-08-08
+func GetPingRecordsBatch(c *gin.Context) {
+	uuids, validationMessage := parsePingBatchUUIDs(c.Query("uuids"))
+	if validationMessage != "" {
+		api.RespondError(c, 400, validationMessage)
+		return
+	}
+
+	hoursInt := 1
+	if rawHours := c.Query("hours"); rawHours != "" {
+		parsed, err := strconv.Atoi(rawHours)
+		if err != nil {
+			api.RespondError(c, 400, "Invalid hours parameter")
+			return
+		}
+		hoursInt = parsed
+	}
+	if hoursInt <= 0 {
+		hoursInt = 1
+	}
+	if hoursInt > maxPingBatchHours {
+		hoursInt = maxPingBatchHours
+	}
+
+	hiddenMap, err := loadHiddenClientMapForRequest(c)
+	if err != nil {
+		api.RespondErrorInternal(c, 500, "Failed to retrieve hidden client information", err)
+		return
+	}
+
+	visibleUUIDs := make([]string, 0, len(uuids))
+	nodes := make(map[string]pingBatchNode, len(uuids))
+	for _, uuid := range uuids {
+		nodes[uuid] = emptyPingBatchNode()
+		if !hiddenMap[uuid] {
+			visibleUUIDs = append(visibleUUIDs, uuid)
+		}
+	}
+	if len(visibleUUIDs) == 0 {
+		api.RespondSuccess(c, gin.H{"nodes": nodes})
+		return
+	}
+
+	endTime := time.Now()
+	records, err := tasks.GetPingRecordsByClients(
+		visibleUUIDs,
+		endTime.Add(-time.Duration(hoursInt)*time.Hour),
+		endTime,
+	)
+	if err != nil {
+		api.RespondErrorInternal(c, 500, "Failed to fetch ping records", err)
+		return
+	}
+	pingTasks, err := tasks.GetAllPingTasks()
+	if err != nil {
+		api.RespondErrorInternal(c, 500, "Failed to fetch ping tasks", err)
+		return
+	}
+
+	for _, uuid := range visibleUUIDs {
+		nodes[uuid] = buildPingBatchNode(uuid, records, pingTasks)
+	}
+	api.RespondSuccess(c, gin.H{"nodes": nodes})
 }
 
 // GET query: uuid string, task_id int, hours int

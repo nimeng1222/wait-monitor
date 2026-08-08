@@ -1,6 +1,7 @@
 package jsonRpc
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -131,6 +132,19 @@ func dispatchRPCCallAsync(writer *queuedRPCWriter, inFlight chan struct{}, ctx c
 		}()
 	default:
 		writer.write(rpc.ErrorResponse(req.ID, http.StatusTooManyRequests, "RPC request queue full", nil))
+	}
+}
+
+func dispatchRPCNotificationAsync(inFlight chan struct{}, ctx context.Context, req *rpc.JsonRpcRequest) {
+	select {
+	case inFlight <- struct{}{}:
+		go func() {
+			defer func() { <-inFlight }()
+			_ = rpc.CallWithContext(ctx, req.ID, req.Method, req.Params)
+		}()
+	default:
+		// Notifications have no response channel. Dropping one under saturation is
+		// preferable to violating JSON-RPC by emitting an id-less error response.
 	}
 }
 
@@ -279,9 +293,12 @@ func OnRpcRequest(c *gin.Context) {
 	}
 	permissionGroup := detectPermissionGroup(c)
 	meta := buildContextMeta(c, permissionGroup)
+	trimmedBody := bytes.TrimSpace(body)
+	isBatch := len(trimmedBody) > 0 && trimmedBody[0] == '['
 	// 批量
 	responses := make([]*rpc.JsonRpcResponse, 0, len(requests))
 	for _, rreq := range requests {
+		hasID := rreq.HasID()
 		// 权限与命名空间
 		fc := strings.Split(rreq.Method, ":")
 		if len(fc) == 1 {
@@ -300,17 +317,27 @@ func OnRpcRequest(c *gin.Context) {
 				allowed = true
 			}
 		default:
-			responses = append(responses, rpc.ErrorResponse(rreq.ID, 401, "Unauthorized", nil))
+			if hasID {
+				responses = append(responses, rpc.ErrorResponse(rreq.ID, 401, "Unauthorized", nil))
+			}
 			continue
 		}
 		if !allowed {
-			responses = append(responses, rpc.ErrorResponse(rreq.ID, 401, "Unauthorized", nil))
+			if hasID {
+				responses = append(responses, rpc.ErrorResponse(rreq.ID, 401, "Unauthorized", nil))
+			}
 			continue
 		}
-		responses = append(responses, rpc.CallWithContext(rpc.NewContextWithMeta(c.Request.Context(), meta), rreq.ID, rreq.Method, rreq.Params))
+		response := rpc.CallWithContext(rpc.NewContextWithMeta(c.Request.Context(), meta), rreq.ID, rreq.Method, rreq.Params)
+		if hasID {
+			responses = append(responses, response)
+		}
 	}
-	// 单个请求直接对象，批量请求数组 (符合 JSON-RPC 2.0)
-	if len(responses) == 1 {
+	// review-2026-08-08: Notifications never produce response objects. Batch
+	// shape follows the request envelope even when only one call has an id.
+	if len(responses) == 0 {
+		c.Status(http.StatusNoContent)
+	} else if !isBatch {
 		c.JSON(http.StatusOK, responses[0])
 	} else {
 		c.JSON(http.StatusOK, responses)
@@ -386,24 +413,34 @@ func dispatchByPermissionWithMeta(baseCtx context.Context, writer *queuedRPCWrit
 		baseCtx = context.Background()
 	}
 	ctx := rpc.NewContextWithMeta(baseCtx, meta)
+	allowed := false
 	switch fc[0] {
 	case "guest", "", "rpc", "common":
-		dispatchRPCCallAsync(writer, inFlight, ctx, req)
+		allowed = true
 	case "client":
 		if permissionGroup == "client" || permissionGroup == "admin" {
-			dispatchRPCCallAsync(writer, inFlight, ctx, req)
-		} else {
-			writer.write(rpc.ErrorResponse(req.ID, 401, "Unauthorized", nil))
+			allowed = true
 		}
 	case "admin":
 		if permissionGroup == "admin" {
-			dispatchRPCCallAsync(writer, inFlight, ctx, req)
-		} else {
+			allowed = true
+		}
+	}
+
+	if !allowed {
+		if req.HasID() {
 			writer.write(rpc.ErrorResponse(req.ID, 401, "Unauthorized", nil))
 		}
-	default:
-		writer.write(rpc.ErrorResponse(req.ID, 401, "Unauthorized", nil))
+		return
 	}
+	if !req.HasID() {
+		// JSON-RPC notifications are executed but must never receive a response.
+		// review-2026-08-08: the old id-less response caused recurring frontend
+		// "Invalid RPC2 response envelope" errors for every heartbeat.
+		dispatchRPCNotificationAsync(inFlight, ctx, req)
+		return
+	}
+	dispatchRPCCallAsync(writer, inFlight, ctx, req)
 }
 
 // registry holds method handlers keyed by "namespace:MethodName"
