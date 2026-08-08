@@ -14,6 +14,7 @@ import (
 	"github.com/wait/wait/database/records"
 	"github.com/wait/wait/database/tasks"
 	"github.com/wait/wait/utils/notifier"
+	"github.com/wait/wait/utils/synthetic"
 )
 
 // DoScheduledWork runs all periodic background tasks.
@@ -21,6 +22,7 @@ import (
 func DoScheduledWork(ctx context.Context) {
 	tasks.ReloadPingSchedule()
 	d_notification.ReloadLoadNotificationSchedule()
+	go synthetic.Run(ctx)
 
 	// records.CompactRecord() // called on tick, not startup
 	go notifier.CheckExpireScheduledWork(ctx)

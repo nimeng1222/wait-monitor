@@ -1,0 +1,69 @@
+package models
+
+// Incident is a deduplicated operational event. Fingerprint stays stable for a
+// source so repeated failures update the same row instead of creating noise.
+type Incident struct {
+	Id              uint      `json:"id" gorm:"primaryKey;autoIncrement"`
+	Fingerprint     string    `json:"fingerprint" gorm:"type:varchar(255);not null;uniqueIndex"`
+	SourceType      string    `json:"source_type" gorm:"type:varchar(32);not null;index"`
+	SourceID        string    `json:"source_id" gorm:"type:varchar(64);not null;index"`
+	NodeUUID        string    `json:"node_uuid" gorm:"type:varchar(36);not null;default:'';index"`
+	Title           string    `json:"title" gorm:"type:varchar(255);not null"`
+	Message         string    `json:"message" gorm:"type:text;not null"`
+	Severity        string    `json:"severity" gorm:"type:varchar(16);not null;default:'warning';index"`
+	Status          string    `json:"status" gorm:"type:varchar(16);not null;default:'open';index"`
+	FirstSeenAt     LocalTime `json:"first_seen_at" gorm:"not null;index"`
+	LastSeenAt      LocalTime `json:"last_seen_at" gorm:"not null;index"`
+	AcknowledgedAt  LocalTime `json:"acknowledged_at"`
+	ResolvedAt      LocalTime `json:"resolved_at"`
+	OccurrenceCount int       `json:"occurrence_count" gorm:"not null;default:1"`
+}
+
+// SyntheticCheck describes a server-side availability probe. Target uses a
+// type-specific format: URL for HTTP, host:port for TCP/TLS, and a hostname for DNS.
+type SyntheticCheck struct {
+	Id                   uint      `json:"id" gorm:"primaryKey;autoIncrement"`
+	Name                 string    `json:"name" gorm:"type:varchar(255);not null;index"`
+	Type                 string    `json:"type" gorm:"type:varchar(12);not null;index"`
+	Target               string    `json:"target" gorm:"type:varchar(2048);not null"`
+	Method               string    `json:"method" gorm:"type:varchar(8);not null;default:'GET'"`
+	ExpectedStatus       int       `json:"expected_status" gorm:"not null;default:200"`
+	ExpectedValue        string    `json:"expected_value" gorm:"type:text"`
+	DNSRecordType        string    `json:"dns_record_type" gorm:"type:varchar(8);not null;default:'A'"`
+	TLSWarnDays          int       `json:"tls_warn_days" gorm:"not null;default:14"`
+	IntervalSeconds      int       `json:"interval_seconds" gorm:"not null;default:60"`
+	TimeoutSeconds       int       `json:"timeout_seconds" gorm:"not null;default:10"`
+	FailureThreshold     int       `json:"failure_threshold" gorm:"not null;default:3"`
+	RecoveryThreshold    int       `json:"recovery_threshold" gorm:"not null;default:2"`
+	CooldownSeconds      int       `json:"cooldown_seconds" gorm:"not null;default:1800"`
+	Enabled              bool      `json:"enabled" gorm:"not null;default:true;index"`
+	ConsecutiveFailures  int       `json:"consecutive_failures" gorm:"not null;default:0"`
+	ConsecutiveSuccesses int       `json:"consecutive_successes" gorm:"not null;default:0"`
+	LastSuccess          bool      `json:"last_success" gorm:"not null;default:false"`
+	LastLatencyMS        int64     `json:"last_latency_ms" gorm:"not null;default:0"`
+	LastMessage          string    `json:"last_message" gorm:"type:text"`
+	LastCheckedAt        LocalTime `json:"last_checked_at" gorm:"index"`
+	LastNotifiedAt       LocalTime `json:"last_notified_at"`
+}
+
+type SyntheticResult struct {
+	Id              uint      `json:"id" gorm:"primaryKey;autoIncrement"`
+	CheckID         uint      `json:"check_id" gorm:"not null;index"`
+	CheckedAt       LocalTime `json:"checked_at" gorm:"not null;index"`
+	Success         bool      `json:"success" gorm:"not null;index"`
+	LatencyMS       int64     `json:"latency_ms" gorm:"not null;default:0"`
+	Message         string    `json:"message" gorm:"type:text"`
+	CertificateEnds LocalTime `json:"certificate_ends"`
+}
+
+// MaintenanceWindow suppresses incident escalation and notifications while
+// probes continue to execute and persist results. Empty CheckIDs means global.
+type MaintenanceWindow struct {
+	Id        uint        `json:"id" gorm:"primaryKey;autoIncrement"`
+	Name      string      `json:"name" gorm:"type:varchar(255);not null"`
+	StartsAt  LocalTime   `json:"starts_at" gorm:"not null;index"`
+	EndsAt    LocalTime   `json:"ends_at" gorm:"not null;index"`
+	CheckIDs  StringArray `json:"check_ids" gorm:"type:longtext"`
+	NodeUUIDs StringArray `json:"node_uuids" gorm:"type:longtext"`
+	Enabled   bool        `json:"enabled" gorm:"not null;default:true;index"`
+}

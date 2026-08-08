@@ -8,6 +8,7 @@ import (
 	"github.com/wait/wait/api/admin"
 	"github.com/wait/wait/api/admin/clipboard"
 	log_api "github.com/wait/wait/api/admin/log"
+	admin_monitoring "github.com/wait/wait/api/admin/monitoring"
 	"github.com/wait/wait/api/admin/notification"
 	"github.com/wait/wait/api/admin/test"
 	"github.com/wait/wait/api/admin/update"
@@ -52,6 +53,7 @@ func RegisterRoutes(r *gin.Engine) {
 
 	r.GET("/api/records/load", publicReadLimiter.Middleware(), public_api.GetRecordsByUUID)
 	r.GET("/api/records/ping", publicReadLimiter.Middleware(), public_api.GetPingRecords)
+	r.GET("/api/records/ping/batch", publicReadLimiter.Middleware(), public_api.GetPingRecordsBatch)
 	r.GET("/api/task/ping", publicReadLimiter.Middleware(), public_api.GetPublicPingTasks)
 	r.GET("/api/rpc2", publicReadLimiter.Middleware(), jsonRpc.OnRpcRequest)
 	r.POST("/api/rpc2", publicReadLimiter.Middleware(), jsonRpc.OnRpcRequest)
@@ -211,6 +213,23 @@ func RegisterRoutes(r *gin.Engine) {
 			pingTaskGroup.POST("/delete", admin.DeletePingTask)
 			pingTaskGroup.POST("/edit", admin.EditPingTask)
 			pingTaskGroup.POST("/order", admin.OrderPingTask)
+		}
+
+		monitoringGroup := adminJSON.Group("/monitoring")
+		{
+			monitoringGroup.GET("/checks", admin_monitoring.ListChecks)
+			monitoringGroup.POST("/checks", admin_monitoring.CreateCheck)
+			monitoringGroup.POST("/checks/:id", admin_monitoring.UpdateCheck)
+			monitoringGroup.POST("/checks/:id/delete", admin_monitoring.DeleteCheck)
+			monitoringGroup.POST("/checks/:id/run", admin_monitoring.RunCheck)
+			monitoringGroup.GET("/checks/:id/results", admin_monitoring.ListResults)
+			monitoringGroup.GET("/incidents", admin_monitoring.ListIncidents)
+			monitoringGroup.POST("/incidents/:id/acknowledge", admin_monitoring.AcknowledgeIncident)
+			monitoringGroup.POST("/incidents/:id/resolve", admin_monitoring.ResolveIncident)
+			monitoringGroup.GET("/maintenance", admin_monitoring.ListMaintenanceWindows)
+			monitoringGroup.POST("/maintenance", admin_monitoring.CreateMaintenanceWindow)
+			monitoringGroup.POST("/maintenance/:id", admin_monitoring.UpdateMaintenanceWindow)
+			monitoringGroup.POST("/maintenance/:id/delete", admin_monitoring.DeleteMaintenanceWindow)
 		}
 
 		subscriptionGroup := adminJSON.Group("/subscription")

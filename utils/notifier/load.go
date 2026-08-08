@@ -2,6 +2,7 @@ package notifier
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"reflect"
 	"sync"
@@ -11,6 +12,7 @@ import (
 	"github.com/wait/wait/database/dbcore"
 	"github.com/wait/wait/database/models"
 	messageevent "github.com/wait/wait/database/models/messageEvent"
+	dmonitoring "github.com/wait/wait/database/monitoring"
 	"github.com/wait/wait/database/records"
 	"github.com/wait/wait/utils/messageSender"
 )
@@ -230,9 +232,26 @@ func loadClientInfoMap(clientUUIDs []string) map[string]models.Client {
 // sendLoadNotification 发送负载通知
 func sendLoadNotification(clientUUIDs []string, task models.LoadNotification, clientInfo map[string]models.Client) {
 	ex_clients := []models.Client{}
+	overloaded := make(map[string]struct{}, len(clientUUIDs))
 	for _, clientUUID := range clientUUIDs {
-		if cl, ok := clientInfo[clientUUID]; ok {
-			ex_clients = append(ex_clients, cl)
+		overloaded[clientUUID] = struct{}{}
+	}
+	for _, clientUUID := range task.Clients {
+		client, ok := clientInfo[clientUUID]
+		if !ok {
+			continue
+		}
+		_, active := overloaded[clientUUID]
+		fingerprint := fmt.Sprintf("load:%d:%s", task.Id, clientUUID)
+		message := task.Name
+		transition, err := dmonitoring.RecordExternalIncident(fingerprint, "load", fmt.Sprintf("%d", task.Id), clientUUID,
+			task.Name+" on "+client.Name, message, "warning", active, time.Now())
+		if err != nil {
+			log.Printf("Failed to update load incident %s: %v", fingerprint, err)
+			continue
+		}
+		if active && !transition.Suppressed {
+			ex_clients = append(ex_clients, client)
 		}
 	}
 	if len(ex_clients) == 0 {

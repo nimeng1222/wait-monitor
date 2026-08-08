@@ -11,6 +11,7 @@ import (
 	"github.com/wait/wait/database/dbcore"
 	"github.com/wait/wait/database/models"
 	messageevent "github.com/wait/wait/database/models/messageEvent"
+	dmonitoring "github.com/wait/wait/database/monitoring"
 	"github.com/wait/wait/utils/messageSender"
 	"github.com/wait/wait/utils/renewal"
 )
@@ -125,6 +126,14 @@ func OfflineNotification(clientID string, endedConnectionID int64) {
 
 		// Send notification（锁外）
 		message := fmt.Sprintf("🔴%s is offline", client.Name)
+		transition, err := dmonitoring.RecordExternalIncident("offline:"+clientID, "offline", clientID, clientID,
+			client.Name+" is offline", message, "critical", true, time.Now())
+		if err != nil {
+			log.Printf("Failed to record offline incident for client %s: %v", clientID, err)
+		}
+		if transition.Suppressed {
+			return
+		}
 		go func(msg string) {
 			if err := messageSender.SendEvent(models.EventMessage{
 				Event:   messageevent.Offline,
@@ -161,7 +170,6 @@ func OnlineNotification(clientID string, connectionID int64) {
 	state := getOrInitState(clientID)
 
 	state.mu.Lock()
-	defer state.mu.Unlock()
 	state.connectionID = connectionID
 
 	// 规则1：首次连接不通知。
@@ -170,6 +178,7 @@ func OnlineNotification(clientID string, connectionID int64) {
 		// 同时清除任何待离线状态（如服务器重启时客户端本已离线）
 		state.pendingOfflineSince = time.Time{}
 		state.isConnExist = true
+		state.mu.Unlock()
 		return
 	}
 
@@ -180,6 +189,7 @@ func OnlineNotification(clientID string, connectionID int64) {
 
 	// 规则2：宽限期内重连，不通知。
 	if wasPending {
+		state.mu.Unlock()
 		return
 	}
 
@@ -187,13 +197,23 @@ func OnlineNotification(clientID string, connectionID int64) {
 	// 为了解决OfflineNotify中不是全程加锁
 	if state.isConnExist {
 		log.Printf("%s has connection exist: %d", clientID, connectionID)
+		state.mu.Unlock()
 		return
 	} else {
 		state.isConnExist = true
 	}
+	state.mu.Unlock()
 
 	// 规则4：客户端离线足够久已通知（或未待离线），现在重新上线，发送上线通知。
 	message := fmt.Sprintf("🟢%s is online", client.Name)
+	transition, err := dmonitoring.RecordExternalIncident("offline:"+clientID, "offline", clientID, clientID,
+		client.Name+" is offline", message, "critical", false, time.Now())
+	if err != nil {
+		log.Printf("Failed to resolve offline incident for client %s: %v", clientID, err)
+	}
+	if transition.Suppressed || !transition.Changed {
+		return
+	}
 	go func(msg string) {
 		if err := messageSender.SendEvent(models.EventMessage{
 			Event:   messageevent.Online,
