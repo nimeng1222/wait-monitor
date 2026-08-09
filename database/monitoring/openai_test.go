@@ -13,7 +13,7 @@ func openAITestCheck(model string) models.SyntheticCheck {
 		Name: "relay / " + model, Type: "openai", Target: "https://relay.example/v1/chat/completions",
 		Method: "POST", Model: model, IntervalSeconds: 300, TimeoutSeconds: 30,
 		LatencyThresholdMS: 2000, FailureThreshold: 3, RecoveryThreshold: 2,
-		CooldownSeconds: 1800, Enabled: true,
+		CooldownSeconds: 1800, NotificationEnabled: true, Enabled: true,
 	}
 }
 
@@ -22,7 +22,8 @@ func TestOpenAIRelayUpdatePreservesKeptModelHistoryAndDeletesRemovedModel(t *tes
 	relay := models.OpenAIRelay{
 		Name: "relay", BaseURL: "https://relay.example/v1", APIKeyCiphertext: "v1:ciphertext",
 		IntervalSeconds: 300, TimeoutSeconds: 30, LatencyThresholdMS: 2000,
-		FailureThreshold: 3, RecoveryThreshold: 2, CooldownSeconds: 1800, Enabled: true,
+		FailureThreshold: 3, RecoveryThreshold: 2, CooldownSeconds: 1800,
+		NotificationEnabled: true, Enabled: true,
 	}
 	checks := []models.SyntheticCheck{openAITestCheck("gpt-a"), openAITestCheck("gpt-b")}
 	if err := CreateOpenAIRelay(&relay, checks); err != nil {
@@ -50,9 +51,11 @@ func TestOpenAIRelayUpdatePreservesKeptModelHistoryAndDeletesRemovedModel(t *tes
 	updated := relay
 	updated.Name = "renamed relay"
 	updated.APIKeyCiphertext = ""
+	updated.NotificationEnabled = false
 	desired := []models.SyntheticCheck{openAITestCheck("gpt-a"), openAITestCheck("gpt-c")}
 	for index := range desired {
 		desired[index].Name = updated.Name + " / " + desired[index].Model
+		desired[index].NotificationEnabled = false
 	}
 	if err := UpdateOpenAIRelay(updated, desired); err != nil {
 		t.Fatal(err)
@@ -64,9 +67,15 @@ func TestOpenAIRelayUpdatePreservesKeptModelHistoryAndDeletesRemovedModel(t *tes
 	if bundles[0].Relay.APIKeyCiphertext != "v1:ciphertext" {
 		t.Fatalf("blank update replaced API key: %q", bundles[0].Relay.APIKeyCiphertext)
 	}
+	if bundles[0].Relay.NotificationEnabled {
+		t.Fatal("relay notification setting was not updated")
+	}
 	updatedByModel := map[string]models.SyntheticCheck{}
 	for _, check := range bundles[0].Checks {
 		updatedByModel[check.Model] = check
+		if check.NotificationEnabled {
+			t.Fatalf("notification setting was not propagated to model %q", check.Model)
+		}
 	}
 	if updatedByModel["gpt-a"].Id != byModel["gpt-a"].Id || updatedByModel["gpt-c"].Id == 0 {
 		t.Fatalf("model IDs were not preserved/created: %#v", updatedByModel)
@@ -77,6 +86,28 @@ func TestOpenAIRelayUpdatePreservesKeptModelHistoryAndDeletesRemovedModel(t *tes
 	db.Model(&models.Incident{}).Where("fingerprint = ?", "synthetic:"+uintString(byModel["gpt-b"].Id)).Count(&removedIncidents)
 	if keptResults != 1 || removedResults != 0 || removedIncidents != 0 {
 		t.Fatalf("cascade counts kept=%d removed_results=%d removed_incidents=%d", keptResults, removedResults, removedIncidents)
+	}
+}
+
+func TestCreateOpenAIRelayPreservesDisabledNotifications(t *testing.T) {
+	setupMonitoringTestDB(t)
+	relay := models.OpenAIRelay{
+		Name: "silent relay", BaseURL: "https://relay.example/v1", APIKeyCiphertext: "cipher",
+		IntervalSeconds: 300, TimeoutSeconds: 30, LatencyThresholdMS: 2000,
+		FailureThreshold: 3, RecoveryThreshold: 2, CooldownSeconds: 1800,
+		NotificationEnabled: false, Enabled: true,
+	}
+	check := openAITestCheck("gpt-a")
+	check.NotificationEnabled = false
+	if err := CreateOpenAIRelay(&relay, []models.SyntheticCheck{check}); err != nil {
+		t.Fatal(err)
+	}
+	bundles, err := ListOpenAIRelayBundles()
+	if err != nil || len(bundles) != 1 || len(bundles[0].Checks) != 1 {
+		t.Fatalf("bundles=%#v err=%v", bundles, err)
+	}
+	if bundles[0].Relay.NotificationEnabled || bundles[0].Checks[0].NotificationEnabled {
+		t.Fatalf("disabled notifications were not persisted: %#v", bundles[0])
 	}
 }
 

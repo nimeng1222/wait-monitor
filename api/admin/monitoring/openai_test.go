@@ -21,12 +21,32 @@ func TestNormalizeOpenAIRelayInputDefaultsAndDeduplicatesModels(t *testing.T) {
 	if relay.Name != "Relay" || relay.BaseURL != "https://relay.example/v1" || relay.IntervalSeconds != 300 || relay.TimeoutSeconds != 30 || relay.CooldownSeconds != 1800 {
 		t.Fatalf("relay defaults=%#v", relay)
 	}
+	if !relay.NotificationEnabled {
+		t.Fatal("notifications should default to enabled")
+	}
 	if len(modelNames) != 2 || modelNames[0] != "gpt-a" || modelNames[1] != "gpt-b" {
 		t.Fatalf("models=%#v", modelNames)
 	}
 	check := buildOpenAICheck(relay, modelNames[0])
 	if check.Target != "https://relay.example/v1/chat/completions" || check.Type != "openai" || check.Method != "POST" {
 		t.Fatalf("check=%#v", check)
+	}
+}
+
+func TestNormalizeOpenAIRelayInputPreservesDisabledNotifications(t *testing.T) {
+	disabled := false
+	relay, modelNames, err := normalizeOpenAIRelayInput(openAIRelayInput{
+		Name: "Relay", BaseURL: "https://relay.example/v1", Models: []string{"gpt-a"}, NotificationEnabled: &disabled,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if relay.NotificationEnabled {
+		t.Fatal("explicit false notification setting was replaced by the default")
+	}
+	check := buildOpenAICheck(relay, modelNames[0])
+	if check.NotificationEnabled {
+		t.Fatal("relay notification setting was not propagated to its model check")
 	}
 }
 

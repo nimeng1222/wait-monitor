@@ -61,13 +61,29 @@ func GetOpenAIRelay(id uint) (models.OpenAIRelay, error) {
 
 func CreateOpenAIRelay(relay *models.OpenAIRelay, checks []models.SyntheticCheck) error {
 	return getDB().Transaction(func(tx *gorm.DB) error {
+		notificationEnabled := relay.NotificationEnabled
 		if err := tx.Create(relay).Error; err != nil {
 			return err
 		}
+		if !notificationEnabled {
+			if err := tx.Model(&models.OpenAIRelay{}).Where("id = ?", relay.Id).
+				Update("notification_enabled", false).Error; err != nil {
+				return err
+			}
+			relay.NotificationEnabled = false
+		}
 		for index := range checks {
 			checks[index].OpenAIRelayID = relay.Id
+			checkNotificationEnabled := checks[index].NotificationEnabled
 			if err := tx.Create(&checks[index]).Error; err != nil {
 				return err
+			}
+			if !checkNotificationEnabled {
+				if err := tx.Model(&models.SyntheticCheck{}).Where("id = ?", checks[index].Id).
+					Update("notification_enabled", false).Error; err != nil {
+					return err
+				}
+				checks[index].NotificationEnabled = false
 			}
 		}
 		return nil
@@ -84,7 +100,8 @@ func UpdateOpenAIRelay(relay models.OpenAIRelay, desired []models.SyntheticCheck
 			"name": relay.Name, "base_url": relay.BaseURL, "interval_seconds": relay.IntervalSeconds,
 			"timeout_seconds": relay.TimeoutSeconds, "latency_threshold_ms": relay.LatencyThresholdMS,
 			"failure_threshold": relay.FailureThreshold, "recovery_threshold": relay.RecoveryThreshold,
-			"cooldown_seconds": relay.CooldownSeconds, "enabled": relay.Enabled,
+			"cooldown_seconds": relay.CooldownSeconds, "notification_enabled": relay.NotificationEnabled,
+			"enabled": relay.Enabled,
 		}
 		if relay.APIKeyCiphertext != "" {
 			updates["api_key_ciphertext"] = relay.APIKeyCiphertext
@@ -109,7 +126,8 @@ func UpdateOpenAIRelay(relay models.OpenAIRelay, desired []models.SyntheticCheck
 					"name": check.Name, "target": check.Target, "method": check.Method,
 					"interval_seconds": check.IntervalSeconds, "timeout_seconds": check.TimeoutSeconds,
 					"failure_threshold": check.FailureThreshold, "recovery_threshold": check.RecoveryThreshold,
-					"cooldown_seconds": check.CooldownSeconds, "enabled": check.Enabled,
+					"cooldown_seconds": check.CooldownSeconds, "notification_enabled": check.NotificationEnabled,
+					"enabled":              check.Enabled,
 					"latency_threshold_ms": check.LatencyThresholdMS,
 				}).Error; err != nil {
 					return err
@@ -117,8 +135,16 @@ func UpdateOpenAIRelay(relay models.OpenAIRelay, desired []models.SyntheticCheck
 				continue
 			}
 			check.OpenAIRelayID = relay.Id
+			checkNotificationEnabled := check.NotificationEnabled
 			if err := tx.Create(&check).Error; err != nil {
 				return err
+			}
+			if !checkNotificationEnabled {
+				if err := tx.Model(&models.SyntheticCheck{}).Where("id = ?", check.Id).
+					Update("notification_enabled", false).Error; err != nil {
+					return err
+				}
+				check.NotificationEnabled = false
 			}
 			kept[check.Id] = struct{}{}
 		}

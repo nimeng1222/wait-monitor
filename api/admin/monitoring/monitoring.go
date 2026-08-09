@@ -14,6 +14,11 @@ import (
 	"gorm.io/gorm"
 )
 
+type syntheticCheckInput struct {
+	models.SyntheticCheck
+	NotificationEnabled *bool `json:"notification_enabled"`
+}
+
 func ListChecks(c *gin.Context) {
 	checks, err := dmonitoring.ListChecks()
 	if err != nil {
@@ -30,9 +35,8 @@ func ListChecks(c *gin.Context) {
 }
 
 func CreateCheck(c *gin.Context) {
-	var check models.SyntheticCheck
-	if err := c.ShouldBindJSON(&check); err != nil {
-		api.RespondErrorInternal(c, http.StatusBadRequest, "Invalid request body", err)
+	check, ok := bindSyntheticCheck(c, true)
+	if !ok {
 		return
 	}
 	check.Id = 0
@@ -54,6 +58,20 @@ func CreateCheck(c *gin.Context) {
 	api.RespondSuccess(c, check)
 }
 
+func bindSyntheticCheck(c *gin.Context, notificationEnabledDefault bool) (models.SyntheticCheck, bool) {
+	var input syntheticCheckInput
+	if err := c.ShouldBindJSON(&input); err != nil {
+		api.RespondErrorInternal(c, http.StatusBadRequest, "Invalid request body", err)
+		return models.SyntheticCheck{}, false
+	}
+	check := input.SyntheticCheck
+	check.NotificationEnabled = notificationEnabledDefault
+	if input.NotificationEnabled != nil {
+		check.NotificationEnabled = *input.NotificationEnabled
+	}
+	return check, true
+}
+
 func UpdateCheck(c *gin.Context) {
 	id, ok := parseID(c)
 	if !ok {
@@ -68,9 +86,8 @@ func UpdateCheck(c *gin.Context) {
 		api.RespondError(c, http.StatusBadRequest, "OpenAI checks must be managed through relay settings")
 		return
 	}
-	var check models.SyntheticCheck
-	if err := c.ShouldBindJSON(&check); err != nil {
-		api.RespondErrorInternal(c, http.StatusBadRequest, "Invalid request body", err)
+	check, ok := bindSyntheticCheck(c, existing.NotificationEnabled)
+	if !ok {
 		return
 	}
 	check.Id = id

@@ -42,7 +42,22 @@ func GetCheck(id uint) (models.SyntheticCheck, error) {
 }
 
 func CreateCheck(check *models.SyntheticCheck) error {
-	return getDB().Create(check).Error
+	notificationEnabled := check.NotificationEnabled
+	return getDB().Transaction(func(tx *gorm.DB) error {
+		if err := tx.Create(check).Error; err != nil {
+			return err
+		}
+		// review-2026-08-09 monitoring-notification: preserve an explicit false
+		// because GORM applies default:true to zero values during Create.
+		if !notificationEnabled {
+			if err := tx.Model(&models.SyntheticCheck{}).Where("id = ?", check.Id).
+				Update("notification_enabled", false).Error; err != nil {
+				return err
+			}
+			check.NotificationEnabled = false
+		}
+		return nil
+	})
 }
 
 func UpdateCheck(check *models.SyntheticCheck) error {
@@ -52,7 +67,8 @@ func UpdateCheck(check *models.SyntheticCheck) error {
 		"dns_record_type": check.DNSRecordType, "tls_warn_days": check.TLSWarnDays,
 		"interval_seconds": check.IntervalSeconds, "timeout_seconds": check.TimeoutSeconds,
 		"failure_threshold": check.FailureThreshold, "recovery_threshold": check.RecoveryThreshold,
-		"cooldown_seconds": check.CooldownSeconds, "enabled": check.Enabled,
+		"cooldown_seconds": check.CooldownSeconds, "notification_enabled": check.NotificationEnabled,
+		"enabled": check.Enabled,
 	})
 	if result.Error != nil {
 		return result.Error
@@ -337,6 +353,9 @@ func openIncident(tx *gorm.DB, check *models.SyntheticCheck, message string, now
 	}
 
 	cooldownElapsed := check.LastNotifiedAt.ToTime().IsZero() || now.Sub(check.LastNotifiedAt.ToTime()) >= time.Duration(check.CooldownSeconds)*time.Second
+	if !check.NotificationEnabled {
+		return nil, nil
+	}
 	if !isNew && !cooldownElapsed {
 		return nil, nil
 	}
@@ -360,7 +379,7 @@ func resolveIncident(tx *gorm.DB, check models.SyntheticCheck, maintenance bool,
 	if err := tx.Save(&incident).Error; err != nil {
 		return nil, err
 	}
-	if maintenance {
+	if maintenance || !check.NotificationEnabled {
 		return nil, nil
 	}
 	return &Notification{Title: check.Name + " recovered", Message: "The probe has met its recovery threshold."}, nil

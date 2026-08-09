@@ -27,7 +27,59 @@ func setupMonitoringTestDB(t *testing.T) *gorm.DB {
 func testCheck() models.SyntheticCheck {
 	return models.SyntheticCheck{Name: "checkout", Type: "http", Target: "https://example.com/health", Method: "GET",
 		ExpectedStatus: 200, IntervalSeconds: 60, TimeoutSeconds: 10, FailureThreshold: 2,
-		RecoveryThreshold: 2, CooldownSeconds: 1800, Enabled: true}
+		RecoveryThreshold: 2, CooldownSeconds: 1800, NotificationEnabled: true, Enabled: true}
+}
+
+func TestRecordResultNotificationDisabledStillTracksImmediateStatusAndIncident(t *testing.T) {
+	db := setupMonitoringTestDB(t)
+	check := testCheck()
+	check.FailureThreshold = 1
+	check.RecoveryThreshold = 1
+	check.NotificationEnabled = false
+	if err := CreateCheck(&check); err != nil {
+		t.Fatal(err)
+	}
+	var stored models.SyntheticCheck
+	if err := db.First(&stored, check.Id).Error; err != nil {
+		t.Fatal(err)
+	}
+	if stored.NotificationEnabled {
+		t.Fatal("explicitly disabled notifications were not persisted")
+	}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	if notification, err := RecordResult(check.Id, models.SyntheticResult{Success: false, Message: "timeout"}, now); err != nil || notification != nil {
+		t.Fatalf("failure notification=%v err=%v", notification, err)
+	}
+	if err := db.First(&stored, check.Id).Error; err != nil {
+		t.Fatal(err)
+	}
+	if stored.LastSuccess || stored.ConsecutiveFailures != 1 || stored.LastStatus != "service_error" {
+		t.Fatalf("failure status was not immediate: %#v", stored)
+	}
+	var incident models.Incident
+	if err := db.Where("fingerprint = ?", "synthetic:"+uintString(check.Id)).First(&incident).Error; err != nil {
+		t.Fatal(err)
+	}
+	if incident.Status != "open" {
+		t.Fatalf("incident status=%q", incident.Status)
+	}
+
+	if notification, err := RecordResult(check.Id, models.SyntheticResult{Success: true, Message: "ok"}, now.Add(time.Second)); err != nil || notification != nil {
+		t.Fatalf("recovery notification=%v err=%v", notification, err)
+	}
+	if err := db.First(&stored, check.Id).Error; err != nil {
+		t.Fatal(err)
+	}
+	if !stored.LastSuccess || stored.ConsecutiveFailures != 0 || stored.LastStatus != "healthy" {
+		t.Fatalf("recovery status was not immediate: %#v", stored)
+	}
+	if err := db.First(&incident, incident.Id).Error; err != nil {
+		t.Fatal(err)
+	}
+	if incident.Status != "resolved" {
+		t.Fatalf("incident was not resolved while notifications were disabled: %#v", incident)
+	}
 }
 
 func TestRecordResultDeduplicatesAndRecoversIncident(t *testing.T) {
