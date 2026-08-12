@@ -91,12 +91,17 @@ func (m *LoadNotificationService) Reload(loadNotifications []models.LoadNotifica
 
 // executeLoadNotificationTask 执行单个LoadNotificationTask
 func executeLoadNotificationTask(task models.LoadNotification) {
-	// 检查是否在冷却期内
-	if shouldSkipNotification(task) {
-		return
-	}
-
 	now := time.Now()
+	// Reload groups hold configuration snapshots. Refresh the persisted delivery
+	// timestamp so cooldown remains effective after a successful send.
+	var persisted struct {
+		LastNotified models.LocalTime
+	}
+	if err := dbcore.GetDBInstance().Model(&models.LoadNotification{}).Select("last_notified").First(&persisted, task.Id).Error; err == nil {
+		task.LastNotified = persisted.LastNotified
+	} else {
+		log.Printf("Failed to refresh load notification cooldown for task %d: %v", task.Id, err)
+	}
 	windowStart := now.Add(-time.Duration(task.Interval) * time.Minute)
 	clientInfo := loadClientInfoMap(task.Clients)
 	overloadClients := make([]string, 0)
@@ -113,8 +118,7 @@ func executeLoadNotificationTask(task models.LoadNotification) {
 		}
 
 	}
-	sendLoadNotification(overloadClients, task, clientInfo)
-	updateLastNotified(task.Id, now)
+	sendLoadNotification(overloadClients, task, clientInfo, !shouldSkipNotification(task))
 }
 
 // shouldSkipNotification 检查是否应该跳过通知（冷却期检查）
@@ -230,8 +234,9 @@ func loadClientInfoMap(clientUUIDs []string) map[string]models.Client {
 }
 
 // sendLoadNotification 发送负载通知
-func sendLoadNotification(clientUUIDs []string, task models.LoadNotification, clientInfo map[string]models.Client) {
+func sendLoadNotification(clientUUIDs []string, task models.LoadNotification, clientInfo map[string]models.Client, notificationAllowed bool) {
 	ex_clients := []models.Client{}
+	incidentIDs := make([]uint, 0, len(clientUUIDs))
 	overloaded := make(map[string]struct{}, len(clientUUIDs))
 	for _, clientUUID := range clientUUIDs {
 		overloaded[clientUUID] = struct{}{}
@@ -250,21 +255,31 @@ func sendLoadNotification(clientUUIDs []string, task models.LoadNotification, cl
 			log.Printf("Failed to update load incident %s: %v", fingerprint, err)
 			continue
 		}
-		if active && !transition.Suppressed {
+		if active && notificationAllowed && !transition.Suppressed {
 			ex_clients = append(ex_clients, client)
+			incidentIDs = append(incidentIDs, transition.IncidentID)
 		}
 	}
 	if len(ex_clients) == 0 {
 		return
 	}
 	go func() {
-		messageSender.SendEvent(models.EventMessage{
+		if err := messageSender.SendEvent(models.EventMessage{
 			Event:   messageevent.Alert,
 			Clients: ex_clients,
 			Time:    time.Now(),
 			Emoji:   "⚠️",
 			Message: task.Name,
-		})
+		}); err != nil {
+			log.Printf("Failed to send load notification %d: %v", task.Id, err)
+			return
+		}
+		for _, incidentID := range incidentIDs {
+			if err := dmonitoring.RecordIncidentNotification(incidentID, task.Name, time.Now()); err != nil {
+				log.Printf("Failed to record load incident notification %d: %v", incidentID, err)
+			}
+		}
+		updateLastNotified(task.Id, time.Now())
 	}()
 }
 

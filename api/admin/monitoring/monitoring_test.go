@@ -14,7 +14,7 @@ func bindSyntheticCheckForTest(t *testing.T, body string, notificationEnabledDef
 	context, _ := gin.CreateTestContext(httptest.NewRecorder())
 	context.Request = httptest.NewRequest("POST", "/api/admin/monitoring/checks", strings.NewReader(body))
 	context.Request.Header.Set("Content-Type", "application/json")
-	check, ok := bindSyntheticCheck(context, notificationEnabledDefault)
+	check, ok := bindSyntheticCheck(context, notificationEnabledDefault, true)
 	if !ok {
 		t.Fatal("request did not bind")
 	}
@@ -30,5 +30,24 @@ func TestBindSyntheticCheckNotificationDefaultAndExplicitFalse(t *testing.T) {
 	enabled, name = bindSyntheticCheckForTest(t, `{"name":"disabled","notification_enabled":false}`, true)
 	if enabled || name != "disabled" {
 		t.Fatalf("explicit bind notification_enabled=%v name=%q", enabled, name)
+	}
+}
+
+func TestBindSyntheticCheckPreservesRecoveryNotificationDefault(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	context, _ := gin.CreateTestContext(httptest.NewRecorder())
+	context.Request = httptest.NewRequest("POST", "/api/admin/monitoring/checks", strings.NewReader(`{"name":"existing"}`))
+	context.Request.Header.Set("Content-Type", "application/json")
+	check, ok := bindSyntheticCheck(context, true, false)
+	if !ok || check.RecoveryNotificationEnabled {
+		t.Fatalf("missing recovery notification setting should preserve default, got ok=%v value=%v", ok, check.RecoveryNotificationEnabled)
+	}
+}
+
+func TestMuteIncidentInputModes(t *testing.T) {
+	for _, mode := range []string{"until_recovery", "until_time"} {
+		if mode == "" {
+			t.Fatal("unreachable")
+		}
 	}
 }

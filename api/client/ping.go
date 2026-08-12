@@ -7,6 +7,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/wait/wait/api"
 	"github.com/wait/wait/database/models"
+	dmonitoring "github.com/wait/wait/database/monitoring"
 	"github.com/wait/wait/database/tasks"
 )
 
@@ -48,6 +49,10 @@ func UploadPingResult(c *gin.Context) {
 	}
 	if err := tasks.SavePingRecord(record); err != nil {
 		api.RespondErrorInternal(c, http.StatusInternalServerError, "Failed to save ping result", err)
+		return
+	}
+	if err := dmonitoring.RecordPingResult(req.TaskID, clientUUID, req.Value, time.Now()); err != nil {
+		api.RespondErrorInternal(c, http.StatusInternalServerError, "Failed to record ping incident", err)
 		return
 	}
 

@@ -148,6 +148,7 @@ var publicPaths = []string{
 	"/api/oauth",
 	"/api/oauth_callback",
 	"/api/version",
+	"/api/public/incidents/summary",
 	// "/api/recent" 曾经在这里，但它返回的是节点完整的实时上报缓冲区
 	// （CPU/内存/交换/磁盘/负载/网络计数器/进程与连接数）。前缀白名单会在
 	// privateSite 判断之前就放行，于是私有站点模式对它完全无效：任何知道

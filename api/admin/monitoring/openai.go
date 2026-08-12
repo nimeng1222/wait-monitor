@@ -30,18 +30,19 @@ const (
 )
 
 type openAIRelayInput struct {
-	Name                string   `json:"name"`
-	BaseURL             string   `json:"base_url"`
-	APIKey              string   `json:"api_key"`
-	Models              []string `json:"models"`
-	IntervalSeconds     int      `json:"interval_seconds"`
-	TimeoutSeconds      int      `json:"timeout_seconds"`
-	LatencyThresholdMS  int64    `json:"latency_threshold_ms"`
-	FailureThreshold    int      `json:"failure_threshold"`
-	RecoveryThreshold   int      `json:"recovery_threshold"`
-	CooldownSeconds     *int     `json:"cooldown_seconds"`
-	NotificationEnabled *bool    `json:"notification_enabled"`
-	Enabled             *bool    `json:"enabled"`
+	Name                        string   `json:"name"`
+	BaseURL                     string   `json:"base_url"`
+	APIKey                      string   `json:"api_key"`
+	Models                      []string `json:"models"`
+	IntervalSeconds             int      `json:"interval_seconds"`
+	TimeoutSeconds              int      `json:"timeout_seconds"`
+	LatencyThresholdMS          int64    `json:"latency_threshold_ms"`
+	FailureThreshold            int      `json:"failure_threshold"`
+	RecoveryThreshold           int      `json:"recovery_threshold"`
+	CooldownSeconds             *int     `json:"cooldown_seconds"`
+	NotificationEnabled         *bool    `json:"notification_enabled"`
+	RecoveryNotificationEnabled *bool    `json:"recovery_notification_enabled"`
+	Enabled                     *bool    `json:"enabled"`
 }
 
 type openAICheckView struct {
@@ -57,19 +58,20 @@ type openAICheckView struct {
 }
 
 type openAIRelayView struct {
-	ID                  uint              `json:"id"`
-	Name                string            `json:"name"`
-	BaseURL             string            `json:"base_url"`
-	APIKeyConfigured    bool              `json:"api_key_configured"`
-	IntervalSeconds     int               `json:"interval_seconds"`
-	TimeoutSeconds      int               `json:"timeout_seconds"`
-	LatencyThresholdMS  int64             `json:"latency_threshold_ms"`
-	FailureThreshold    int               `json:"failure_threshold"`
-	RecoveryThreshold   int               `json:"recovery_threshold"`
-	CooldownSeconds     int               `json:"cooldown_seconds"`
-	NotificationEnabled bool              `json:"notification_enabled"`
-	Enabled             bool              `json:"enabled"`
-	Checks              []openAICheckView `json:"checks"`
+	ID                          uint              `json:"id"`
+	Name                        string            `json:"name"`
+	BaseURL                     string            `json:"base_url"`
+	APIKeyConfigured            bool              `json:"api_key_configured"`
+	IntervalSeconds             int               `json:"interval_seconds"`
+	TimeoutSeconds              int               `json:"timeout_seconds"`
+	LatencyThresholdMS          int64             `json:"latency_threshold_ms"`
+	FailureThreshold            int               `json:"failure_threshold"`
+	RecoveryThreshold           int               `json:"recovery_threshold"`
+	CooldownSeconds             int               `json:"cooldown_seconds"`
+	NotificationEnabled         bool              `json:"notification_enabled"`
+	RecoveryNotificationEnabled bool              `json:"recovery_notification_enabled"`
+	Enabled                     bool              `json:"enabled"`
+	Checks                      []openAICheckView `json:"checks"`
 }
 
 type openAIResultView struct {
@@ -111,8 +113,9 @@ func ListOpenAIRelays(c *gin.Context) {
 			TimeoutSeconds: bundle.Relay.TimeoutSeconds, LatencyThresholdMS: bundle.Relay.LatencyThresholdMS,
 			FailureThreshold: bundle.Relay.FailureThreshold, RecoveryThreshold: bundle.Relay.RecoveryThreshold,
 			CooldownSeconds: bundle.Relay.CooldownSeconds, NotificationEnabled: bundle.Relay.NotificationEnabled,
-			Enabled: bundle.Relay.Enabled,
-			Checks:  make([]openAICheckView, 0, len(bundle.Checks)),
+			RecoveryNotificationEnabled: bundle.Relay.RecoveryNotificationEnabled,
+			Enabled:                     bundle.Relay.Enabled,
+			Checks:                      make([]openAICheckView, 0, len(bundle.Checks)),
 		}
 		for _, check := range bundle.Checks {
 			view.Checks = append(view.Checks, checkView(check, bundle.Relay.Enabled, 0))
@@ -123,7 +126,7 @@ func ListOpenAIRelays(c *gin.Context) {
 }
 
 func CreateOpenAIRelay(c *gin.Context) {
-	input, relay, checks, ok := bindOpenAIRelay(c, true, true)
+	input, relay, checks, ok := bindOpenAIRelay(c, true, true, true)
 	if !ok {
 		return
 	}
@@ -150,7 +153,7 @@ func UpdateOpenAIRelay(c *gin.Context) {
 		respondStoreError(c, "Failed to load API relay", err)
 		return
 	}
-	input, relay, checks, ok := bindOpenAIRelay(c, false, existing.NotificationEnabled)
+	input, relay, checks, ok := bindOpenAIRelay(c, false, existing.NotificationEnabled, existing.RecoveryNotificationEnabled)
 	if !ok {
 		return
 	}
@@ -208,7 +211,7 @@ func GetOpenAIStatus(c *gin.Context) {
 	api.RespondSuccess(c, map[string]any{"generated_at": models.FromTime(now), "relays": views})
 }
 
-func bindOpenAIRelay(c *gin.Context, creating bool, notificationEnabledDefault bool) (openAIRelayInput, models.OpenAIRelay, []models.SyntheticCheck, bool) {
+func bindOpenAIRelay(c *gin.Context, creating bool, notificationEnabledDefault, recoveryNotificationEnabledDefault bool) (openAIRelayInput, models.OpenAIRelay, []models.SyntheticCheck, bool) {
 	var input openAIRelayInput
 	if err := c.ShouldBindJSON(&input); err != nil {
 		api.RespondErrorInternal(c, http.StatusBadRequest, "Invalid request body", err)
@@ -228,6 +231,9 @@ func bindOpenAIRelay(c *gin.Context, creating bool, notificationEnabledDefault b
 	}
 	if input.NotificationEnabled == nil {
 		input.NotificationEnabled = &notificationEnabledDefault
+	}
+	if input.RecoveryNotificationEnabled == nil {
+		input.RecoveryNotificationEnabled = &recoveryNotificationEnabledDefault
 	}
 	relay, modelsList, err := normalizeOpenAIRelayInput(input)
 	if err != nil {
@@ -296,6 +302,10 @@ func normalizeOpenAIRelayInput(input openAIRelayInput) (models.OpenAIRelay, []st
 	if input.NotificationEnabled != nil {
 		notificationEnabled = *input.NotificationEnabled
 	}
+	recoveryNotificationEnabled := true
+	if input.RecoveryNotificationEnabled != nil {
+		recoveryNotificationEnabled = *input.RecoveryNotificationEnabled
+	}
 	seen := make(map[string]struct{}, len(input.Models))
 	modelsList := make([]string, 0, len(input.Models))
 	for _, modelName := range input.Models {
@@ -323,7 +333,8 @@ func normalizeOpenAIRelayInput(input openAIRelayInput) (models.OpenAIRelay, []st
 		Name: input.Name, BaseURL: input.BaseURL, IntervalSeconds: input.IntervalSeconds,
 		TimeoutSeconds: input.TimeoutSeconds, LatencyThresholdMS: input.LatencyThresholdMS,
 		FailureThreshold: input.FailureThreshold, RecoveryThreshold: input.RecoveryThreshold,
-		CooldownSeconds: cooldownSeconds, NotificationEnabled: notificationEnabled, Enabled: enabled,
+		CooldownSeconds: cooldownSeconds, NotificationEnabled: notificationEnabled,
+		RecoveryNotificationEnabled: recoveryNotificationEnabled, Enabled: enabled,
 	}
 	return relay, modelsList, nil
 }
@@ -335,7 +346,8 @@ func buildOpenAICheck(relay models.OpenAIRelay, modelName string) models.Synthet
 		IntervalSeconds: relay.IntervalSeconds, TimeoutSeconds: relay.TimeoutSeconds,
 		FailureThreshold: relay.FailureThreshold, RecoveryThreshold: relay.RecoveryThreshold,
 		CooldownSeconds: relay.CooldownSeconds, NotificationEnabled: relay.NotificationEnabled,
-		Enabled: relay.Enabled, Model: modelName,
+		RecoveryNotificationEnabled: relay.RecoveryNotificationEnabled,
+		Enabled:                     relay.Enabled, Model: modelName,
 		LatencyThresholdMS: relay.LatencyThresholdMS,
 	}
 }

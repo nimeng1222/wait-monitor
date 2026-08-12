@@ -50,6 +50,23 @@ func TestNormalizeOpenAIRelayInputPreservesDisabledNotifications(t *testing.T) {
 	}
 }
 
+func TestNormalizeOpenAIRelayInputPreservesDisabledRecoveryNotifications(t *testing.T) {
+	disabled := false
+	relay, modelNames, err := normalizeOpenAIRelayInput(openAIRelayInput{
+		Name: "Relay", BaseURL: "https://relay.example/v1", Models: []string{"gpt-a"}, RecoveryNotificationEnabled: &disabled,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if relay.RecoveryNotificationEnabled {
+		t.Fatal("explicit false recovery notification setting was replaced by the default")
+	}
+	check := buildOpenAICheck(relay, modelNames[0])
+	if check.RecoveryNotificationEnabled {
+		t.Fatal("relay recovery notification setting was not propagated to its model check")
+	}
+}
+
 func TestNormalizeOpenAIRelayInputRejectsPrivateAndCredentialURLs(t *testing.T) {
 	for _, target := range []string{"http://127.0.0.1/v1", "https://user:pass@relay.example/v1", "file:///tmp/api"} {
 		_, _, err := normalizeOpenAIRelayInput(openAIRelayInput{Name: "relay", BaseURL: target, Models: []string{"gpt-a"}})

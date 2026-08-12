@@ -15,7 +15,7 @@ func setupMonitoringTestDB(t *testing.T) *gorm.DB {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := db.AutoMigrate(&models.OpenAIRelay{}, &models.SyntheticCheck{}, &models.SyntheticResult{}, &models.Incident{}, &models.MaintenanceWindow{}); err != nil {
+	if err := db.AutoMigrate(&models.OpenAIRelay{}, &models.SyntheticCheck{}, &models.SyntheticResult{}, &models.Incident{}, &models.IncidentEvent{}, &models.MaintenanceWindow{}); err != nil {
 		t.Fatal(err)
 	}
 	original := getDB
@@ -36,6 +36,7 @@ func TestRecordResultNotificationDisabledStillTracksImmediateStatusAndIncident(t
 	check.FailureThreshold = 1
 	check.RecoveryThreshold = 1
 	check.NotificationEnabled = false
+	check.RecoveryNotificationEnabled = false
 	if err := CreateCheck(&check); err != nil {
 		t.Fatal(err)
 	}
@@ -82,6 +83,22 @@ func TestRecordResultNotificationDisabledStillTracksImmediateStatusAndIncident(t
 	}
 }
 
+func TestCreateCheckPersistsRecoveryNotificationDisabled(t *testing.T) {
+	db := setupMonitoringTestDB(t)
+	check := testCheck()
+	check.RecoveryNotificationEnabled = false
+	if err := CreateCheck(&check); err != nil {
+		t.Fatal(err)
+	}
+	var stored models.SyntheticCheck
+	if err := db.First(&stored, check.Id).Error; err != nil {
+		t.Fatal(err)
+	}
+	if stored.RecoveryNotificationEnabled {
+		t.Fatal("explicitly disabled recovery notifications were not persisted")
+	}
+}
+
 func TestRecordResultDeduplicatesAndRecoversIncident(t *testing.T) {
 	db := setupMonitoringTestDB(t)
 	check := testCheck()
@@ -105,26 +122,97 @@ func TestRecordResultDeduplicatesAndRecoversIncident(t *testing.T) {
 	if err := db.Where("fingerprint = ?", "synthetic:"+"1").First(&incident).Error; err != nil {
 		t.Fatal(err)
 	}
-	if incident.Status != "open" || incident.OccurrenceCount != 2 {
+	if incident.Status != "open" || incident.OccurrenceCount != 3 || incident.NotificationCount != 1 {
 		t.Fatalf("incident status=%q occurrences=%d", incident.Status, incident.OccurrenceCount)
 	}
 
 	success := models.SyntheticResult{Success: true, Message: "ok", LatencyMS: 12}
 	if notification, err := RecordResult(check.Id, success, now.Add(3*time.Second)); err != nil || notification != nil {
-		t.Fatalf("first recovery notification=%v err=%v", notification, err)
-	}
-	if notification, err := RecordResult(check.Id, success, now.Add(4*time.Second)); err != nil || notification == nil {
-		t.Fatalf("recovery threshold notification=%v err=%v", notification, err)
+		t.Fatalf("first-success recovery notification=%v err=%v", notification, err)
 	}
 	if err := db.First(&incident, incident.Id).Error; err != nil {
 		t.Fatal(err)
 	}
-	if incident.Status != "resolved" || incident.ResolvedAt.ToTime().IsZero() {
+	if incident.Status != "resolved" || incident.ResolvedAt.ToTime().IsZero() || !incident.RecoveryNotificationPending {
 		t.Fatalf("incident was not resolved: %#v", incident)
+	}
+	if notification, err := RecordResult(check.Id, success, now.Add(4*time.Second)); err != nil || notification == nil {
+		t.Fatalf("threshold recovery notification=%v err=%v", notification, err)
+	}
+	if err := db.First(&incident, incident.Id).Error; err != nil {
+		t.Fatal(err)
+	}
+	if incident.RecoveryNotificationPending || !incident.RecoveryNotificationSent || incident.NotificationCount != 2 {
+		t.Fatalf("recovery notification state=%#v", incident)
 	}
 }
 
-func TestRecordResultMaintenanceSuppressesIncident(t *testing.T) {
+func TestRecordResultMuteUntilRecoverySuppressesRecoveryNotification(t *testing.T) {
+	db := setupMonitoringTestDB(t)
+	check := testCheck()
+	check.FailureThreshold = 1
+	check.RecoveryThreshold = 2
+	if err := db.Create(&check).Error; err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	if notification, err := RecordResult(check.Id, models.SyntheticResult{Success: false, Message: "timeout"}, now); err != nil || notification == nil {
+		t.Fatalf("failure notification=%v err=%v", notification, err)
+	}
+	var incident models.Incident
+	if err := db.Where("fingerprint = ? AND status = ?", "synthetic:1", "open").First(&incident).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := MuteIncident(incident.Id, "user-a", "until_recovery", time.Time{}, now.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	success := models.SyntheticResult{Success: true, Message: "ok"}
+	if notification, err := RecordResult(check.Id, success, now.Add(2*time.Second)); err != nil || notification != nil {
+		t.Fatalf("first recovery notification=%v err=%v", notification, err)
+	}
+	if notification, err := RecordResult(check.Id, success, now.Add(3*time.Second)); err != nil || notification != nil {
+		t.Fatalf("muted threshold recovery notification=%v err=%v", notification, err)
+	}
+	if err := db.First(&incident, incident.Id).Error; err != nil {
+		t.Fatal(err)
+	}
+	if incident.Status != "resolved" || incident.RecoveryNotificationPending || incident.RecoveryNotificationSent {
+		t.Fatalf("muted recovery state=%#v", incident)
+	}
+}
+
+func TestRecordResultCreatesNewIncidentCycleAfterRecovery(t *testing.T) {
+	db := setupMonitoringTestDB(t)
+	check := testCheck()
+	check.FailureThreshold = 3
+	if err := db.Create(&check).Error; err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	failure := models.SyntheticResult{Success: false, Message: "timeout"}
+	if notification, err := RecordResult(check.Id, failure, now); err != nil || notification != nil {
+		t.Fatalf("first failure notification=%v err=%v", notification, err)
+	}
+	var first models.Incident
+	if err := db.Where("fingerprint = ? AND status = ?", "synthetic:1", "open").First(&first).Error; err != nil {
+		t.Fatal(err)
+	}
+	if notification, err := RecordResult(check.Id, models.SyntheticResult{Success: true, Message: "ok"}, now.Add(time.Second)); err != nil || notification != nil {
+		t.Fatalf("recovery without prior alert notification=%v err=%v", notification, err)
+	}
+	if notification, err := RecordResult(check.Id, failure, now.Add(2*time.Second)); err != nil || notification != nil {
+		t.Fatalf("second-cycle first failure notification=%v err=%v", notification, err)
+	}
+	var incidents []models.Incident
+	if err := db.Where("fingerprint = ?", "synthetic:1").Order("id ASC").Find(&incidents).Error; err != nil {
+		t.Fatal(err)
+	}
+	if len(incidents) != 2 || incidents[0].Id != first.Id || incidents[0].Status != "resolved" || incidents[1].Status != "open" {
+		t.Fatalf("incident cycles=%#v", incidents)
+	}
+}
+
+func TestRecordResultMaintenanceRecordsSuppressedIncident(t *testing.T) {
 	db := setupMonitoringTestDB(t)
 	check := testCheck()
 	check.FailureThreshold = 1
@@ -147,8 +235,15 @@ func TestRecordResultMaintenanceSuppressesIncident(t *testing.T) {
 	if err := db.Model(&models.Incident{}).Count(&count).Error; err != nil {
 		t.Fatal(err)
 	}
-	if count != 0 {
+	if count != 1 {
 		t.Fatalf("maintenance created %d incidents", count)
+	}
+	var incident models.Incident
+	if err := db.First(&incident).Error; err != nil {
+		t.Fatal(err)
+	}
+	if !incident.Suppressed || incident.Status != "open" {
+		t.Fatalf("maintenance incident=%#v", incident)
 	}
 }
 
@@ -170,6 +265,50 @@ func TestRecordExternalIncidentLifecycle(t *testing.T) {
 	if incident.Status != "resolved" {
 		t.Fatalf("incident status = %q", incident.Status)
 	}
+	transition, err = RecordExternalIncident("offline:node-a", "offline", "node-a", "node-a", "node-a offline", "offline again", "critical", true, now.Add(2*time.Minute))
+	if err != nil || !transition.Changed {
+		t.Fatalf("second cycle transition=%#v err=%v", transition, err)
+	}
+	var count int64
+	if err := db.Model(&models.Incident{}).Where("fingerprint = ?", "offline:node-a").Count(&count).Error; err != nil {
+		t.Fatal(err)
+	}
+	if count != 2 {
+		t.Fatalf("incident cycles=%d, want 2", count)
+	}
+}
+
+func TestRecordExternalIncidentMuteSuppressesRecoveryAndTracksDelivery(t *testing.T) {
+	db := setupMonitoringTestDB(t)
+	now := time.Now().UTC().Truncate(time.Second)
+	transition, err := RecordExternalIncident("offline:node-a", "offline", "node-a", "node-a", "offline", "offline", "critical", true, now)
+	if err != nil || transition.IncidentID == 0 || transition.Suppressed {
+		t.Fatalf("open transition=%#v err=%v", transition, err)
+	}
+	if err := RecordIncidentNotification(transition.IncidentID, "offline delivered", now.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if err := MuteIncident(transition.IncidentID, "user-a", "until_recovery", time.Time{}, now.Add(2*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	transition, err = RecordExternalIncident("offline:node-a", "offline", "node-a", "node-a", "offline", "online", "critical", false, now.Add(3*time.Second))
+	if err != nil || !transition.Changed || !transition.Suppressed {
+		t.Fatalf("muted recovery transition=%#v err=%v", transition, err)
+	}
+	var incident models.Incident
+	if err := db.First(&incident, transition.IncidentID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if incident.Status != "resolved" || incident.MuteMode != "" || incident.NotificationCount != 1 || !incident.NotificationSent {
+		t.Fatalf("resolved external incident=%#v", incident)
+	}
+	events, err := ListIncidentEvents(incident.Id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 4 || events[1].Type != "notification_sent" || events[2].Type != "muted" || events[3].Type != "resolved" {
+		t.Fatalf("external incident events=%#v", events)
+	}
 }
 
 func TestRecordExternalIncidentHonorsNodeMaintenanceScope(t *testing.T) {
@@ -181,11 +320,102 @@ func TestRecordExternalIncidentHonorsNodeMaintenanceScope(t *testing.T) {
 		t.Fatal(err)
 	}
 	transition, err := RecordExternalIncident("offline:node-a", "offline", "node-a", "node-a", "offline", "offline", "critical", true, now)
-	if err != nil || !transition.Suppressed || transition.Changed {
+	if err != nil || !transition.Suppressed || !transition.Changed {
 		t.Fatalf("maintained node transition=%#v err=%v", transition, err)
 	}
 	transition, err = RecordExternalIncident("offline:node-b", "offline", "node-b", "node-b", "offline", "offline", "critical", true, now)
 	if err != nil || transition.Suppressed || !transition.Changed {
 		t.Fatalf("unscoped node transition=%#v err=%v", transition, err)
+	}
+}
+
+func TestRecordPingResultCreatesResolvesAndReopensNetworkIncident(t *testing.T) {
+	db := setupMonitoringTestDB(t)
+	now := time.Now().UTC().Truncate(time.Second)
+	if err := RecordPingResult(7, "node-a", -1, now); err != nil {
+		t.Fatal(err)
+	}
+	var first models.Incident
+	if err := db.Where("fingerprint = ? AND status = ?", "network:7:node-a", "open").First(&first).Error; err != nil {
+		t.Fatal(err)
+	}
+	if first.SourceType != "network" || first.ResourceID != "node-a" {
+		t.Fatalf("unexpected network incident: %#v", first)
+	}
+	if err := RecordPingResult(7, "node-a", 42, now.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	var resolved models.Incident
+	if err := db.First(&resolved, first.Id).Error; err != nil {
+		t.Fatal(err)
+	}
+	if resolved.Status != "resolved" {
+		t.Fatalf("network incident was not resolved: %#v", resolved)
+	}
+	if err := RecordPingResult(7, "node-a", -1, now.Add(2*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	var count int64
+	if err := db.Model(&models.Incident{}).Where("fingerprint = ?", "network:7:node-a").Count(&count).Error; err != nil {
+		t.Fatal(err)
+	}
+	if count != 2 {
+		t.Fatalf("network incident cycles=%d, want 2", count)
+	}
+}
+
+func TestIncidentAcknowledgeMuteAndTimeline(t *testing.T) {
+	db := setupMonitoringTestDB(t)
+	now := time.Now().UTC().Truncate(time.Second)
+	if _, err := RecordExternalIncident("offline:node-a", "offline", "node-a", "node-a", "node-a offline", "offline", "critical", true, now); err != nil {
+		t.Fatal(err)
+	}
+	var incident models.Incident
+	if err := db.Where("fingerprint = ?", "offline:node-a").First(&incident).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := AcknowledgeIncident(incident.Id, "user-a", now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if err := MuteIncident(incident.Id, "user-a", "until_time", now.Add(2*time.Hour), now.Add(2*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.First(&incident, incident.Id).Error; err != nil {
+		t.Fatal(err)
+	}
+	if incident.Status != "open" || incident.AcknowledgedBy != "user-a" || incident.MuteMode != "until_time" {
+		t.Fatalf("incident=%#v", incident)
+	}
+	if err := UnmuteIncident(incident.Id, "user-a", now.Add(3*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	events, err := ListIncidentEvents(incident.Id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 4 || events[0].Type != "opened" || events[1].Type != "acknowledged" || events[2].Type != "muted" || events[3].Type != "unmuted" {
+		t.Fatalf("events=%#v", events)
+	}
+}
+
+func TestIncidentSummaryExcludesSuppressed(t *testing.T) {
+	setupMonitoringTestDB(t)
+	now := time.Now().UTC().Truncate(time.Second)
+	if _, err := RecordExternalIncident("offline:a", "offline", "a", "a", "a", "offline", "critical", true, now); err != nil {
+		t.Fatal(err)
+	}
+	db := getDB()
+	if err := db.Create(&models.MaintenanceWindow{Name: "maint", StartsAt: models.FromTime(now.Add(-time.Minute)), EndsAt: models.FromTime(now.Add(time.Minute)), NodeUUIDs: models.StringArray{"b"}, Enabled: true}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RecordExternalIncident("offline:b", "offline", "b", "b", "b", "offline", "warning", true, now); err != nil {
+		t.Fatal(err)
+	}
+	summary, err := GetIncidentSummary(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if summary.Open != 1 || summary.Critical != 1 || summary.Warning != 0 {
+		t.Fatalf("summary=%#v", summary)
 	}
 }

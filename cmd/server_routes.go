@@ -38,6 +38,7 @@ func RegisterRoutes(r *gin.Engine) {
 	r.GET("/api/clients", api.GetClients)
 	r.GET("/api/nodes", publicReadLimiter.Middleware(), public_api.GetNodesInformation)
 	r.GET("/api/public", public_api.GetPublicSettings)
+	r.GET("/api/public/incidents/summary", publicReadLimiter.Middleware(), public_api.GetPublicIncidentSummary)
 	// 未认证端点，每次调用都会往 provider 的 state 缓存里写一条记录。
 	// review-2026-07-26 P1-7
 	r.GET("/api/oauth", publicReadLimiter.Middleware(), public_api.OAuth)
@@ -224,8 +225,11 @@ func RegisterRoutes(r *gin.Engine) {
 			monitoringGroup.POST("/checks/:id/run", admin_monitoring.RunCheck)
 			monitoringGroup.GET("/checks/:id/results", admin_monitoring.ListResults)
 			monitoringGroup.GET("/incidents", admin_monitoring.ListIncidents)
+			monitoringGroup.GET("/incidents/summary", admin_monitoring.GetIncidentSummary)
+			monitoringGroup.GET("/incidents/:id", admin_monitoring.GetIncident)
 			monitoringGroup.POST("/incidents/:id/acknowledge", admin_monitoring.AcknowledgeIncident)
-			monitoringGroup.POST("/incidents/:id/resolve", admin_monitoring.ResolveIncident)
+			monitoringGroup.POST("/incidents/:id/mute", admin_monitoring.MuteIncident)
+			monitoringGroup.POST("/incidents/:id/unmute", admin_monitoring.UnmuteIncident)
 			monitoringGroup.GET("/maintenance", admin_monitoring.ListMaintenanceWindows)
 			monitoringGroup.POST("/maintenance", admin_monitoring.CreateMaintenanceWindow)
 			monitoringGroup.POST("/maintenance/:id", admin_monitoring.UpdateMaintenanceWindow)

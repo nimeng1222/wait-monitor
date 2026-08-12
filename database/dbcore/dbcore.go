@@ -783,6 +783,7 @@ func initializeDatabase() (database *gorm.DB, returnErr error) {
 		&models.MessageSenderProvider{},
 		&models.ThemeConfiguration{},
 		&models.Incident{},
+		&models.IncidentEvent{},
 		&models.OpenAIRelay{},
 		&models.SyntheticCheck{},
 		&models.SyntheticResult{},
@@ -814,6 +815,13 @@ func initializeDatabase() (database *gorm.DB, returnErr error) {
 	db.Exec("CREATE INDEX IF NOT EXISTS idx_synthetic_results_check_status_time ON synthetic_results (check_id, status, checked_at)")
 	db.Exec("CREATE INDEX IF NOT EXISTS idx_synthetic_results_check_success_time ON synthetic_results (check_id, success, checked_at)")
 	db.Exec("CREATE INDEX IF NOT EXISTS idx_incidents_status_last_seen ON incidents (status, last_seen_at)")
+	// review-2026-08-12 incident-cycle: fingerprints identify a fault source, but
+	// are unique only while the fault is active. A recovered source may create a
+	// new incident cycle without overwriting its history.
+	db.Exec("DROP INDEX IF EXISTS idx_incidents_fingerprint")
+	db.Exec("DROP INDEX IF EXISTS idx_incidents_fingerprint_unique")
+	db.Exec("UPDATE incidents SET status = 'open' WHERE status = 'acknowledged'")
+	db.Exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_incidents_active_fingerprint ON incidents (fingerprint) WHERE status = 'open'")
 	db.Exec("CREATE INDEX IF NOT EXISTS idx_gpu_records_client_device_time ON gpu_records (client, device_index, device_name, time)")
 	// 清理历史 GORM 自动创建的单列索引（P-M3 移除了对应标签，但 AutoMigrate 不会
 	// drop 已有索引）：client/device_index 单列查询均被上面的复合索引覆盖，删掉省写 I/O。

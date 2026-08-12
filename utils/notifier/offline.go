@@ -33,19 +33,14 @@ var clientStates sync.Map
 // getNotificationConfig 获取指定客户端的通知配置。
 // 返回配置对象和一个布尔值，指示全局和该客户端是否启用通知。
 func getNotificationConfig(clientID string) (*models.OfflineNotification, bool) {
-	conf, err := config.GetAs[bool](config.NotificationEnabledKey, false)
-	if err != nil || !conf {
-		return nil, false
-	}
-
 	notiConf := models.OfflineNotification{Client: clientID}
 	db := dbcore.GetDBInstance()
 	if err := db.Model(&models.OfflineNotification{}).Where("client = ?", clientID).FirstOrCreate(&notiConf).Error; err != nil {
 		log.Printf("Failed to get or create offline notification config for client %s: %v", clientID, err)
 		return nil, false
 	}
-
-	return &notiConf, notiConf.Enable
+	conf, err := config.GetAs[bool](config.NotificationEnabledKey, false)
+	return &notiConf, err == nil && conf && notiConf.Enable
 }
 
 // getOrInitState 从 sync.Map 获取客户端状态，不存在则新建并存储。
@@ -63,11 +58,11 @@ func OfflineNotification(clientID string, endedConnectionID int64) {
 	}
 
 	notiConf, enabled := getNotificationConfig(clientID)
-	if !enabled {
-		return
-	}
 
-	gracePeriod := time.Duration(notiConf.GracePeriod) * time.Second
+	gracePeriod := time.Duration(0)
+	if notiConf != nil {
+		gracePeriod = time.Duration(notiConf.GracePeriod) * time.Second
+	}
 	if gracePeriod <= 0 {
 		gracePeriod = 5 * time.Minute // 默认宽限期
 	}
@@ -130,8 +125,9 @@ func OfflineNotification(clientID string, endedConnectionID int64) {
 			client.Name+" is offline", message, "critical", true, time.Now())
 		if err != nil {
 			log.Printf("Failed to record offline incident for client %s: %v", clientID, err)
+			return
 		}
-		if transition.Suppressed {
+		if !enabled || transition.Suppressed {
 			return
 		}
 		go func(msg string) {
@@ -143,6 +139,10 @@ func OfflineNotification(clientID string, endedConnectionID int64) {
 				Emoji:   "🔴",
 			}); err != nil {
 				log.Println("Failed to send offline notification:", err)
+				return
+			}
+			if err := dmonitoring.RecordIncidentNotification(transition.IncidentID, msg, time.Now()); err != nil {
+				log.Printf("Failed to record offline incident notification for client %s: %v", clientID, err)
 			}
 		}(message)
 
@@ -163,8 +163,11 @@ func OnlineNotification(clientID string, connectionID int64) {
 	// 上线时检测续费
 	renewal.CheckAndAutoRenewal(client)
 	_, enabled := getNotificationConfig(clientID)
-	if !enabled {
-		return
+	message := fmt.Sprintf("🟢%s is online", client.Name)
+	transition, err := dmonitoring.RecordExternalIncident("offline:"+clientID, "offline", clientID, clientID,
+		client.Name+" is offline", message, "critical", false, time.Now())
+	if err != nil {
+		log.Printf("Failed to resolve offline incident for client %s: %v", clientID, err)
 	}
 
 	state := getOrInitState(clientID)
@@ -204,14 +207,8 @@ func OnlineNotification(clientID string, connectionID int64) {
 	}
 	state.mu.Unlock()
 
-	// 规则4：客户端离线足够久已通知（或未待离线），现在重新上线，发送上线通知。
-	message := fmt.Sprintf("🟢%s is online", client.Name)
-	transition, err := dmonitoring.RecordExternalIncident("offline:"+clientID, "offline", clientID, clientID,
-		client.Name+" is offline", message, "critical", false, time.Now())
-	if err != nil {
-		log.Printf("Failed to resolve offline incident for client %s: %v", clientID, err)
-	}
-	if transition.Suppressed || !transition.Changed {
+	// 规则4：客户端离线足够久已记录，现在重新上线；通知仍由原开关控制。
+	if err != nil || !enabled || transition.Suppressed || !transition.Changed {
 		return
 	}
 	go func(msg string) {
@@ -223,6 +220,10 @@ func OnlineNotification(clientID string, connectionID int64) {
 			Emoji:   "🟢",
 		}); err != nil {
 			log.Println("Failed to send online notification:", err)
+			return
+		}
+		if err := dmonitoring.RecordIncidentNotification(transition.IncidentID, msg, time.Now()); err != nil {
+			log.Printf("Failed to record online incident notification for client %s: %v", clientID, err)
 		}
 	}(message)
 }

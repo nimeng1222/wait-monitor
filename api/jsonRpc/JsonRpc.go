@@ -19,6 +19,7 @@ import (
 	"github.com/wait/wait/api"
 	"github.com/wait/wait/config"
 	"github.com/wait/wait/database/accounts"
+	dmonitoring "github.com/wait/wait/database/monitoring"
 	"github.com/wait/wait/utils/connectionregistry"
 	"github.com/wait/wait/utils/rpc"
 	"github.com/wait/wait/ws"
@@ -44,6 +45,7 @@ func init() {
 	// 注入钩子：ws 包在 agent 上报 / 上下线变化时回调 NotifyDashboardUpdate。
 	// 反向依赖（ws ← jsonRpc）通过钩子注入实现，避免 ws 直接 import jsonRpc 造成循环导入。
 	ws.SetDashboardUpdateHook(NotifyDashboardUpdate)
+	dmonitoring.SetIncidentChangedHook(NotifyIncidentChanged)
 }
 
 type queuedRPCWriter struct {

@@ -62,6 +62,7 @@ func GetOpenAIRelay(id uint) (models.OpenAIRelay, error) {
 func CreateOpenAIRelay(relay *models.OpenAIRelay, checks []models.SyntheticCheck) error {
 	return getDB().Transaction(func(tx *gorm.DB) error {
 		notificationEnabled := relay.NotificationEnabled
+		recoveryNotificationEnabled := relay.RecoveryNotificationEnabled
 		if err := tx.Create(relay).Error; err != nil {
 			return err
 		}
@@ -72,9 +73,17 @@ func CreateOpenAIRelay(relay *models.OpenAIRelay, checks []models.SyntheticCheck
 			}
 			relay.NotificationEnabled = false
 		}
+		if !recoveryNotificationEnabled {
+			if err := tx.Model(&models.OpenAIRelay{}).Where("id = ?", relay.Id).
+				Update("recovery_notification_enabled", false).Error; err != nil {
+				return err
+			}
+			relay.RecoveryNotificationEnabled = false
+		}
 		for index := range checks {
 			checks[index].OpenAIRelayID = relay.Id
 			checkNotificationEnabled := checks[index].NotificationEnabled
+			checkRecoveryNotificationEnabled := checks[index].RecoveryNotificationEnabled
 			if err := tx.Create(&checks[index]).Error; err != nil {
 				return err
 			}
@@ -84,6 +93,13 @@ func CreateOpenAIRelay(relay *models.OpenAIRelay, checks []models.SyntheticCheck
 					return err
 				}
 				checks[index].NotificationEnabled = false
+			}
+			if !checkRecoveryNotificationEnabled {
+				if err := tx.Model(&models.SyntheticCheck{}).Where("id = ?", checks[index].Id).
+					Update("recovery_notification_enabled", false).Error; err != nil {
+					return err
+				}
+				checks[index].RecoveryNotificationEnabled = false
 			}
 		}
 		return nil
@@ -101,7 +117,8 @@ func UpdateOpenAIRelay(relay models.OpenAIRelay, desired []models.SyntheticCheck
 			"timeout_seconds": relay.TimeoutSeconds, "latency_threshold_ms": relay.LatencyThresholdMS,
 			"failure_threshold": relay.FailureThreshold, "recovery_threshold": relay.RecoveryThreshold,
 			"cooldown_seconds": relay.CooldownSeconds, "notification_enabled": relay.NotificationEnabled,
-			"enabled": relay.Enabled,
+			"recovery_notification_enabled": relay.RecoveryNotificationEnabled,
+			"enabled":                       relay.Enabled,
 		}
 		if relay.APIKeyCiphertext != "" {
 			updates["api_key_ciphertext"] = relay.APIKeyCiphertext
@@ -127,8 +144,9 @@ func UpdateOpenAIRelay(relay models.OpenAIRelay, desired []models.SyntheticCheck
 					"interval_seconds": check.IntervalSeconds, "timeout_seconds": check.TimeoutSeconds,
 					"failure_threshold": check.FailureThreshold, "recovery_threshold": check.RecoveryThreshold,
 					"cooldown_seconds": check.CooldownSeconds, "notification_enabled": check.NotificationEnabled,
-					"enabled":              check.Enabled,
-					"latency_threshold_ms": check.LatencyThresholdMS,
+					"recovery_notification_enabled": check.RecoveryNotificationEnabled,
+					"enabled":                       check.Enabled,
+					"latency_threshold_ms":          check.LatencyThresholdMS,
 				}).Error; err != nil {
 					return err
 				}
@@ -136,6 +154,7 @@ func UpdateOpenAIRelay(relay models.OpenAIRelay, desired []models.SyntheticCheck
 			}
 			check.OpenAIRelayID = relay.Id
 			checkNotificationEnabled := check.NotificationEnabled
+			checkRecoveryNotificationEnabled := check.RecoveryNotificationEnabled
 			if err := tx.Create(&check).Error; err != nil {
 				return err
 			}
@@ -145,6 +164,13 @@ func UpdateOpenAIRelay(relay models.OpenAIRelay, desired []models.SyntheticCheck
 					return err
 				}
 				check.NotificationEnabled = false
+			}
+			if !checkRecoveryNotificationEnabled {
+				if err := tx.Model(&models.SyntheticCheck{}).Where("id = ?", check.Id).
+					Update("recovery_notification_enabled", false).Error; err != nil {
+					return err
+				}
+				check.RecoveryNotificationEnabled = false
 			}
 			kept[check.Id] = struct{}{}
 		}
@@ -232,7 +258,18 @@ func deleteSyntheticCheckTx(tx *gorm.DB, id uint) error {
 	if err := tx.Where("check_id = ?", id).Delete(&models.SyntheticResult{}).Error; err != nil {
 		return err
 	}
-	if err := tx.Where("fingerprint = ?", fmt.Sprintf("synthetic:%s", strconv.FormatUint(uint64(id), 10))).Delete(&models.Incident{}).Error; err != nil {
+	var incidentIDs []uint
+	if err := tx.Model(&models.Incident{}).
+		Where("fingerprint = ?", fmt.Sprintf("synthetic:%s", strconv.FormatUint(uint64(id), 10))).
+		Pluck("id", &incidentIDs).Error; err != nil {
+		return err
+	}
+	if len(incidentIDs) > 0 {
+		if err := tx.Where("incident_id IN ?", incidentIDs).Delete(&models.IncidentEvent{}).Error; err != nil {
+			return err
+		}
+	}
+	if err := tx.Where("id IN ?", incidentIDs).Delete(&models.Incident{}).Error; err != nil {
 		return err
 	}
 	return tx.Delete(&models.SyntheticCheck{}, id).Error

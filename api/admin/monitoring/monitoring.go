@@ -5,9 +5,11 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/wait/wait/api"
+	"github.com/wait/wait/database/auditlog"
 	"github.com/wait/wait/database/models"
 	dmonitoring "github.com/wait/wait/database/monitoring"
 	"github.com/wait/wait/utils/synthetic"
@@ -16,7 +18,8 @@ import (
 
 type syntheticCheckInput struct {
 	models.SyntheticCheck
-	NotificationEnabled *bool `json:"notification_enabled"`
+	NotificationEnabled         *bool `json:"notification_enabled"`
+	RecoveryNotificationEnabled *bool `json:"recovery_notification_enabled"`
 }
 
 func ListChecks(c *gin.Context) {
@@ -35,7 +38,7 @@ func ListChecks(c *gin.Context) {
 }
 
 func CreateCheck(c *gin.Context) {
-	check, ok := bindSyntheticCheck(c, true)
+	check, ok := bindSyntheticCheck(c, true, true)
 	if !ok {
 		return
 	}
@@ -58,7 +61,7 @@ func CreateCheck(c *gin.Context) {
 	api.RespondSuccess(c, check)
 }
 
-func bindSyntheticCheck(c *gin.Context, notificationEnabledDefault bool) (models.SyntheticCheck, bool) {
+func bindSyntheticCheck(c *gin.Context, notificationEnabledDefault, recoveryNotificationEnabledDefault bool) (models.SyntheticCheck, bool) {
 	var input syntheticCheckInput
 	if err := c.ShouldBindJSON(&input); err != nil {
 		api.RespondErrorInternal(c, http.StatusBadRequest, "Invalid request body", err)
@@ -68,6 +71,10 @@ func bindSyntheticCheck(c *gin.Context, notificationEnabledDefault bool) (models
 	check.NotificationEnabled = notificationEnabledDefault
 	if input.NotificationEnabled != nil {
 		check.NotificationEnabled = *input.NotificationEnabled
+	}
+	check.RecoveryNotificationEnabled = recoveryNotificationEnabledDefault
+	if input.RecoveryNotificationEnabled != nil {
+		check.RecoveryNotificationEnabled = *input.RecoveryNotificationEnabled
 	}
 	return check, true
 }
@@ -86,7 +93,7 @@ func UpdateCheck(c *gin.Context) {
 		api.RespondError(c, http.StatusBadRequest, "OpenAI checks must be managed through relay settings")
 		return
 	}
-	check, ok := bindSyntheticCheck(c, existing.NotificationEnabled)
+	check, ok := bindSyntheticCheck(c, existing.NotificationEnabled, existing.RecoveryNotificationEnabled)
 	if !ok {
 		return
 	}
@@ -167,7 +174,7 @@ func ListResults(c *gin.Context) {
 
 func ListIncidents(c *gin.Context) {
 	status := strings.ToLower(strings.TrimSpace(c.DefaultQuery("status", "all")))
-	if status != "all" && status != "open" && status != "acknowledged" && status != "resolved" {
+	if status != "all" && status != "open" && status != "resolved" {
 		api.RespondError(c, http.StatusBadRequest, "Invalid incident status")
 		return
 	}
@@ -180,23 +187,93 @@ func ListIncidents(c *gin.Context) {
 	api.RespondSuccess(c, incidents)
 }
 
-func AcknowledgeIncident(c *gin.Context) {
-	setIncidentStatus(c, "acknowledged")
-}
-
-func ResolveIncident(c *gin.Context) {
-	setIncidentStatus(c, "resolved")
-}
-
-func setIncidentStatus(c *gin.Context, status string) {
+func GetIncident(c *gin.Context) {
 	id, ok := parseID(c)
 	if !ok {
 		return
 	}
-	if err := dmonitoring.SetIncidentStatus(id, status, models.Now().ToTime()); err != nil {
-		api.RespondErrorInternal(c, http.StatusInternalServerError, "Failed to update incident", err)
+	incident, err := dmonitoring.GetIncident(id)
+	if err != nil {
+		respondStoreError(c, "Failed to load incident", err)
 		return
 	}
+	events, err := dmonitoring.ListIncidentEvents(id)
+	if err != nil {
+		api.RespondErrorInternal(c, http.StatusInternalServerError, "Failed to load incident timeline", err)
+		return
+	}
+	api.RespondSuccess(c, gin.H{"incident": incident, "events": events})
+}
+
+func GetIncidentSummary(c *gin.Context) {
+	summary, err := dmonitoring.GetIncidentSummary(true)
+	if err != nil {
+		api.RespondErrorInternal(c, http.StatusInternalServerError, "Failed to load incident summary", err)
+		return
+	}
+	api.RespondSuccess(c, summary)
+}
+
+func AcknowledgeIncident(c *gin.Context) {
+	id, ok := parseID(c)
+	if !ok {
+		return
+	}
+	actor := api.RequesterUUIDFromContext(c)
+	if err := dmonitoring.AcknowledgeIncident(id, actor, models.Now().ToTime()); err != nil {
+		respondStoreError(c, "Failed to acknowledge incident", err)
+		return
+	}
+	auditlog.Log(c.ClientIP(), actor, "acknowledge incident:"+strconv.FormatUint(uint64(id), 10), "info")
+	api.RespondSuccess(c, nil)
+}
+
+type muteIncidentInput struct {
+	Mode  string           `json:"mode"`
+	Until models.LocalTime `json:"until"`
+}
+
+func MuteIncident(c *gin.Context) {
+	id, ok := parseID(c)
+	if !ok {
+		return
+	}
+	var input muteIncidentInput
+	if err := c.ShouldBindJSON(&input); err != nil {
+		api.RespondErrorInternal(c, http.StatusBadRequest, "Invalid request body", err)
+		return
+	}
+	input.Mode = strings.ToLower(strings.TrimSpace(input.Mode))
+	now := models.Now().ToTime()
+	until := input.Until.ToTime()
+	if input.Mode != "until_recovery" && input.Mode != "until_time" {
+		api.RespondError(c, http.StatusBadRequest, "mode must be until_recovery or until_time")
+		return
+	}
+	if input.Mode == "until_time" && (until.IsZero() || !until.After(now) || until.After(now.Add(365*24*time.Hour))) {
+		api.RespondError(c, http.StatusBadRequest, "until must be in the future and within 365 days")
+		return
+	}
+	actor := api.RequesterUUIDFromContext(c)
+	if err := dmonitoring.MuteIncident(id, actor, input.Mode, until, now); err != nil {
+		respondStoreError(c, "Failed to mute incident", err)
+		return
+	}
+	auditlog.Log(c.ClientIP(), actor, "mute incident:"+strconv.FormatUint(uint64(id), 10), "info")
+	api.RespondSuccess(c, nil)
+}
+
+func UnmuteIncident(c *gin.Context) {
+	id, ok := parseID(c)
+	if !ok {
+		return
+	}
+	actor := api.RequesterUUIDFromContext(c)
+	if err := dmonitoring.UnmuteIncident(id, actor, models.Now().ToTime()); err != nil {
+		respondStoreError(c, "Failed to unmute incident", err)
+		return
+	}
+	auditlog.Log(c.ClientIP(), actor, "unmute incident:"+strconv.FormatUint(uint64(id), 10), "info")
 	api.RespondSuccess(c, nil)
 }
 

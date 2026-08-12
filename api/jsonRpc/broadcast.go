@@ -39,6 +39,8 @@ const (
 	dashboardCoalesceWindow = 250 * time.Millisecond
 )
 
+const incidentMethodName = "incident:changed"
+
 // dashboardMethodName 是推送帧使用的 JSON-RPC method（notification，无 id）。
 const dashboardMethodName = "dashboard:update"
 
@@ -245,5 +247,24 @@ func NotifyDashboardUpdate() {
 	case dashboardUpdateCh <- struct{}{}:
 	default:
 		// 缓冲满：一次合并窗口已经在排队，丢弃即可。
+	}
+}
+
+// NotifyIncidentChanged asks existing RPC2 subscribers to refetch the small
+// incident summary/list payload. Keeping params empty avoids leaking details
+// to guests while preserving the same websocket transport.
+func NotifyIncidentChanged() {
+	subs := snapshotSubscribers()
+	if len(subs) == 0 {
+		return
+	}
+	frame, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0", "method": incidentMethodName, "params": map[string]bool{"changed": true},
+	})
+	if err != nil {
+		return
+	}
+	for _, sub := range subs {
+		sub.writer.enqueue(frame)
 	}
 }

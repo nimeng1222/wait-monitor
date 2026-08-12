@@ -17,6 +17,7 @@ import (
 	"github.com/wait/wait/api"
 	"github.com/wait/wait/common"
 	"github.com/wait/wait/database/models"
+	dmonitoring "github.com/wait/wait/database/monitoring"
 	"github.com/wait/wait/database/tasks"
 	"github.com/wait/wait/utils/connectionregistry"
 	logutil "github.com/wait/wait/utils/log"
@@ -299,7 +300,12 @@ func processMessage(conn *ws.SafeConn, message []byte, uuid string) {
 			Value:  reqBody.PingResult,
 			Time:   models.FromTime(reqBody.FinishedAt),
 		}
-		tasks.SavePingRecord(pingResult)
+		if err := tasks.SavePingRecord(pingResult); err != nil {
+			logutil.Warn("REPORT", "failed to save ping result", slog.String("client_uuid", uuid), slog.String("error", err.Error()))
+		}
+		if err := dmonitoring.RecordPingResult(reqBody.PingTaskID, uuid, reqBody.PingResult, time.Now()); err != nil {
+			logutil.Warn("REPORT", "failed to record ping incident", slog.String("client_uuid", uuid), slog.String("error", err.Error()))
+		}
 	default:
 		logutil.Warn("REPORT", "received unknown report message type",
 			slog.String("client_uuid", uuid),

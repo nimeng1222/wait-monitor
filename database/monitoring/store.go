@@ -19,14 +19,38 @@ const (
 
 var getDB = dbcore.GetDBInstance
 
+var incidentChangedHook func()
+
+// SetIncidentChangedHook wires incident mutations to the existing dashboard
+// push channel without making the database package depend on the API layer.
+func SetIncidentChangedHook(hook func()) {
+	incidentChangedHook = hook
+}
+
+func notifyIncidentChanged() {
+	if incidentChangedHook != nil {
+		incidentChangedHook()
+	}
+}
+
 type Notification struct {
 	Title   string
 	Message string
 }
 
 type ExternalTransition struct {
+	IncidentID uint
 	Changed    bool
 	Suppressed bool
+}
+
+type IncidentSummary struct {
+	Open           int64            `json:"open"`
+	Critical       int64            `json:"critical"`
+	Warning        int64            `json:"warning"`
+	Info           int64            `json:"info"`
+	BySource       map[string]int64 `json:"by_source,omitempty"`
+	LastResolvedAt models.LocalTime `json:"last_resolved_at"`
 }
 
 func ListChecks() ([]models.SyntheticCheck, error) {
@@ -43,6 +67,7 @@ func GetCheck(id uint) (models.SyntheticCheck, error) {
 
 func CreateCheck(check *models.SyntheticCheck) error {
 	notificationEnabled := check.NotificationEnabled
+	recoveryNotificationEnabled := check.RecoveryNotificationEnabled
 	return getDB().Transaction(func(tx *gorm.DB) error {
 		if err := tx.Create(check).Error; err != nil {
 			return err
@@ -56,6 +81,13 @@ func CreateCheck(check *models.SyntheticCheck) error {
 			}
 			check.NotificationEnabled = false
 		}
+		if !recoveryNotificationEnabled {
+			if err := tx.Model(&models.SyntheticCheck{}).Where("id = ?", check.Id).
+				Update("recovery_notification_enabled", false).Error; err != nil {
+				return err
+			}
+			check.RecoveryNotificationEnabled = false
+		}
 		return nil
 	})
 }
@@ -68,7 +100,8 @@ func UpdateCheck(check *models.SyntheticCheck) error {
 		"interval_seconds": check.IntervalSeconds, "timeout_seconds": check.TimeoutSeconds,
 		"failure_threshold": check.FailureThreshold, "recovery_threshold": check.RecoveryThreshold,
 		"cooldown_seconds": check.CooldownSeconds, "notification_enabled": check.NotificationEnabled,
-		"enabled": check.Enabled,
+		"recovery_notification_enabled": check.RecoveryNotificationEnabled,
+		"enabled":                       check.Enabled,
 	})
 	if result.Error != nil {
 		return result.Error
@@ -119,23 +152,129 @@ func ListIncidents(status string, limit int) ([]models.Incident, error) {
 	return incidents, err
 }
 
-func SetIncidentStatus(id uint, status string, now time.Time) error {
-	updates := map[string]any{"status": status}
-	if status == "acknowledged" {
-		updates["acknowledged_at"] = models.FromTime(now)
+func GetIncident(id uint) (models.Incident, error) {
+	var incident models.Incident
+	err := getDB().First(&incident, id).Error
+	return incident, err
+}
+
+func ListIncidentEvents(id uint) ([]models.IncidentEvent, error) {
+	var events []models.IncidentEvent
+	err := getDB().Where("incident_id = ?", id).Order("created_at ASC").Order("id ASC").Find(&events).Error
+	return events, err
+}
+
+func GetIncidentSummary(includeSuppressed bool) (IncidentSummary, error) {
+	summary := IncidentSummary{BySource: map[string]int64{}}
+	query := getDB().Model(&models.Incident{}).Where("status = ?", "open")
+	if !includeSuppressed {
+		query = query.Where("suppressed = ?", false)
 	}
-	if status == "resolved" {
-		updates["resolved_at"] = models.FromTime(now)
+	var rows []struct {
+		Severity   string
+		SourceType string
+		Count      int64
 	}
-	result := getDB().Model(&models.Incident{}).
-		Where("id = ? AND status != ?", id, "resolved").Updates(updates)
-	if result.Error != nil {
-		return result.Error
+	if err := query.Select("severity, source_type, COUNT(*) AS count").Group("severity, source_type").Scan(&rows).Error; err != nil {
+		return summary, err
 	}
-	if result.RowsAffected == 0 {
-		return gorm.ErrRecordNotFound
+	for _, row := range rows {
+		summary.Open += row.Count
+		summary.BySource[row.SourceType] += row.Count
+		switch row.Severity {
+		case "critical":
+			summary.Critical += row.Count
+		case "info":
+			summary.Info += row.Count
+		default:
+			summary.Warning += row.Count
+		}
 	}
-	return nil
+	var last models.Incident
+	if err := getDB().Where("status = ?", "resolved").Order("resolved_at DESC").First(&last).Error; err == nil {
+		summary.LastResolvedAt = last.ResolvedAt
+	} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+		return summary, err
+	}
+	return summary, nil
+}
+
+func AcknowledgeIncident(id uint, actorUUID string, now time.Time) error {
+	err := getDB().Transaction(func(tx *gorm.DB) error {
+		var incident models.Incident
+		if err := tx.Where("id = ? AND status = ?", id, "open").First(&incident).Error; err != nil {
+			return err
+		}
+		if !incident.AcknowledgedAt.ToTime().IsZero() {
+			return nil
+		}
+		incident.AcknowledgedAt = models.FromTime(now)
+		incident.AcknowledgedBy = actorUUID
+		if err := tx.Save(&incident).Error; err != nil {
+			return err
+		}
+		return addIncidentEvent(tx, incident.Id, "acknowledged", actorUUID, "Incident acknowledged", now)
+	})
+	if err == nil {
+		notifyIncidentChanged()
+	}
+	return err
+}
+
+func MuteIncident(id uint, actorUUID, mode string, until time.Time, now time.Time) error {
+	if mode != "until_recovery" && mode != "until_time" {
+		return fmt.Errorf("invalid mute mode")
+	}
+	if mode == "until_time" && !until.After(now) {
+		return fmt.Errorf("mute end must be in the future")
+	}
+	err := getDB().Transaction(func(tx *gorm.DB) error {
+		var incident models.Incident
+		if err := tx.Where("id = ? AND status = ?", id, "open").First(&incident).Error; err != nil {
+			return err
+		}
+		incident.MutedAt = models.FromTime(now)
+		incident.MutedBy = actorUUID
+		incident.MuteMode = mode
+		if mode == "until_time" {
+			incident.MutedUntil = models.FromTime(until)
+		} else {
+			incident.MutedUntil = models.LocalTime{}
+		}
+		if err := tx.Save(&incident).Error; err != nil {
+			return err
+		}
+		message := "Notifications muted until recovery"
+		if mode == "until_time" {
+			message = "Notifications muted until " + until.Format(time.RFC3339)
+		}
+		return addIncidentEvent(tx, incident.Id, "muted", actorUUID, message, now)
+	})
+	if err == nil {
+		notifyIncidentChanged()
+	}
+	return err
+}
+
+func UnmuteIncident(id uint, actorUUID string, now time.Time) error {
+	err := getDB().Transaction(func(tx *gorm.DB) error {
+		var incident models.Incident
+		if err := tx.Where("id = ? AND status = ?", id, "open").First(&incident).Error; err != nil {
+			return err
+		}
+		incident.MutedAt = models.LocalTime{}
+		incident.MutedUntil = models.LocalTime{}
+		incident.MutedBy = ""
+		incident.MuteMode = ""
+		if err := tx.Save(&incident).Error; err != nil {
+			return err
+		}
+		return addIncidentEvent(tx, incident.Id, "unmuted", actorUUID, "Notifications resumed", now)
+	})
+	if err == nil {
+		notifyIncidentChanged()
+	}
+	return err
 }
 
 // RecordExternalIncident lets existing offline/load alert sources participate
@@ -147,50 +286,99 @@ func RecordExternalIncident(fingerprint, sourceType, sourceID, nodeUUID, title, 
 		if err != nil {
 			return err
 		}
-		transition.Suppressed = maintenance
 		var incident models.Incident
-		err = tx.Where("fingerprint = ?", fingerprint).First(&incident).Error
+		err = tx.Where("fingerprint = ? AND status = ?", fingerprint, "open").First(&incident).Error
 		missing := errors.Is(err, gorm.ErrRecordNotFound)
 		if err != nil && !missing {
 			return err
 		}
 		if !active {
-			if missing || incident.Status == "resolved" {
+			if missing {
 				return nil
 			}
+			transition.IncidentID = incident.Id
+			transition.Suppressed = maintenance || incidentMuted(incident, now)
 			incident.Status = "resolved"
 			incident.ResolvedAt = models.FromTime(now)
 			incident.LastSeenAt = models.FromTime(now)
 			incident.Message = message
+			incident.MutedAt = models.LocalTime{}
+			incident.MutedUntil = models.LocalTime{}
+			incident.MutedBy = ""
+			incident.MuteMode = ""
 			transition.Changed = true
-			return tx.Save(&incident).Error
-		}
-		if maintenance {
-			return nil
+			if err := tx.Save(&incident).Error; err != nil {
+				return err
+			}
+			return addIncidentEvent(tx, incident.Id, "resolved", "", message, now)
 		}
 		if missing {
 			incident = models.Incident{Fingerprint: fingerprint, SourceType: sourceType, SourceID: sourceID,
-				NodeUUID: nodeUUID, Title: title, Message: message, Severity: severity, Status: "open",
+				RuleID: sourceID, ResourceType: "node", ResourceID: nodeUUID, NodeUUID: nodeUUID,
+				Title: title, Message: message, Severity: severity, Status: "open", Suppressed: maintenance,
 				FirstSeenAt: models.FromTime(now), LastSeenAt: models.FromTime(now), OccurrenceCount: 1}
 			transition.Changed = true
-			return tx.Create(&incident).Error
+			if err := tx.Create(&incident).Error; err != nil {
+				return err
+			}
+			transition.IncidentID = incident.Id
+			transition.Suppressed = maintenance
+			return addIncidentEvent(tx, incident.Id, "opened", "", message, now)
 		}
+		transition.IncidentID = incident.Id
+		transition.Suppressed = maintenance || incidentMuted(incident, now)
 		incident.Title = title
 		incident.Message = message
 		incident.LastSeenAt = models.FromTime(now)
-		if incident.Status == "resolved" {
-			incident.Status = "open"
-			incident.FirstSeenAt = models.FromTime(now)
-			incident.ResolvedAt = models.LocalTime{}
-			incident.AcknowledgedAt = models.LocalTime{}
-			incident.OccurrenceCount = 1
-		} else {
-			incident.OccurrenceCount++
-		}
+		incident.OccurrenceCount++
+		incident.Suppressed = maintenance
 		transition.Changed = true
 		return tx.Save(&incident).Error
 	})
+	if err == nil && transition.Changed {
+		notifyIncidentChanged()
+	}
 	return transition, err
+}
+
+// RecordIncidentNotification records delivery only after the external message
+// sender has confirmed success. This keeps counts and timelines honest when a
+// provider is unavailable.
+func RecordIncidentNotification(id uint, message string, now time.Time) error {
+	err := getDB().Transaction(func(tx *gorm.DB) error {
+		var incident models.Incident
+		if err := tx.First(&incident, id).Error; err != nil {
+			return err
+		}
+		incident.NotificationCount++
+		incident.NotificationSent = true
+		incident.LastNotifiedAt = models.FromTime(now)
+		if err := tx.Save(&incident).Error; err != nil {
+			return err
+		}
+		return addIncidentEvent(tx, incident.Id, "notification_sent", "", message, now)
+	})
+	if err == nil {
+		notifyIncidentChanged()
+	}
+	return err
+}
+
+// RecordPingResult turns a server-side ping sample into a network-quality
+// incident. A value below zero is the agent's loss/failure sentinel; any
+// non-negative value immediately resolves the active cycle.
+func RecordPingResult(taskID uint, nodeUUID string, value int, now time.Time) error {
+	fingerprint := fmt.Sprintf("network:%d:%s", taskID, nodeUUID)
+	active := value < 0
+	message := "Ping recovered"
+	if active {
+		message = "Ping failed or packet was lost"
+	} else {
+		message = fmt.Sprintf("Ping recovered at %d ms", value)
+	}
+	_, err := RecordExternalIncident(fingerprint, "network", strconv.FormatUint(uint64(taskID), 10), nodeUUID,
+		"Network quality degraded", message, "warning", active, now)
+	return err
 }
 
 func ListMaintenanceWindows() ([]models.MaintenanceWindow, error) {
@@ -270,23 +458,23 @@ func RecordResult(checkID uint, result models.SyntheticResult, now time.Time) (*
 		if result.Success {
 			check.ConsecutiveSuccesses++
 			check.ConsecutiveFailures = 0
-			if check.ConsecutiveSuccesses >= check.RecoveryThreshold {
-				n, err := resolveIncident(tx, check, maintenance, now)
-				if err != nil {
-					return err
-				}
-				notification = n
+			// Health follows the latest probe. RecoveryThreshold is retained for
+			// configuration compatibility but no longer delays the visible recovery.
+			n, err := resolveIncident(tx, check, maintenance, now)
+			if err != nil {
+				return err
 			}
+			notification = n
 		} else {
 			check.ConsecutiveFailures++
 			check.ConsecutiveSuccesses = 0
-			if check.ConsecutiveFailures >= check.FailureThreshold && !maintenance {
-				n, err := openIncident(tx, &check, result.Message, now)
-				if err != nil {
-					return err
-				}
-				notification = n
+			// The first failed probe opens an incident immediately. FailureThreshold
+			// controls notification delivery only.
+			n, err := openIncident(tx, &check, result.Message, maintenance, now)
+			if err != nil {
+				return err
 			}
+			notification = n
 		}
 		return tx.Model(&models.SyntheticCheck{}).Where("id = ?", checkID).Updates(map[string]any{
 			"last_checked_at": check.LastCheckedAt, "last_success": check.LastSuccess,
@@ -297,6 +485,9 @@ func RecordResult(checkID uint, result models.SyntheticResult, now time.Time) (*
 			"last_status":           result.Status,
 		}).Error
 	})
+	if err == nil {
+		notifyIncidentChanged()
+	}
 	return notification, err
 }
 
@@ -317,72 +508,158 @@ func maintenanceActive(tx *gorm.DB, checkID uint, nodeUUID string, now time.Time
 	return false, nil
 }
 
-func openIncident(tx *gorm.DB, check *models.SyntheticCheck, message string, now time.Time) (*Notification, error) {
+func openIncident(tx *gorm.DB, check *models.SyntheticCheck, message string, maintenance bool, now time.Time) (*Notification, error) {
 	fingerprint := fmt.Sprintf("synthetic:%d", check.Id)
 	var incident models.Incident
-	err := tx.Where("fingerprint = ?", fingerprint).First(&incident).Error
+	err := tx.Where("fingerprint = ? AND status = ?", fingerprint, "open").First(&incident).Error
 	isNew := errors.Is(err, gorm.ErrRecordNotFound)
 	if err != nil && !isNew {
 		return nil, err
 	}
 	if isNew {
+		// A new failure cycle supersedes any recovery notification that was
+		// waiting for additional successful probes from the previous cycle.
+		if err := tx.Model(&models.Incident{}).
+			Where("fingerprint = ? AND status = ? AND recovery_notification_pending = ?", fingerprint, "resolved", true).
+			Update("recovery_notification_pending", false).Error; err != nil {
+			return nil, err
+		}
 		incident = models.Incident{Fingerprint: fingerprint, SourceType: "synthetic", SourceID: strconv.FormatUint(uint64(check.Id), 10),
-			Title: check.Name + " unavailable", Message: message, Severity: "critical", Status: "open",
+			RuleID: strconv.FormatUint(uint64(check.Id), 10), ResourceType: syntheticResourceType(check), ResourceID: syntheticResourceID(check),
+			Title: check.Name + " unavailable", Message: message, Severity: syntheticSeverity(check), Status: "open", Suppressed: maintenance,
 			FirstSeenAt: models.FromTime(now), LastSeenAt: models.FromTime(now), OccurrenceCount: 1}
 		if err := tx.Create(&incident).Error; err != nil {
 			return nil, err
 		}
+		if err := addIncidentEvent(tx, incident.Id, "opened", "", message, now); err != nil {
+			return nil, err
+		}
 	} else {
-		reopened := incident.Status == "resolved"
 		incident.Title = check.Name + " unavailable"
 		incident.Message = message
 		incident.LastSeenAt = models.FromTime(now)
-		if reopened {
-			incident.Status = "open"
-			incident.FirstSeenAt = models.FromTime(now)
-			incident.ResolvedAt = models.LocalTime{}
-			incident.AcknowledgedAt = models.LocalTime{}
-			incident.OccurrenceCount = 1
-		} else {
-			incident.OccurrenceCount++
-		}
+		incident.OccurrenceCount++
+		incident.Suppressed = maintenance
 		if err := tx.Save(&incident).Error; err != nil {
 			return nil, err
 		}
-		isNew = reopened
 	}
 
+	if maintenance || incidentMuted(incident, now) || check.ConsecutiveFailures < check.FailureThreshold {
+		return nil, nil
+	}
 	cooldownElapsed := check.LastNotifiedAt.ToTime().IsZero() || now.Sub(check.LastNotifiedAt.ToTime()) >= time.Duration(check.CooldownSeconds)*time.Second
 	if !check.NotificationEnabled {
 		return nil, nil
 	}
-	if !isNew && !cooldownElapsed {
+	if incident.NotificationSent && !cooldownElapsed {
 		return nil, nil
 	}
 	check.LastNotifiedAt = models.FromTime(now)
+	incident.LastNotifiedAt = models.FromTime(now)
+	incident.NotificationCount++
+	incident.NotificationSent = true
+	if err := tx.Save(&incident).Error; err != nil {
+		return nil, err
+	}
+	if err := addIncidentEvent(tx, incident.Id, "notification_sent", "", message, now); err != nil {
+		return nil, err
+	}
 	return &Notification{Title: incident.Title, Message: message}, nil
 }
 
 func resolveIncident(tx *gorm.DB, check models.SyntheticCheck, maintenance bool, now time.Time) (*Notification, error) {
 	fingerprint := fmt.Sprintf("synthetic:%d", check.Id)
 	var incident models.Incident
-	if err := tx.Where("fingerprint = ? AND status IN ?", fingerprint, []string{"open", "acknowledged"}).First(&incident).Error; err != nil {
+	if err := tx.Where("fingerprint = ? AND status = ?", fingerprint, "open").First(&incident).Error; err != nil {
+		if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, err
+		}
+	} else {
+		recoveryEligible := !maintenance && !incidentMuted(incident, now) && check.NotificationEnabled &&
+			check.RecoveryNotificationEnabled && incident.NotificationSent
+		incident.Status = "resolved"
+		incident.ResolvedAt = models.FromTime(now)
+		incident.LastSeenAt = models.FromTime(now)
+		incident.Message = "Probe recovered"
+		incident.RecoveryNotificationPending = recoveryEligible
+		incident.MutedAt = models.LocalTime{}
+		incident.MutedUntil = models.LocalTime{}
+		incident.MutedBy = ""
+		incident.MuteMode = ""
+		if err := tx.Save(&incident).Error; err != nil {
+			return nil, err
+		}
+		if err := addIncidentEvent(tx, incident.Id, "resolved", "", "Probe recovered", now); err != nil {
+			return nil, err
+		}
+	}
+
+	// Visible health recovers on the first successful probe. The independently
+	// configured success threshold only delays the recovery notification.
+	if check.ConsecutiveSuccesses < check.RecoveryThreshold {
+		return nil, nil
+	}
+	if maintenance || !check.NotificationEnabled || !check.RecoveryNotificationEnabled {
+		return nil, tx.Model(&models.Incident{}).
+			Where("fingerprint = ? AND status = ? AND recovery_notification_pending = ?", fingerprint, "resolved", true).
+			Update("recovery_notification_pending", false).Error
+	}
+	if err := tx.Where("fingerprint = ? AND status = ? AND recovery_notification_pending = ?", fingerprint, "resolved", true).
+		Order("resolved_at DESC").First(&incident).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, nil
 		}
 		return nil, err
 	}
-	incident.Status = "resolved"
-	incident.ResolvedAt = models.FromTime(now)
-	incident.LastSeenAt = models.FromTime(now)
-	incident.Message = "Probe recovered"
+	incident.RecoveryNotificationPending = false
+	incident.RecoveryNotificationSent = true
+	incident.NotificationCount++
+	incident.LastNotifiedAt = models.FromTime(now)
 	if err := tx.Save(&incident).Error; err != nil {
 		return nil, err
 	}
-	if maintenance || !check.NotificationEnabled {
-		return nil, nil
+	if err := addIncidentEvent(tx, incident.Id, "notification_sent", "", "Recovery notification sent", now); err != nil {
+		return nil, err
 	}
-	return &Notification{Title: check.Name + " recovered", Message: "The probe has met its recovery threshold."}, nil
+	return &Notification{Title: check.Name + " recovered", Message: "The probe succeeded and the incident recovered."}, nil
+}
+
+func syntheticResourceType(check *models.SyntheticCheck) string {
+	if check.Type == "openai" {
+		return "model"
+	}
+	return "check"
+}
+
+func syntheticResourceID(check *models.SyntheticCheck) string {
+	if check.Type == "openai" {
+		return fmt.Sprintf("%d:%s", check.OpenAIRelayID, check.Model)
+	}
+	return strconv.FormatUint(uint64(check.Id), 10)
+}
+
+func syntheticSeverity(check *models.SyntheticCheck) string {
+	if check.Type == "openai" {
+		return "critical"
+	}
+	return "critical"
+}
+
+func incidentMuted(incident models.Incident, now time.Time) bool {
+	switch incident.MuteMode {
+	case "until_recovery":
+		return true
+	case "until_time":
+		return incident.MutedUntil.ToTime().After(now)
+	default:
+		return false
+	}
+}
+
+func addIncidentEvent(tx *gorm.DB, incidentID uint, eventType, actorUUID, message string, now time.Time) error {
+	return tx.Create(&models.IncidentEvent{IncidentID: incidentID, Type: eventType, ActorUUID: actorUUID,
+		Message: message, CreatedAt: models.FromTime(now)}).Error
 }
 
 func contains(values []string, wanted string) bool {
