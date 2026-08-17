@@ -43,13 +43,22 @@ func TestLimiterEnforcesConnectionAndUsageDimensions(t *testing.T) {
 		t.Fatal("expected global connection quota")
 	}
 
-	if !first.AllowMessage() || !first.AllowMessage() || first.AllowMessage() {
-		t.Fatal("expected per-connection message quota after two messages")
+	if !first.AllowMessage() {
+		t.Fatal("expected first per-connection message token")
+	}
+	if !first.AllowMessage() {
+		t.Fatal("expected second per-connection message token")
+	}
+	if first.AllowMessage() {
+		t.Fatal("expected per-connection message quota to stop after two messages")
 	}
 	if !first.AllowResponseBytes(6) || first.AllowResponseBytes(5) {
 		t.Fatal("expected per-connection response byte quota")
 	}
-	if !first.AllowCost(2) || first.AllowCost(2) {
+	if !first.AllowCost(2) {
+		t.Fatal("expected first cost allocation")
+	}
+	if first.AllowCost(2) {
 		t.Fatal("expected per-connection cost quota")
 	}
 	if !second.AllowMessage() || !second.AllowResponseBytes(10) || !second.AllowCost(3) {
@@ -198,8 +207,14 @@ func TestLimiterRefillsTokensContinuously(t *testing.T) {
 	}
 	defer lease.Release()
 
-	if !lease.AllowMessage() || !lease.AllowMessage() || lease.AllowMessage() {
-		t.Fatal("expected initial message capacity of two")
+	if !lease.AllowMessage() {
+		t.Fatal("expected first message token")
+	}
+	if !lease.AllowMessage() {
+		t.Fatal("expected second message token")
+	}
+	if lease.AllowMessage() {
+		t.Fatal("expected initial message capacity to stop at two")
 	}
 	now = now.Add(30 * time.Second)
 	if !lease.AllowMessage() {
