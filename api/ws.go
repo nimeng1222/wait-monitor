@@ -1,6 +1,7 @@
 package api
 
 import (
+	"encoding/json"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -15,6 +16,7 @@ import (
 	dbclients "github.com/wait/wait/database/clients"
 	"github.com/wait/wait/utils/connectionregistry"
 	logutil "github.com/wait/wait/utils/log"
+	"github.com/wait/wait/utils/streamlimit"
 	"github.com/wait/wait/ws"
 )
 
@@ -38,48 +40,21 @@ var (
 	hiddenClientMapCache          map[string]bool
 	hiddenClientMapCacheExpiresAt time.Time
 
-	publicClientsWSQuota = newWSAdmissionQuota(128, 8)
+	publicClientsWSQuota = streamlimit.New(streamlimit.Limits{
+		Window:                        time.Minute,
+		MaxConnectionsGlobal:          128,
+		MaxConnectionsPerKey:          8,
+		MaxMessagesPerConnection:      120,
+		MaxMessagesPerKey:             480,
+		MaxMessagesGlobal:             8192,
+		MaxResponseBytesPerConnection: 32 << 20,
+		MaxResponseBytesPerKey:        128 << 20,
+		MaxResponseBytesGlobal:        1 << 30,
+		MaxCostPerConnection:          600,
+		MaxCostPerKey:                 2400,
+		MaxCostGlobal:                 40_000,
+	})
 )
-
-type wsAdmissionQuota struct {
-	mu       sync.Mutex
-	global   int
-	perIP    map[string]int
-	maxTotal int
-	maxPerIP int
-}
-
-func newWSAdmissionQuota(maxTotal, maxPerIP int) *wsAdmissionQuota {
-	return &wsAdmissionQuota{
-		perIP:    make(map[string]int),
-		maxTotal: maxTotal,
-		maxPerIP: maxPerIP,
-	}
-}
-
-func (q *wsAdmissionQuota) acquire(ip string) (func(), bool) {
-	q.mu.Lock()
-	if q.global >= q.maxTotal || q.perIP[ip] >= q.maxPerIP {
-		q.mu.Unlock()
-		return func() {}, false
-	}
-	q.global++
-	q.perIP[ip]++
-	q.mu.Unlock()
-
-	var once sync.Once
-	return func() {
-		once.Do(func() {
-			q.mu.Lock()
-			q.global--
-			q.perIP[ip]--
-			if q.perIP[ip] == 0 {
-				delete(q.perIP, ip)
-			}
-			q.mu.Unlock()
-		})
-	}, true
-}
 
 func cloneHiddenClientMap(input map[string]bool) map[string]bool {
 	if len(input) == 0 {
@@ -128,6 +103,9 @@ func sanitizeClientReport(report *common.Report) common.Report {
 		if report.GPU.DetailedInfo != nil {
 			gpuCopy.DetailedInfo = append([]common.GPUDeviceInfo(nil), report.GPU.DetailedInfo...)
 		}
+		if report.GPU.Models != nil {
+			gpuCopy.Models = append([]string(nil), report.GPU.Models...)
+		}
 		sanitized.GPU = &gpuCopy
 	}
 
@@ -136,18 +114,45 @@ func sanitizeClientReport(report *common.Report) common.Report {
 	return sanitized
 }
 
+func parsePublicClientsWSRequest(message string) (uuid string, cost int64, ok bool) {
+	if message == "get" {
+		return "", 10, true
+	}
+	if !strings.HasPrefix(message, "get ") {
+		return "", 0, false
+	}
+	uuid = strings.TrimSpace(strings.TrimPrefix(message, "get "))
+	if uuid == "" {
+		return "", 0, false
+	}
+	return uuid, 1, true
+}
+
+func writePublicClientsWSJSON(conn *websocket.Conn, quotaLease *streamlimit.Lease, remoteIP string, payload any) bool {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		logutil.Error("WS", "failed to encode client snapshot", slog.String("error", err.Error()))
+		return false
+	}
+	if !quotaLease.AllowResponseBytes(int64(len(raw))) {
+		closePublicClientsWSForQuota(conn, remoteIP, "response-bytes")
+		return false
+	}
+	return conn.WriteMessage(websocket.TextMessage, raw) == nil
+}
+
 func GetClients(c *gin.Context) {
 	// 升级到ws
 	if !websocket.IsWebSocketUpgrade(c.Request) {
 		RespondError(c, http.StatusBadRequest, "Require WebSocket upgrade")
 		return
 	}
-	releaseQuota, admitted := publicClientsWSQuota.acquire(c.ClientIP())
+	quotaLease, admitted := publicClientsWSQuota.Acquire(c.ClientIP())
 	if !admitted {
 		RespondError(c, http.StatusTooManyRequests, "Too many WebSocket connections")
 		return
 	}
-	defer releaseQuota()
+	defer quotaLease.Release()
 
 	hiddenMap := map[string]bool{}
 	isAdmin := GetRole(c) == RoleAdmin
@@ -209,6 +214,10 @@ func GetClients(c *gin.Context) {
 			//log.Println("Error reading message:", err)
 			return
 		}
+		if !quotaLease.AllowMessage() {
+			closePublicClientsWSForQuota(conn, c.ClientIP(), "message-rate")
+			return
+		}
 		// Extend the read deadline after a successful read, giving the client
 		// time to process the response and send the next request.
 		conn.SetReadDeadline(time.Now().Add(wsReadDeadline))
@@ -216,6 +225,18 @@ func GetClients(c *gin.Context) {
 		// 下方任一 WriteJSON 超时返回错误，从而 return 关闭连接、回收 goroutine。
 		conn.SetWriteDeadline(time.Now().Add(wsWriteDeadline))
 		message := string(data)
+		uuID, cost, valid := parsePublicClientsWSRequest(message)
+		if !valid {
+			if !writePublicClientsWSJSON(conn, quotaLease, c.ClientIP(), gin.H{"status": "error", "message": "Invalid message"}) {
+				return
+			}
+			continue
+		}
+		if !quotaLease.AllowCost(cost) {
+			closePublicClientsWSForQuota(conn, c.ClientIP(), "snapshot-cost")
+			return
+		}
+
 		currentHiddenMap := hiddenMap
 		if !isAdmin {
 			currentHiddenMap, err = getHiddenClientUUIDMapCached()
@@ -224,20 +245,10 @@ func GetClients(c *gin.Context) {
 				logutil.Error("WS", "failed to retrieve hidden client information",
 					slog.String("error", err.Error()),
 				)
-				conn.WriteJSON(gin.H{"status": "error", "message": "Failed to retrieve hidden client information"})
+				_ = writePublicClientsWSJSON(conn, quotaLease, c.ClientIP(), gin.H{"status": "error", "message": "Failed to retrieve hidden client information"})
 				return
 			}
 			hiddenMap = currentHiddenMap
-		}
-
-		uuID := ""
-		if message != "get" { // 非请求全部内容
-			if strings.HasPrefix(message, "get ") {
-				uuID = strings.TrimSpace(strings.TrimPrefix(message, "get "))
-			} else {
-				conn.WriteJSON(gin.H{"status": "error", "message": "Invalid message"})
-				continue
-			}
 		}
 
 		// 在线客户端uuid列表（WebSocket 与非 WebSocket）
@@ -275,9 +286,18 @@ func GetClients(c *gin.Context) {
 			}
 		}
 
-		err = conn.WriteJSON(gin.H{"status": "success", "data": resp})
-		if err != nil {
+		if !writePublicClientsWSJSON(conn, quotaLease, c.ClientIP(), gin.H{"status": "success", "data": resp}) {
 			return
 		}
 	}
+}
+
+func closePublicClientsWSForQuota(conn *websocket.Conn, remoteIP, dimension string) {
+	logutil.Warn("WS", "public clients websocket quota exceeded",
+		slog.String("remote_ip", remoteIP),
+		slog.String("dimension", dimension),
+	)
+	_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
+	_ = conn.WriteJSON(gin.H{"status": "error", "message": "WebSocket quota exceeded"})
+	_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseTryAgainLater, "websocket quota exceeded"), time.Now().Add(time.Second))
 }

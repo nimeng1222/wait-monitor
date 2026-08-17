@@ -111,8 +111,29 @@ func TestRecordResultDeduplicatesAndRecoversIncident(t *testing.T) {
 	if notification, err := RecordResult(check.Id, failure, now); err != nil || notification != nil {
 		t.Fatalf("first failure notification=%v err=%v", notification, err)
 	}
-	if notification, err := RecordResult(check.Id, failure, now.Add(time.Second)); err != nil || notification == nil {
-		t.Fatalf("threshold failure notification=%v err=%v", notification, err)
+	alert, err := RecordResult(check.Id, failure, now.Add(time.Second))
+	if err != nil || alert == nil {
+		t.Fatalf("threshold failure notification=%v err=%v", alert, err)
+	}
+	var beforeDelivery models.Incident
+	if err := db.Where("fingerprint = ?", "synthetic:1").First(&beforeDelivery).Error; err != nil {
+		t.Fatal(err)
+	}
+	if beforeDelivery.NotificationSent || beforeDelivery.NotificationCount != 0 || !beforeDelivery.LastNotifiedAt.ToTime().IsZero() {
+		t.Fatalf("delivery was recorded before sender success: %#v", beforeDelivery)
+	}
+	var beforeDeliveryCheck models.SyntheticCheck
+	if err := db.First(&beforeDeliveryCheck, check.Id).Error; err != nil {
+		t.Fatal(err)
+	}
+	if !beforeDeliveryCheck.LastNotifiedAt.ToTime().IsZero() {
+		t.Fatalf("check cooldown started before sender success: %#v", beforeDeliveryCheck)
+	}
+	if err := ConfirmSyntheticNotification(*alert, now.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if err := ConfirmSyntheticNotification(*alert, now.Add(time.Second)); err != nil {
+		t.Fatalf("idempotent alert confirmation failed: %v", err)
 	}
 	if notification, err := RecordResult(check.Id, failure, now.Add(2*time.Second)); err != nil || notification != nil {
 		t.Fatalf("cooldown failure notification=%v err=%v", notification, err)
@@ -136,14 +157,75 @@ func TestRecordResultDeduplicatesAndRecoversIncident(t *testing.T) {
 	if incident.Status != "resolved" || incident.ResolvedAt.ToTime().IsZero() || !incident.RecoveryNotificationPending {
 		t.Fatalf("incident was not resolved: %#v", incident)
 	}
-	if notification, err := RecordResult(check.Id, success, now.Add(4*time.Second)); err != nil || notification == nil {
-		t.Fatalf("threshold recovery notification=%v err=%v", notification, err)
+	recovery, err := RecordResult(check.Id, success, now.Add(4*time.Second))
+	if err != nil || recovery == nil {
+		t.Fatalf("threshold recovery notification=%v err=%v", recovery, err)
+	}
+	if err := db.First(&incident, incident.Id).Error; err != nil {
+		t.Fatal(err)
+	}
+	if !incident.RecoveryNotificationPending || incident.RecoveryNotificationSent || incident.NotificationCount != 1 {
+		t.Fatalf("recovery was recorded before sender success: %#v", incident)
+	}
+	if err := ConfirmSyntheticNotification(*recovery, now.Add(4*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if err := ConfirmSyntheticNotification(*recovery, now.Add(4*time.Second)); err != nil {
+		t.Fatalf("idempotent recovery confirmation failed: %v", err)
 	}
 	if err := db.First(&incident, incident.Id).Error; err != nil {
 		t.Fatal(err)
 	}
 	if incident.RecoveryNotificationPending || !incident.RecoveryNotificationSent || incident.NotificationCount != 2 {
 		t.Fatalf("recovery notification state=%#v", incident)
+	}
+	var notificationEvents int64
+	if err := db.Model(&models.IncidentEvent{}).
+		Where("incident_id = ? AND type = ?", incident.Id, "notification_sent").Count(&notificationEvents).Error; err != nil {
+		t.Fatal(err)
+	}
+	if notificationEvents != 2 {
+		t.Fatalf("notification event count=%d, want 2", notificationEvents)
+	}
+}
+
+func TestConfirmSyntheticAlertAfterRecoveryQueuesRecoveryNotification(t *testing.T) {
+	db := setupMonitoringTestDB(t)
+	check := testCheck()
+	check.FailureThreshold = 1
+	check.RecoveryThreshold = 1
+	check.RecoveryNotificationEnabled = true
+	if err := db.Create(&check).Error; err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	alert, err := RecordResult(check.Id, models.SyntheticResult{Success: false, Message: "timeout"}, now)
+	if err != nil || alert == nil {
+		t.Fatalf("alert=%v err=%v", alert, err)
+	}
+	if notification, err := RecordResult(check.Id, models.SyntheticResult{Success: true, Message: "ok"}, now.Add(time.Second)); err != nil || notification != nil {
+		t.Fatalf("recovery before alert delivery=%v err=%v", notification, err)
+	}
+
+	var incident models.Incident
+	if err := db.First(&incident, alert.IncidentID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if incident.Status != "resolved" || incident.RecoveryNotificationPending {
+		t.Fatalf("pre-confirm recovery state=%#v", incident)
+	}
+	if err := ConfirmSyntheticNotification(*alert, now.Add(2*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.First(&incident, alert.IncidentID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if !incident.RecoveryNotificationPending || !incident.NotificationSent {
+		t.Fatalf("late alert did not queue recovery: %#v", incident)
+	}
+	recovery, err := RecordResult(check.Id, models.SyntheticResult{Success: true, Message: "ok"}, now.Add(3*time.Second))
+	if err != nil || recovery == nil || recovery.Kind != NotificationKindRecovery {
+		t.Fatalf("recovery=%#v err=%v", recovery, err)
 	}
 }
 
@@ -156,8 +238,12 @@ func TestRecordResultMuteUntilRecoverySuppressesRecoveryNotification(t *testing.
 		t.Fatal(err)
 	}
 	now := time.Now().UTC().Truncate(time.Second)
-	if notification, err := RecordResult(check.Id, models.SyntheticResult{Success: false, Message: "timeout"}, now); err != nil || notification == nil {
-		t.Fatalf("failure notification=%v err=%v", notification, err)
+	alert, err := RecordResult(check.Id, models.SyntheticResult{Success: false, Message: "timeout"}, now)
+	if err != nil || alert == nil {
+		t.Fatalf("failure notification=%v err=%v", alert, err)
+	}
+	if err := ConfirmSyntheticNotification(*alert, now); err != nil {
+		t.Fatal(err)
 	}
 	var incident models.Incident
 	if err := db.Where("fingerprint = ? AND status = ?", "synthetic:1", "open").First(&incident).Error; err != nil {

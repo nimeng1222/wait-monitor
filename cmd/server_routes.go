@@ -33,7 +33,7 @@ var publicReadLimiter = ratelimit.New(
 // Extracted from server.go to reduce startup complexity.
 func RegisterRoutes(r *gin.Engine) {
 	// Public routes
-	r.POST("/api/login", public_api.Login)
+	r.POST("/api/login", api.LimitRequestBody(1<<20), public_api.Login)
 	r.GET("/api/me", public_api.GetMe)
 	r.GET("/api/clients", api.GetClients)
 	r.GET("/api/nodes", publicReadLimiter.Middleware(), public_api.GetNodesInformation)
@@ -46,8 +46,8 @@ func RegisterRoutes(r *gin.Engine) {
 	// OAuth 登录的第二因素（review-2026-07-26 P1-3）。回调只会把用户置为
 	// "待验证"，会话要等这里校验通过才签发。
 	r.GET("/api/oauth/2fa", publicReadLimiter.Middleware(), public_api.OAuth2FAStatus)
-	r.POST("/api/oauth/2fa", publicReadLimiter.Middleware(), public_api.OAuth2FAVerify)
-	r.POST("/api/oauth/2fa/cancel", publicReadLimiter.Middleware(), public_api.OAuth2FACancel)
+	r.POST("/api/oauth/2fa", publicReadLimiter.Middleware(), api.LimitRequestBody(1<<20), public_api.OAuth2FAVerify)
+	r.POST("/api/oauth/2fa/cancel", publicReadLimiter.Middleware(), api.LimitRequestBody(1<<20), public_api.OAuth2FACancel)
 	r.POST("/api/logout", api.RequireCSRF(), public_api.Logout)
 	r.GET("/api/version", public_api.GetVersion)
 	r.GET("/api/recent/:uuid", publicReadLimiter.Middleware(), public_api.GetClientRecentRecords)
@@ -57,22 +57,22 @@ func RegisterRoutes(r *gin.Engine) {
 	r.GET("/api/records/ping/batch", publicReadLimiter.Middleware(), public_api.GetPingRecordsBatch)
 	r.GET("/api/task/ping", publicReadLimiter.Middleware(), public_api.GetPublicPingTasks)
 	r.GET("/api/rpc2", publicReadLimiter.Middleware(), jsonRpc.OnRpcRequest)
-	r.POST("/api/rpc2", publicReadLimiter.Middleware(), jsonRpc.OnRpcRequest)
+	r.POST("/api/rpc2", publicReadLimiter.Middleware(), api.LimitRequestBody(1<<20), jsonRpc.OnRpcRequest)
 	// MJPEG 是全部公开路由里最贵的一个（未认证、无限流式响应、2s 一帧 1280px JPEG），
 	// 上一轮给 6 个公开读接口挂限流时漏掉了它。review-2026-07-26 P0-2
 	r.GET("/api/mjpeg_live", publicReadLimiter.Middleware(), public_api.MjpegLiveHandler)
 
 	// Agent routes
-	r.POST("/api/clients/register", client.RegisterClient)
+	r.POST("/api/clients/register", api.LimitRequestBody(1<<20), client.RegisterClient)
 	tokenAuthrized := r.Group("/api/clients", api.RequireRole(api.RoleAdmin, api.RoleClient))
 	{
 		tokenAuthrized.GET("/report", client.WebSocketReport)
-		tokenAuthrized.POST("/uploadBasicInfo", client.UploadBasicInfo)
-		tokenAuthrized.POST("/report", client.UploadReport)
+		tokenAuthrized.POST("/uploadBasicInfo", api.LimitRequestBody(1<<20), client.UploadBasicInfo)
+		tokenAuthrized.POST("/report", api.LimitRequestBody(1<<20), client.UploadReport)
 		tokenAuthrized.GET("/terminal", terminal.EstablishConnection)
-		tokenAuthrized.POST("/task/result", client.TaskResult)
+		tokenAuthrized.POST("/task/result", api.LimitRequestBody(1<<20), client.TaskResult)
 		tokenAuthrized.GET("/ping/tasks", client.GetPingTasks)
-		tokenAuthrized.POST("/ping/result", client.UploadPingResult)
+		tokenAuthrized.POST("/ping/result", api.LimitRequestBody(1<<20), client.UploadPingResult)
 	}
 
 	// Admin routes
@@ -81,7 +81,7 @@ func RegisterRoutes(r *gin.Engine) {
 	{
 		adminAuthrized.GET("/download/backup", admin.DownloadBackup)
 		adminAuthrized.GET("/download/export", admin.DownloadSanitizedExport)
-		adminAuthrized.POST("/upload/backup", admin.UploadBackup)
+		adminAuthrized.POST("/upload/backup", api.LimitRequestBodyWithDeadline(500<<20, 5*time.Minute), admin.UploadBackup)
 
 		// test
 		testGroup := adminJSON.Group("/test")
@@ -97,7 +97,7 @@ func RegisterRoutes(r *gin.Engine) {
 			updateGroup.POST("/user", update.UpdateUser)
 			updateGroup.POST("/favicon", update.DeleteFavicon)
 		}
-		adminAuthrized.PUT("/update/favicon", update.UploadFavicon)
+		adminAuthrized.PUT("/update/favicon", api.LimitRequestBodyWithDeadline(5<<20, time.Minute), update.UploadFavicon)
 
 		// tasks
 		taskGroup := adminJSON.Group("/task")
@@ -115,6 +115,8 @@ func RegisterRoutes(r *gin.Engine) {
 		{
 			settingsGroup.GET("/", admin.GetSettings)
 			settingsGroup.POST("/", admin.EditSettings)
+			settingsGroup.POST("/share-token", admin.CreateShareToken)
+			settingsGroup.DELETE("/share-token", admin.RevokeShareToken)
 			settingsGroup.POST("/oidc", admin.SetOidcProvider)
 			settingsGroup.GET("/oidc", admin.GetOidcProvider)
 			settingsGroup.POST("/message-sender", admin.SetMessageSenderProvider)
@@ -130,8 +132,8 @@ func RegisterRoutes(r *gin.Engine) {
 			themeGroup.POST("/update", admin.UpdateTheme)
 			themeGroup.POST("/settings", admin.UpdateThemeSettings)
 		}
-		adminAuthrized.PUT("/theme/upload", admin.UploadTheme)
-		adminAuthrized.POST("/theme/import", admin.ImportTheme)
+		adminAuthrized.PUT("/theme/upload", api.LimitRequestBodyWithDeadline(100<<20, 2*time.Minute), admin.UploadTheme)
+		adminAuthrized.POST("/theme/import", api.LimitRequestBody(1<<20), admin.ImportTheme)
 
 		// clients
 		clientGroup := adminJSON.Group("/client")

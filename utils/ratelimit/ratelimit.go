@@ -37,22 +37,22 @@ type ipRateState struct {
 	windowStart time.Time
 	hits        int
 	// 退避锁定（超阈值后激活）
-	overage     int
-	lastHit     time.Time
-	lockUntil   time.Time
+	overage   int
+	lastHit   time.Time
+	lockUntil time.Time
 }
 
 // Limiter 是一个可配置的 IP 限流器。
 type Limiter struct {
-	mu                sync.Mutex
-	states            map[string]*ipRateState
-	now               func() time.Time
-	stateTTL          time.Duration
-	baseDelay         time.Duration
-	maxDelay          time.Duration
-	failureThreshold  int
-	maxBurst          int
-	window            time.Duration
+	mu               sync.Mutex
+	states           map[string]*ipRateState
+	now              func() time.Time
+	stateTTL         time.Duration
+	baseDelay        time.Duration
+	maxDelay         time.Duration
+	failureThreshold int
+	maxBurst         int
+	window           time.Duration
 }
 
 // Option 配置 Limiter。
@@ -169,6 +169,16 @@ func (l *Limiter) ResetForTests() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.states = map[string]*ipRateState{}
+}
+
+// Reset clears one caller's history after a successful credential exchange.
+func (l *Limiter) Reset(ip string) {
+	if ip == "" {
+		return
+	}
+	l.mu.Lock()
+	delete(l.states, ip)
+	l.mu.Unlock()
 }
 
 // Middleware 返回一个 gin 中间件，对每个 IP 限流。

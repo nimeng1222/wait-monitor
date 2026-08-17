@@ -1,7 +1,6 @@
 package public
 
 import (
-	"crypto/subtle"
 	"embed"
 	"html"
 	"io/fs"
@@ -12,12 +11,16 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/wait/wait/config"
+	"github.com/wait/wait/database/auditlog"
 	"github.com/wait/wait/utils"
+	"github.com/wait/wait/utils/ratelimit"
+	"github.com/wait/wait/utils/sharetoken"
 )
 
 //go:embed defaultTheme
@@ -39,10 +42,66 @@ const (
 	IndexFile = "index.html" // 相对于 DistDir
 )
 
+const retirementServiceWorker = `self.addEventListener("install", () => self.skipWaiting());
+self.addEventListener("activate", (event) => {
+  event.waitUntil(
+    self.registration.unregister().then(async () => {
+      const clients = await self.clients.matchAll({ type: "window" });
+      await Promise.all(clients.map((client) => client.navigate(client.url)));
+    }),
+  );
+});
+`
+
 var (
-	titleTagPattern        = regexp.MustCompile(`(?is)<title>.*?</title>`)
-	metaDescriptionPattern = regexp.MustCompile(`(?is)<meta\b[^>]*\bname=["']description["'][^>]*>`)
+	titleTagPattern         = regexp.MustCompile(`(?is)<title>.*?</title>`)
+	metaDescriptionPattern  = regexp.MustCompile(`(?is)<meta\b[^>]*\bname=["']description["'][^>]*>`)
+	tempShareAttemptLimiter = ratelimit.New(
+		ratelimit.WithMaxBurst(5),
+		ratelimit.WithWindow(time.Minute),
+	)
+	auditTempShareExchange = auditlog.Log
 )
+
+// exchangeTempShareToken converts a valid URL credential to an HttpOnly
+// cookie. The limiter budget is cleared only after a successful exchange, so
+// it tracks consecutive failures without penalizing ordinary page loads.
+// review-2026-08-16 P3-16
+func exchangeTempShareToken(c *gin.Context) bool {
+	tempKey := c.Query("temp_key")
+	if tempKey == "" {
+		return true
+	}
+
+	clientIP := c.ClientIP()
+	allowed, retryAfter := tempShareAttemptLimiter.Allow(clientIP)
+	if !allowed {
+		seconds := int((retryAfter + time.Second - 1) / time.Second)
+		if seconds < 1 {
+			seconds = 1
+		}
+		c.Header("Retry-After", strconv.Itoa(seconds))
+		auditTempShareExchange(clientIP, "", "temporary share token exchange rate limited", "auth")
+		c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{
+			"code":    http.StatusTooManyRequests,
+			"message": "Too many temporary share attempts, please retry later",
+		})
+		return false
+	}
+
+	expiresAt, expireErr := config.GetAs[int64](config.TemporyShareTokenExpireAtKey, 0)
+	storedToken, tokenErr := config.GetAs[string](config.TemporyShareTokenKey, "")
+	if expireErr != nil || tokenErr != nil || expiresAt <= time.Now().Unix() || !sharetoken.Matches(tempKey, storedToken) {
+		auditTempShareExchange(clientIP, "", "failed temporary share token exchange", "auth")
+		return true
+	}
+
+	expireSeconds := int(expiresAt - time.Now().Unix())
+	utils.SetCookieSameSite(c, "temp_key", tempKey, expireSeconds, "/", "", true, http.SameSiteLaxMode)
+	tempShareAttemptLimiter.Reset(clientIP)
+	auditTempShareExchange(clientIP, "", "accepted temporary share token", "auth")
+	return true
+}
 
 func replaceOrInjectTitle(htmlStr string, escapedTitle string) string {
 	titleTag := "<title>" + escapedTitle + "</title>"
@@ -217,6 +276,14 @@ func Static(r *gin.RouterGroup, noRoute func(handlers ...gin.HandlerFunc)) {
 
 	// ================= 路由定义 =================
 
+	// review-2026-08-16 P2-17: retire the legacy precache worker instead of
+	// serving index.html when an existing browser checks it for updates.
+	r.GET("/sw.js", func(c *gin.Context) {
+		c.Header("Cache-Control", "no-store, max-age=0")
+		c.Header("Service-Worker-Allowed", "/")
+		c.Data(http.StatusOK, "application/javascript; charset=utf-8", []byte(retirementServiceWorker))
+	})
+
 	// 1. Favicon 优先策略
 	r.GET("/favicon.ico", func(c *gin.Context) {
 		// 优先：./data/favicon.ico
@@ -260,34 +327,9 @@ func Static(r *gin.RouterGroup, noRoute func(handlers ...gin.HandlerFunc)) {
 			c.Status(http.StatusNotFound)
 			return
 		}
-		//
-		func() {
-			tempKey := c.Query("temp_key")
-			if tempKey == "" {
-				return
-			}
-
-			tempKeyExpireTime, err := config.GetAs[int64]("tempory_share_token_expire_at", 0)
-			if err != nil {
-				return
-			}
-			allowTempKey, err := config.GetAs[string]("tempory_share_token", "")
-			if err != nil {
-				return
-			}
-
-			if allowTempKey == "" || subtle.ConstantTimeCompare([]byte(tempKey), []byte(allowTempKey)) != 1 {
-				return
-			}
-			now := time.Now().Unix()
-			if tempKeyExpireTime < now {
-				return
-			}
-			expireSeconds := int(tempKeyExpireTime - now)
-			if expireSeconds > 0 {
-				utils.SetCookieSameSite(c, "temp_key", tempKey, expireSeconds, "/", "", true, http.SameSiteLaxMode)
-			}
-		}()
+		if !exchangeTempShareToken(c) {
+			return
+		}
 		reqPath := c.Request.URL.Path
 		cfg := getConfig()
 		currentTheme := cfg[config.ThemeKey].(string)
@@ -301,13 +343,12 @@ func Static(r *gin.RouterGroup, noRoute func(handlers ...gin.HandlerFunc)) {
 			return
 		}
 
-		// 如果资源不存在，且路径包含扩展名 (如 .js, .css, .png)，则返回 404
-		// 避免将 index.html 作为 js 文件返回导致 "Failed to fetch dynamically imported module"
-		//ext := filepath.Ext(reqPath)
-		//if ext != "" && ext != ".html" {
-		//	c.Status(http.StatusNotFound)
-		//	return
-		//}
+		// review-2026-08-16 P2-17: missing asset-like paths must not receive
+		// index.html, which is invalid for scripts, styles, images, and workers.
+		if path.Ext(reqPath) != "" {
+			c.Status(http.StatusNotFound)
+			return
+		}
 
 		// 路由 (如 /dashboard, /settings) -> 返回 index.html
 		serveIndex(c)

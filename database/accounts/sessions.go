@@ -2,6 +2,7 @@ package accounts
 
 import (
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -21,7 +22,10 @@ import (
 	"gorm.io/gorm"
 )
 
-const sessionHashPrefix = "sha256:"
+const (
+	sessionHashPrefix       = "sha256:"
+	sessionManagementPrefix = "sid:"
+)
 
 var sessionMigrationOnce sync.Once
 
@@ -40,10 +44,21 @@ func sessionLookupCandidates(session string) []string {
 	if session == "" {
 		return nil
 	}
+	// A stored verifier is not a browser credential. Accepting it here would
+	// turn a database read into an immediately replayable admin session.
+	// review-2026-08-17 P1-8
 	if strings.HasPrefix(session, sessionHashPrefix) {
-		return []string{session}
+		return nil
 	}
 	return []string{sessionStorageValue(session), session}
+}
+
+func sessionManagementIDFromStored(storedSession string) string {
+	if storedSession == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte("wait-session-management-v1\x00" + storedSession))
+	return sessionManagementPrefix + base64.RawURLEncoding.EncodeToString(sum[:])
 }
 
 func migrateLegacySessions(db *gorm.DB) {
@@ -94,6 +109,15 @@ func SessionPublicID(session string) string {
 	return sessionStorageValue(session)
 }
 
+// SessionManagementID returns the non-authenticating identifier exposed by the
+// session management API. It is intentionally distinct from the DB verifier.
+func SessionManagementID(session string) string {
+	if session == "" {
+		return ""
+	}
+	return sessionManagementIDFromStored(sessionStorageValue(session))
+}
+
 // GetAllSessions 获取所有会话
 func GetAllSessions() (sessions []models.Session, err error) {
 	db := dbcore.GetDBInstance()
@@ -101,6 +125,9 @@ func GetAllSessions() (sessions []models.Session, err error) {
 	err = db.Find(&sessions).Error
 	if err != nil {
 		return nil, err
+	}
+	for i := range sessions {
+		sessions[i].Session = sessionManagementIDFromStored(sessions[i].Session)
 	}
 	return sessions, nil
 }
@@ -184,6 +211,33 @@ func DeleteSession(session string) (err error) {
 		}
 	}
 	connectionregistry.RevokeAdminSession(SessionPublicID(session))
+	return nil
+}
+
+// DeleteSessionByManagementID revokes a session using the identifier returned
+// by GetAllSessions. The stored verifier is never accepted by this API.
+func DeleteSessionByManagementID(managementID string) error {
+	if !strings.HasPrefix(managementID, sessionManagementPrefix) {
+		return nil
+	}
+
+	db := dbcore.GetDBInstance()
+	migrateLegacySessions(db)
+	var sessions []models.Session
+	if err := db.Find(&sessions).Error; err != nil {
+		return err
+	}
+	for _, sessionRecord := range sessions {
+		candidate := sessionManagementIDFromStored(sessionRecord.Session)
+		if len(candidate) != len(managementID) || subtle.ConstantTimeCompare([]byte(candidate), []byte(managementID)) != 1 {
+			continue
+		}
+		if err := db.Where("session = ?", sessionRecord.Session).Delete(&models.Session{}).Error; err != nil {
+			return err
+		}
+		connectionregistry.RevokeAdminSession(sessionRecord.Session)
+		return nil
+	}
 	return nil
 }
 

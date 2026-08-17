@@ -36,20 +36,41 @@ var (
 	loginAttemptMu      sync.Mutex
 	loginAttemptsByIP   = map[string]*loginAttemptState{}
 	loginAttemptsByUser = map[string]*loginAttemptState{}
+	loginPasswordSlots  = make(chan struct{}, loginPasswordMaxConcurrent)
 )
 
 const (
+	// Password verification is CPU-heavy. Reservations make the per-IP/user
+	// decision atomic, while the global slots bound distributed bcrypt work.
+	// review-2026-08-16 P2-5
 	loginThrottleStateTTL         = 30 * time.Minute
 	loginThrottleBaseDelay        = time.Second
 	loginThrottleMaxDelay         = 5 * time.Minute
 	loginThrottleFailureThreshold = 3
+	loginMaxInFlightPerIP         = 3
+	loginMaxInFlightPerUser       = 3
+	loginPasswordMaxConcurrent    = 8
 )
 
 type loginAttemptState struct {
-	Failures    int
-	LastFailure time.Time
-	LockUntil   time.Time
+	Failures     int
+	InFlight     int
+	LastActivity time.Time
+	LockUntil    time.Time
 }
+
+type loginAttemptReservation struct {
+	ip       string
+	username string
+}
+
+type loginAttemptOutcome uint8
+
+const (
+	loginAttemptCanceled loginAttemptOutcome = iota
+	loginAttemptFailed
+	loginAttemptSucceeded
+)
 
 func normalizeLoginUsername(username string) string {
 	return strings.ToLower(strings.TrimSpace(username))
@@ -61,7 +82,7 @@ func clearExpiredLoginAttempts(states map[string]*loginAttemptState, now time.Ti
 			delete(states, key)
 			continue
 		}
-		if now.Sub(state.LastFailure) > loginThrottleStateTTL && now.After(state.LockUntil) {
+		if state.InFlight == 0 && now.Sub(state.LastActivity) > loginThrottleStateTTL && now.After(state.LockUntil) {
 			delete(states, key)
 		}
 	}
@@ -83,36 +104,66 @@ func currentLoginDelay(failures int) time.Duration {
 	if failures < loginThrottleFailureThreshold {
 		return 0
 	}
-	delay := loginThrottleBaseDelay << (failures - loginThrottleFailureThreshold)
+	delay := loginThrottleBaseDelay
+	remainingDoublings := failures - loginThrottleFailureThreshold
+	for remainingDoublings > 0 && delay < loginThrottleMaxDelay {
+		if delay > loginThrottleMaxDelay/2 {
+			return loginThrottleMaxDelay
+		}
+		delay *= 2
+		remainingDoublings--
+	}
 	if delay > loginThrottleMaxDelay {
 		return loginThrottleMaxDelay
 	}
 	return delay
 }
 
-func getLoginThrottleDelay(ip, username string, now time.Time) time.Duration {
+func saturatedLoginAttemptPressure(failures, inFlight int) int {
+	maxInt := int(^uint(0) >> 1)
+	if failures >= maxInt-inFlight {
+		return maxInt
+	}
+	return failures + inFlight
+}
+
+func refreshLoginAttemptLock(state *loginAttemptState, now time.Time) {
+	if state == nil {
+		return
+	}
+	state.LastActivity = now
+	delay := currentLoginDelay(saturatedLoginAttemptPressure(state.Failures, state.InFlight))
+	if delay == 0 {
+		state.LockUntil = time.Time{}
+		return
+	}
+	state.LockUntil = now.Add(delay)
+}
+
+func reserveLoginAttempt(ip, username string, now time.Time) (*loginAttemptReservation, time.Duration) {
 	loginAttemptMu.Lock()
 	defer loginAttemptMu.Unlock()
 
 	clearExpiredLoginAttempts(loginAttemptsByIP, now)
 	clearExpiredLoginAttempts(loginAttemptsByUser, now)
 
-	var maxDelay time.Duration
-	if state := loginAttemptsByIP[ip]; state != nil && state.LockUntil.After(now) {
-		maxDelay = state.LockUntil.Sub(now)
-	}
-	if state := loginAttemptsByUser[username]; state != nil && state.LockUntil.After(now) {
-		userDelay := state.LockUntil.Sub(now)
-		if userDelay > maxDelay {
-			maxDelay = userDelay
+	var retryAfter time.Duration
+	for _, state := range []*loginAttemptState{loginAttemptsByIP[ip], loginAttemptsByUser[username]} {
+		if state != nil && state.LockUntil.After(now) {
+			if delay := state.LockUntil.Sub(now); delay > retryAfter {
+				retryAfter = delay
+			}
 		}
 	}
-	return maxDelay
-}
-
-func noteLoginFailure(ip, username string, now time.Time) {
-	loginAttemptMu.Lock()
-	defer loginAttemptMu.Unlock()
+	if retryAfter > 0 {
+		return nil, retryAfter
+	}
+	if state := loginAttemptsByIP[ip]; state != nil && state.InFlight >= loginMaxInFlightPerIP {
+		return nil, loginThrottleBaseDelay
+	}
+	if state := loginAttemptsByUser[username]; state != nil && state.InFlight >= loginMaxInFlightPerUser {
+		return nil, loginThrottleBaseDelay
+	}
 
 	for _, pair := range []struct {
 		states map[string]*loginAttemptState
@@ -125,20 +176,76 @@ func noteLoginFailure(ip, username string, now time.Time) {
 		if state == nil {
 			continue
 		}
-		state.Failures++
-		state.LastFailure = now
-		if delay := currentLoginDelay(state.Failures); delay > 0 {
-			state.LockUntil = now.Add(delay)
+		state.InFlight++
+		refreshLoginAttemptLock(state, now)
+	}
+	return &loginAttemptReservation{ip: ip, username: username}, 0
+}
+
+func completeLoginAttempt(reservation *loginAttemptReservation, outcome loginAttemptOutcome, now time.Time) {
+	if reservation == nil {
+		return
+	}
+	loginAttemptMu.Lock()
+	defer loginAttemptMu.Unlock()
+
+	for _, pair := range []struct {
+		states map[string]*loginAttemptState
+		key    string
+	}{
+		{states: loginAttemptsByIP, key: reservation.ip},
+		{states: loginAttemptsByUser, key: reservation.username},
+	} {
+		if pair.key == "" {
+			continue
+		}
+		state := pair.states[pair.key]
+		if state == nil {
+			continue
+		}
+		if state.InFlight > 0 {
+			state.InFlight--
+		}
+		switch outcome {
+		case loginAttemptFailed:
+			maxInt := int(^uint(0) >> 1)
+			if state.Failures < maxInt {
+				state.Failures++
+			}
+		case loginAttemptSucceeded:
+			state.Failures = 0
+		}
+		refreshLoginAttemptLock(state, now)
+		if outcome == loginAttemptSucceeded && state.InFlight == 0 {
+			delete(pair.states, pair.key)
 		}
 	}
 }
 
-func clearLoginFailures(ip, username string) {
-	loginAttemptMu.Lock()
-	defer loginAttemptMu.Unlock()
+func tryAcquireLoginPasswordSlot() (func(), bool) {
+	select {
+	case loginPasswordSlots <- struct{}{}:
+		var once sync.Once
+		return func() {
+			once.Do(func() { <-loginPasswordSlots })
+		}, true
+	default:
+		return func() {}, false
+	}
+}
 
-	delete(loginAttemptsByIP, ip)
-	delete(loginAttemptsByUser, username)
+func loginRetryAfterSeconds(retryAfter time.Duration) int {
+	seconds := int((retryAfter + time.Second - 1) / time.Second)
+	if seconds < 1 {
+		return 1
+	}
+	return seconds
+}
+
+func respondLoginRateLimited(c *gin.Context, username string, retryAfter time.Duration, reason string) {
+	c.Header("Retry-After", strconv.Itoa(loginRetryAfterSeconds(retryAfter)))
+	auditLoginEvent(c.ClientIP(), "", reason+" for username:"+username, "auth")
+	api.RespondError(c, http.StatusTooManyRequests, "Too many login attempts, please retry later")
 }
 
 func resetLoginAttemptStateForTests() {
@@ -174,16 +281,26 @@ func Login(c *gin.Context) {
 	}
 	usernameKey := normalizeLoginUsername(data.Username)
 	now := loginNow()
-	if retryAfter := getLoginThrottleDelay(c.ClientIP(), usernameKey, now); retryAfter > 0 {
-		c.Header("Retry-After", strconv.Itoa(max(1, int(retryAfter.Round(time.Second).Seconds()))))
-		auditLoginEvent(c.ClientIP(), "", "login rate limited for username:"+usernameKey, "auth")
-		api.RespondError(c, http.StatusTooManyRequests, "Too many login attempts, please retry later")
+	reservation, retryAfter := reserveLoginAttempt(c.ClientIP(), usernameKey, now)
+	if reservation == nil {
+		respondLoginRateLimited(c, usernameKey, retryAfter, "login rate limited")
+		return
+	}
+	outcome := loginAttemptCanceled
+	defer func() { completeLoginAttempt(reservation, outcome, loginNow()) }()
+
+	releasePasswordSlot, admitted := tryAcquireLoginPasswordSlot()
+	if !admitted {
+		respondLoginRateLimited(c, usernameKey, loginThrottleBaseDelay, "login password capacity limited")
 		return
 	}
 
-	uuid, success := checkLoginPassword(usernameKey, data.Password)
+	uuid, success := func() (string, bool) {
+		defer releasePasswordSlot()
+		return checkLoginPassword(usernameKey, data.Password)
+	}()
 	if !success {
-		noteLoginFailure(c.ClientIP(), usernameKey, now)
+		outcome = loginAttemptFailed
 		auditLoginEvent(c.ClientIP(), "", "failed login for username:"+usernameKey, "auth")
 		api.RespondError(c, http.StatusUnauthorized, "Invalid credentials")
 		return
@@ -196,13 +313,13 @@ func Login(c *gin.Context) {
 	}
 	if user.TwoFactor != "" { // 开启了2FA
 		if data.TwoFa == "" {
-			noteLoginFailure(c.ClientIP(), usernameKey, now)
+			outcome = loginAttemptFailed
 			auditLoginEvent(c.ClientIP(), uuid, "missing 2fa code for username:"+usernameKey, "auth")
 			api.RespondError(c, http.StatusUnauthorized, "2FA code is required")
 			return
 		}
 		if ok, err := accounts.Verify2Fa(uuid, data.TwoFa); err != nil || !ok {
-			noteLoginFailure(c.ClientIP(), usernameKey, now)
+			outcome = loginAttemptFailed
 			auditLoginEvent(c.ClientIP(), uuid, "failed 2fa verification for username:"+usernameKey, "auth")
 			api.RespondError(c, http.StatusUnauthorized, "Invalid 2FA code")
 			return
@@ -214,12 +331,12 @@ func Login(c *gin.Context) {
 		api.RespondErrorInternal(c, http.StatusInternalServerError, "Failed to create session", err)
 		return
 	}
-	clearLoginFailures(c.ClientIP(), usernameKey)
 	utils.SetCookieSameSite(c, "session_token", session, 2592000, "/", "", true, http.SameSiteStrictMode)
 	if err := api.EnsureCSRFCookie(c); err != nil {
 		api.RespondError(c, http.StatusInternalServerError, "Failed to initialize CSRF token")
 		return
 	}
+	outcome = loginAttemptSucceeded
 	auditLoginEvent(c.ClientIP(), uuid, "logged in (password)", "login")
 	api.RespondSuccess(c, nil)
 }

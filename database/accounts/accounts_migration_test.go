@@ -120,3 +120,56 @@ func TestGetSessionMigratesLegacyPlaintextRecord(t *testing.T) {
 		t.Fatalf("expected hashed session to be deleted, got %v", err)
 	}
 }
+
+func TestSessionVerifierCannotBeReplayedAsBrowserCredential(t *testing.T) {
+	rawSession, err := CreateSession(uuid.NewString(), 3600, "test-agent", "127.0.0.1", "test")
+	if err != nil {
+		t.Fatalf("CreateSession failed: %v", err)
+	}
+	t.Cleanup(func() { _ = DeleteSession(rawSession) })
+
+	storedVerifier := SessionPublicID(rawSession)
+	if _, err := GetSession(storedVerifier); err == nil {
+		t.Fatal("expected stored session verifier to be rejected as a browser credential")
+	}
+	if _, err := GetUserBySession(storedVerifier); err == nil {
+		t.Fatal("expected stored session verifier to be rejected by user lookup")
+	}
+}
+
+func TestSessionManagementIDIsNotVerifierAndCanDeleteSession(t *testing.T) {
+	uuidValue := uuid.NewString()
+	rawSession, err := CreateSession(uuidValue, 3600, "test-agent", "127.0.0.1", "test")
+	if err != nil {
+		t.Fatalf("CreateSession failed: %v", err)
+	}
+	t.Cleanup(func() { _ = DeleteSession(rawSession) })
+
+	storedVerifier := SessionPublicID(rawSession)
+	sessions, err := GetAllSessions()
+	if err != nil {
+		t.Fatalf("GetAllSessions failed: %v", err)
+	}
+	managementID := ""
+	for _, sessionRecord := range sessions {
+		if sessionRecord.UUID == uuidValue {
+			managementID = sessionRecord.Session
+			break
+		}
+	}
+	if !strings.HasPrefix(managementID, sessionManagementPrefix) {
+		t.Fatalf("management ID=%q, want %q prefix", managementID, sessionManagementPrefix)
+	}
+	if managementID == storedVerifier || strings.HasPrefix(managementID, sessionHashPrefix) {
+		t.Fatalf("management API exposed stored verifier %q", managementID)
+	}
+	if _, err := GetSession(managementID); err == nil {
+		t.Fatal("expected management ID not to authenticate")
+	}
+	if err := DeleteSessionByManagementID(managementID); err != nil {
+		t.Fatalf("DeleteSessionByManagementID failed: %v", err)
+	}
+	if _, err := GetSession(rawSession); err == nil {
+		t.Fatal("expected deleted raw session not to authenticate")
+	}
+}

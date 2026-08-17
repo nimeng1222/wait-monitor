@@ -50,11 +50,14 @@ func (c *Cloudflare) OnCallback(ctx *gin.Context, state string, query map[string
 		ClientID: c.Addition.PolicyAUD,
 	}
 
-	keySet := oidc.NewRemoteKeySet(ctx.Request.Context(), certsURL)
+	requestCtx, cancel := factory.RequestContext(ctx.Request.Context())
+	defer cancel()
+	requestCtx = oidc.ClientContext(requestCtx, factory.HTTPClient())
+	keySet := oidc.NewRemoteKeySet(requestCtx, certsURL)
 	verifier := oidc.NewVerifier(teamDomain, keySet, config)
 
 	// 验证 token
-	idToken, err := verifier.Verify(ctx.Request.Context(), accessJWT)
+	idToken, err := verifier.Verify(requestCtx, accessJWT)
 	if err != nil {
 		return factory.OidcCallback{}, fmt.Errorf("failed to verify Cloudflare Access token: %w", err)
 	}

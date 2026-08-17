@@ -8,7 +8,7 @@ go 1.25.0
 // go1.26.2 带有 9 个可达的 stdlib 漏洞，其中包括两个 html/template 转义绕过 XSS
 // (GO-2026-4980 / GO-2026-4982)。CI 固定了版本，但 CI 并不产出发布产物。
 // 声明 toolchain 后，任何低于该版本的本机 Go 都会自动下载并改用这个版本来构建。
-toolchain go1.26.5
+toolchain go1.26.6
 
 require (
 	github.com/coreos/go-oidc/v3 v3.15.0

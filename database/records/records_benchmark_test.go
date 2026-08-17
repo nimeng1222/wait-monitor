@@ -31,7 +31,7 @@ func openBenchmarkRecordDB(b testing.TB) *gorm.DB {
 	if err := db.Exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_records_lt_client_time ON records_long_term (client, time)").Error; err != nil {
 		b.Fatalf("create records long-term index: %v", err)
 	}
-	if err := db.Exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_gpu_records_lt_client_device_time ON gpu_records_long_term (client, device_index, device_name, time)").Error; err != nil {
+	if err := db.Exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_gpu_records_lt_client_identity_time ON gpu_records_long_term (client, device_id, device_index, device_name, time)").Error; err != nil {
 		b.Fatalf("create gpu long-term index: %v", err)
 	}
 

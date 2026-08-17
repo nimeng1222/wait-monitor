@@ -260,6 +260,9 @@ func extractAndValidateTheme(zipPath string) (models.Theme, error) {
 		return themeInfo, fmt.Errorf("无法打开ZIP文件: %v", err)
 	}
 	defer r.Close()
+	if err := validateThemeArchiveMetadata(r.File); err != nil {
+		return themeInfo, err
+	}
 
 	// 查找wait-theme.json文件
 	var themeConfigFile *zip.File
@@ -274,16 +277,10 @@ func extractAndValidateTheme(zipPath string) (models.Theme, error) {
 		return themeInfo, fmt.Errorf("主题配置文件 wait-theme.json 不存在")
 	}
 
-	// 读取主题配置
-	rc, err := themeConfigFile.Open()
+	// 读取主题配置时同时限制 header 声明值和实际读取量，防止压缩条目撒谎。
+	configData, err := readThemeConfigFile(themeConfigFile)
 	if err != nil {
-		return themeInfo, fmt.Errorf("无法读取主题配置文件: %v", err)
-	}
-	defer rc.Close()
-
-	configData, err := io.ReadAll(rc)
-	if err != nil {
-		return themeInfo, fmt.Errorf("读取主题配置失败: %v", err)
+		return themeInfo, err
 	}
 
 	if err := json.Unmarshal(configData, &themeInfo); err != nil {
@@ -343,7 +340,61 @@ const (
 	maxThemeArchiveEntries   = 2000
 	maxThemeEntryBytes       = 32 << 20  // 单个文件 32MB
 	maxThemeTotalExtractSize = 256 << 20 // 全部条目合计 256MB
+	maxThemeConfigBytes      = 1 << 20   // wait-theme.json 1MB
+	maxThemeCompressionRatio = 100       // 解压后/压缩后最大 100:1
 )
+
+func validateThemeArchiveMetadata(files []*zip.File) error {
+	if len(files) > maxThemeArchiveEntries {
+		return fmt.Errorf("主题压缩包条目过多: %d > %d", len(files), maxThemeArchiveEntries)
+	}
+
+	var totalUncompressed uint64
+	const maxUint64 = ^uint64(0)
+	for _, f := range files {
+		if f == nil || f.FileInfo().IsDir() {
+			continue
+		}
+		uncompressed := f.UncompressedSize64
+		if uncompressed > maxThemeEntryBytes {
+			return fmt.Errorf("主题文件 %s 解压后过大: %d > %d 字节", f.Name, uncompressed, int64(maxThemeEntryBytes))
+		}
+		if uncompressed > uint64(maxThemeTotalExtractSize)-totalUncompressed {
+			return fmt.Errorf("主题压缩包解压总大小超过 %d 字节", int64(maxThemeTotalExtractSize))
+		}
+		if uncompressed > 0 {
+			compressed := f.CompressedSize64
+			if compressed == 0 || (compressed <= maxUint64/uint64(maxThemeCompressionRatio) &&
+				uncompressed > compressed*uint64(maxThemeCompressionRatio)) {
+				return fmt.Errorf("主题文件 %s 压缩比过高（超过 %d:1）", f.Name, maxThemeCompressionRatio)
+			}
+		}
+		totalUncompressed += uncompressed
+	}
+	return nil
+}
+
+func readThemeConfigFile(file *zip.File) ([]byte, error) {
+	if file == nil {
+		return nil, fmt.Errorf("主题配置文件不存在")
+	}
+	if file.UncompressedSize64 > maxThemeConfigBytes {
+		return nil, fmt.Errorf("主题配置文件过大: %d > %d 字节", file.UncompressedSize64, int64(maxThemeConfigBytes))
+	}
+	rc, err := file.Open()
+	if err != nil {
+		return nil, fmt.Errorf("无法读取主题配置文件: %v", err)
+	}
+	defer rc.Close()
+	data, err := io.ReadAll(io.LimitReader(rc, maxThemeConfigBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("读取主题配置失败: %v", err)
+	}
+	if len(data) > maxThemeConfigBytes {
+		return nil, fmt.Errorf("主题配置文件超过 %d 字节", maxThemeConfigBytes)
+	}
+	return data, nil
+}
 
 func extractThemeArchiveEntries(files []*zip.File, dstDir string) error {
 	rootReal, err := filepath.EvalSymlinks(dstDir)
@@ -351,8 +402,8 @@ func extractThemeArchiveEntries(files []*zip.File, dstDir string) error {
 		return fmt.Errorf("解析主题目录失败: %v", err)
 	}
 
-	if len(files) > maxThemeArchiveEntries {
-		return fmt.Errorf("主题压缩包条目过多: %d > %d", len(files), maxThemeArchiveEntries)
+	if err := validateThemeArchiveMetadata(files); err != nil {
+		return err
 	}
 
 	var totalExtracted int64
@@ -364,12 +415,6 @@ func extractThemeArchiveEntries(files []*zip.File, dstDir string) error {
 		}
 		if relPath == "" {
 			continue
-		}
-
-		// 先看 header 里声明的解压后大小快速拒绝；这个值不可信，所以下面
-		// 还会用 LimitReader 在真实写入时再兜一次底。
-		if f.UncompressedSize64 > maxThemeEntryBytes {
-			return fmt.Errorf("主题文件 %s 解压后过大: %d > %d 字节", f.Name, f.UncompressedSize64, int64(maxThemeEntryBytes))
 		}
 
 		mode := f.Mode()
@@ -983,6 +1028,9 @@ func peekThemeFromZip(zipPath string) (models.Theme, error) {
 		return themeInfo, fmt.Errorf("无法打开ZIP文件: %v", err)
 	}
 	defer r.Close()
+	if err := validateThemeArchiveMetadata(r.File); err != nil {
+		return themeInfo, err
+	}
 
 	var themeConfigFile *zip.File
 	for _, f := range r.File {
@@ -996,15 +1044,9 @@ func peekThemeFromZip(zipPath string) (models.Theme, error) {
 		return themeInfo, fmt.Errorf("主题配置文件 wait-theme.json 不存在，不是合法的主题包")
 	}
 
-	rc, err := themeConfigFile.Open()
+	configData, err := readThemeConfigFile(themeConfigFile)
 	if err != nil {
-		return themeInfo, fmt.Errorf("无法读取主题配置文件: %v", err)
-	}
-	defer rc.Close()
-
-	configData, err := io.ReadAll(rc)
-	if err != nil {
-		return themeInfo, fmt.Errorf("读取主题配置失败: %v", err)
+		return themeInfo, err
 	}
 
 	if err := json.Unmarshal(configData, &themeInfo); err != nil {

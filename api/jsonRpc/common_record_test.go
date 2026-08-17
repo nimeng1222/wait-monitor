@@ -42,6 +42,38 @@ func TestResolveRecordQueryWindowRejectsReversedRange(t *testing.T) {
 	}
 }
 
+func TestResolveRecordQueryWindowClampsGuestToTwentyFourHours(t *testing.T) {
+	now := time.Date(2026, time.August, 17, 12, 0, 0, 0, time.UTC)
+	requestedEnd := now.Add(-time.Hour)
+	requestedStart := requestedEnd.Add(-7 * 24 * time.Hour)
+
+	start, end, jerr := resolveRecordQueryWindowForPermission(
+		now,
+		maxHoursDefault,
+		requestedStart.Format(time.RFC3339),
+		requestedEnd.Format(time.RFC3339),
+		"guest",
+	)
+	if jerr != nil {
+		t.Fatalf("unexpected validation error: %v", jerr)
+	}
+	if !end.Equal(requestedEnd) {
+		t.Fatalf("expected end %v, got %v", requestedEnd, end)
+	}
+	wantStart := requestedEnd.Add(-guestMaxHours * time.Hour)
+	if !start.Equal(wantStart) {
+		t.Fatalf("expected guest start to be clamped to %v, got %v", wantStart, start)
+	}
+
+	start, end, jerr = resolveRecordQueryWindowForPermission(now, maxHoursDefault, "", "", "guest")
+	if jerr != nil {
+		t.Fatalf("unexpected hours validation error: %v", jerr)
+	}
+	if got := end.Sub(start); got != guestMaxHours*time.Hour {
+		t.Fatalf("expected guest hours window %v, got %v", guestMaxHours*time.Hour, got)
+	}
+}
+
 func TestNormalizeRecordMaxCount(t *testing.T) {
 	tests := []struct {
 		input int
@@ -56,6 +88,15 @@ func TestNormalizeRecordMaxCount(t *testing.T) {
 		if got := normalizeRecordMaxCount(test.input); got != test.want {
 			t.Errorf("normalizeRecordMaxCount(%d) = %d, want %d", test.input, got, test.want)
 		}
+	}
+}
+
+func TestNormalizeRecordMaxCountCapsGuestAtDefault(t *testing.T) {
+	if got := normalizeRecordMaxCountForPermission(maxMaxCount, "guest"); got != defaultMaxCount {
+		t.Fatalf("guest maxCount = %d, want %d", got, defaultMaxCount)
+	}
+	if got := normalizeRecordMaxCountForPermission(maxMaxCount, "admin"); got != maxMaxCount {
+		t.Fatalf("admin maxCount = %d, want %d", got, maxMaxCount)
 	}
 }
 

@@ -42,7 +42,6 @@ func DeleteAll() error {
 // GetGPURecordsByClientAndTime 获取GPU记录数据
 func GetGPURecordsByClientAndTime(uuid string, start, end time.Time) ([]models.GPURecord, error) {
 	db := dbcore.GetDBInstance()
-	var records []models.GPURecord
 
 	fourHoursAgo := time.Now().Add(-4*time.Hour - time.Minute)
 
@@ -53,7 +52,7 @@ func GetGPURecordsByClientAndTime(uuid string, start, end time.Time) ([]models.G
 			recentStart = fourHoursAgo
 		}
 		err := db.Where("client = ? AND time >= ? AND time <= ?", uuid, recentStart, end).
-			Order("time ASC, device_index ASC").Find(&recentRecords).Error
+			Order("time ASC, device_id ASC, device_index ASC").Find(&recentRecords).Error
 		if err != nil {
 			log.Printf("Error fetching recent GPU records for client %s between %s and %s: %v", uuid, recentStart, end, err)
 			return nil, err
@@ -62,18 +61,35 @@ func GetGPURecordsByClientAndTime(uuid string, start, end time.Time) ([]models.G
 
 	var longTermRecords []models.GPURecord
 	err := db.Table("gpu_records_long_term").Where("client = ? AND time >= ? AND time <= ?", uuid, start, end).
-		Order("time ASC, device_index ASC").Find(&longTermRecords).Error
+		Order("time ASC, device_id ASC, device_index ASC").Find(&longTermRecords).Error
 	if err != nil {
 		// review Low：同 GetRecordsByClientAndTime，不再静默返回 partial data。
 		log.Printf("Error fetching long-term GPU records for client %s between %s and %s: %v", uuid, start, end, err)
 		return nil, err
 	}
 
-	// 合并结果 - 不再需要类型转换
+	return mergeGPURecordHistory(recentRecords, longTermRecords), nil
+}
+
+func mergeGPURecordHistory(recentRecords, longTermRecords []models.GPURecord) []models.GPURecord {
+	records := make([]models.GPURecord, 0, len(recentRecords)+len(longTermRecords))
 	records = append(records, recentRecords...)
 	records = append(records, longTermRecords...)
-
-	return records, nil
+	sort.SliceStable(records, func(i, j int) bool {
+		leftTime := records[i].Time.ToTime()
+		rightTime := records[j].Time.ToTime()
+		if !leftTime.Equal(rightTime) {
+			return leftTime.Before(rightTime)
+		}
+		if records[i].DeviceID != records[j].DeviceID {
+			return records[i].DeviceID < records[j].DeviceID
+		}
+		if records[i].DeviceIndex != records[j].DeviceIndex {
+			return records[i].DeviceIndex < records[j].DeviceIndex
+		}
+		return records[i].DeviceName < records[j].DeviceName
+	})
+	return records
 }
 
 func GetLatestRecord(uuid string) (Record []models.Record, err error) {
@@ -205,7 +221,6 @@ func DeleteRecordBefore(before time.Time) error {
 
 func GetRecordsByClientAndTime(uuid string, start, end time.Time) ([]models.Record, error) {
 	db := dbcore.GetDBInstance()
-	var records []models.Record
 
 	fourHoursAgo := time.Now().Add(-4*time.Hour - time.Minute)
 
@@ -232,10 +247,16 @@ func GetRecordsByClientAndTime(uuid string, start, end time.Time) ([]models.Reco
 		return nil, err
 	}
 
-	if len(long_term) == 0 {
-		// 没有查到long_term，返回全部recentRecords
-		records = append(records, recentRecords...)
-		return records, nil
+	return mergeRecordHistory(recentRecords, long_term), nil
+}
+
+func mergeRecordHistory(recentRecords, longTermRecords []models.Record) []models.Record {
+	if len(longTermRecords) == 0 {
+		records := append([]models.Record(nil), recentRecords...)
+		sort.SliceStable(records, func(i, j int) bool {
+			return records[i].Time.ToTime().Before(records[j].Time.ToTime())
+		})
+		return records
 	}
 
 	// 查到了long_term，recentRecords按15分钟分组，每组只保留一条（取最新一条）
@@ -253,9 +274,15 @@ func GetRecordsByClientAndTime(uuid string, start, end time.Time) ([]models.Reco
 	sort.Slice(groupedList, func(i, j int) bool {
 		return groupedList[i].Time.ToTime().Before(groupedList[j].Time.ToTime())
 	})
+	records := make([]models.Record, 0, len(groupedList)+len(longTermRecords))
 	records = append(records, groupedList...)
-	records = append(records, long_term...)
-	return records, nil
+	records = append(records, longTermRecords...)
+	// recent 与 long-term 的时间范围可能重叠，不能依赖拼接顺序。
+	// review-2026-08-16 P2-28
+	sort.SliceStable(records, func(i, j int) bool {
+		return records[i].Time.ToTime().Before(records[j].Time.ToTime())
+	})
+	return records
 }
 
 const (
@@ -552,11 +579,12 @@ func (g *gpuGroupData) Add(record models.GPURecord) {
 	g.Temperature = append(g.Temperature, record.Temperature)
 }
 
-func (g *gpuGroupData) Build(client string, deviceIndex int, deviceName string, timeSlot time.Time) models.GPURecord {
+func (g *gpuGroupData) Build(client, deviceID string, deviceIndex int, deviceName string, timeSlot time.Time) models.GPURecord {
 	const highPercentile = 0.7
 
 	return models.GPURecord{
 		Client:      client,
+		DeviceID:    deviceID,
 		DeviceIndex: deviceIndex,
 		Time:        models.FromTime(timeSlot),
 		DeviceName:  deviceName,
@@ -639,11 +667,11 @@ func flushGPUCompactionBatch(db *gorm.DB, batch []models.GPURecord) error {
 	}
 
 	return db.Table("gpu_records_long_term").Clauses(clause.OnConflict{
-		Columns: []clause.Column{{Name: "client"}, {Name: "device_index"}, {Name: "device_name"}, {Name: "time"}},
+		Columns: []clause.Column{{Name: "client"}, {Name: "device_id"}, {Name: "device_index"}, {Name: "device_name"}, {Name: "time"}},
 		DoUpdates: clause.AssignmentColumns([]string{
 			"mem_total", "mem_used", "utilization", "temperature",
 		}),
-	}).Create(&batch).Error
+	}).CreateInBatches(&batch, 128).Error
 }
 
 // migrateOldRecords reads old records in pages using keyset pagination, flushes completed
@@ -807,19 +835,22 @@ func migrateOldRecords(db *gorm.DB) error {
 
 // migrateGPURecords reads old GPU records in pages using keyset pagination,
 // flushing completed groups only after each page's rows cursor is closed.
-// Group boundary: (client, device_index, device_name, time_slot).
+// Group boundary: (client, device_id, device_index, device_name, time_slot).
+// device_id is empty for legacy agents, preserving their former grouping.
 func migrateGPURecords(db *gorm.DB) error {
 	compressBefore := time.Now().Add(-4 * time.Hour)
 	deleteBefore := compressBefore.Add(-1 * time.Hour)
 
 	var (
 		lastClient      string
+		lastDeviceID    string
 		lastDeviceIndex int
 		lastDeviceName  string
 		lastTime        time.Time
 		compactedBatch  []models.GPURecord
 
 		pendingClient      string
+		pendingDeviceID    string
 		pendingDeviceIndex int
 		pendingDeviceName  string
 		pendingSlot        time.Time
@@ -838,27 +869,30 @@ func migrateGPURecords(db *gorm.DB) error {
 		return nil
 	}
 
-	emitGroup := func(client string, deviceIndex int, deviceName string, slot time.Time, group gpuGroupData) {
-		compactedBatch = append(compactedBatch, group.Build(client, deviceIndex, deviceName, slot))
+	emitGroup := func(client, deviceID string, deviceIndex int, deviceName string, slot time.Time, group gpuGroupData) {
+		compactedBatch = append(compactedBatch, group.Build(client, deviceID, deviceIndex, deviceName, slot))
 	}
 
 	for {
 		query := db.Table("gpu_records").
 			Where("time < ?", compressBefore).
 			Order("client ASC").
+			Order("device_id ASC").
 			Order("device_index ASC").
 			Order("device_name ASC").
 			Order("time ASC")
 
 		if lastClient != "" {
 			query = query.Where(
-				"client > ? OR (client = ? AND device_index > ?) OR "+
-					"(client = ? AND device_index = ? AND device_name > ?) OR "+
-					"(client = ? AND device_index = ? AND device_name = ? AND time > ?)",
+				"client > ? OR (client = ? AND device_id > ?) OR "+
+					"(client = ? AND device_id = ? AND device_index > ?) OR "+
+					"(client = ? AND device_id = ? AND device_index = ? AND device_name > ?) OR "+
+					"(client = ? AND device_id = ? AND device_index = ? AND device_name = ? AND time > ?)",
 				lastClient,
-				lastClient, lastDeviceIndex,
-				lastClient, lastDeviceIndex, lastDeviceName,
-				lastClient, lastDeviceIndex, lastDeviceName, lastTime,
+				lastClient, lastDeviceID,
+				lastClient, lastDeviceID, lastDeviceIndex,
+				lastClient, lastDeviceID, lastDeviceIndex, lastDeviceName,
+				lastClient, lastDeviceID, lastDeviceIndex, lastDeviceName, lastTime,
 			)
 		}
 
@@ -869,12 +903,14 @@ func migrateGPURecords(db *gorm.DB) error {
 
 		var (
 			pageLastClient      string
+			pageLastDeviceID    string
 			pageLastDeviceIndex int
 			pageLastDeviceName  string
 			pageLastTime        time.Time
 			pageCount           int
 			hitLimit            bool
 			currentClient       string
+			currentDeviceID     string
 			currentDeviceIndex  int
 			currentDeviceName   string
 			currentSlot         time.Time
@@ -884,6 +920,7 @@ func migrateGPURecords(db *gorm.DB) error {
 
 		if hasPending {
 			currentClient = pendingClient
+			currentDeviceID = pendingDeviceID
 			currentDeviceIndex = pendingDeviceIndex
 			currentDeviceName = pendingDeviceName
 			currentSlot = pendingSlot
@@ -899,6 +936,7 @@ func migrateGPURecords(db *gorm.DB) error {
 			}
 			pageCount++
 			pageLastClient = record.Client
+			pageLastDeviceID = record.DeviceID
 			pageLastDeviceIndex = record.DeviceIndex
 			pageLastDeviceName = record.DeviceName
 			pageLastTime = record.Time.ToTime()
@@ -906,15 +944,17 @@ func migrateGPURecords(db *gorm.DB) error {
 
 			if !hasCurrent {
 				currentClient = record.Client
+				currentDeviceID = record.DeviceID
 				currentDeviceIndex = record.DeviceIndex
 				currentDeviceName = record.DeviceName
 				currentSlot = slot
 				currentGroup.Add(record)
 				hasCurrent = true
-			} else if currentClient != record.Client || currentDeviceIndex != record.DeviceIndex || currentDeviceName != record.DeviceName || !currentSlot.Equal(slot) {
-				emitGroup(currentClient, currentDeviceIndex, currentDeviceName, currentSlot, currentGroup)
+			} else if currentClient != record.Client || currentDeviceID != record.DeviceID || currentDeviceIndex != record.DeviceIndex || currentDeviceName != record.DeviceName || !currentSlot.Equal(slot) {
+				emitGroup(currentClient, currentDeviceID, currentDeviceIndex, currentDeviceName, currentSlot, currentGroup)
 				currentGroup = gpuGroupData{}
 				currentClient = record.Client
+				currentDeviceID = record.DeviceID
 				currentDeviceIndex = record.DeviceIndex
 				currentDeviceName = record.DeviceName
 				currentSlot = slot
@@ -935,7 +975,7 @@ func migrateGPURecords(db *gorm.DB) error {
 		hitLimit = pageCount == recordCompactionReadPageSize
 		if !hitLimit {
 			if hasCurrent {
-				emitGroup(currentClient, currentDeviceIndex, currentDeviceName, currentSlot, currentGroup)
+				emitGroup(currentClient, currentDeviceID, currentDeviceIndex, currentDeviceName, currentSlot, currentGroup)
 				hasPending = false
 			}
 			if err := flushBatch(); err != nil {
@@ -946,6 +986,7 @@ func migrateGPURecords(db *gorm.DB) error {
 
 		if hasCurrent {
 			pendingClient = currentClient
+			pendingDeviceID = currentDeviceID
 			pendingDeviceIndex = currentDeviceIndex
 			pendingDeviceName = currentDeviceName
 			pendingSlot = currentSlot
@@ -958,6 +999,7 @@ func migrateGPURecords(db *gorm.DB) error {
 		}
 
 		lastClient = pageLastClient
+		lastDeviceID = pageLastDeviceID
 		lastDeviceIndex = pageLastDeviceIndex
 		lastDeviceName = pageLastDeviceName
 		lastTime = pageLastTime

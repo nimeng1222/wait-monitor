@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"io"
 	"log"
 	"net/http"
@@ -22,6 +21,7 @@ import (
 	dmonitoring "github.com/wait/wait/database/monitoring"
 	"github.com/wait/wait/utils/connectionregistry"
 	"github.com/wait/wait/utils/rpc"
+	"github.com/wait/wait/utils/streamlimit"
 	"github.com/wait/wait/ws"
 )
 
@@ -30,6 +30,21 @@ const (
 	rpcMaxInFlightCalls              = 64
 	legacyJSONRPCQueryTokenTransport = "WAIT_ALLOW_LEGACY_JSONRPC_QUERY_TOKEN"
 )
+
+var rpcWebSocketQuota = streamlimit.New(streamlimit.Limits{
+	Window:                        time.Minute,
+	MaxConnectionsGlobal:          256,
+	MaxConnectionsPerKey:          16,
+	MaxMessagesPerConnection:      180,
+	MaxMessagesPerKey:             720,
+	MaxMessagesGlobal:             20_000,
+	MaxResponseBytesPerConnection: 32 << 20,
+	MaxResponseBytesPerKey:        128 << 20,
+	MaxResponseBytesGlobal:        1 << 30,
+	MaxCostPerConnection:          600,
+	MaxCostPerKey:                 2400,
+	MaxCostGlobal:                 50_000,
+})
 
 var allowLegacyJSONRPCQueryToken = func() bool {
 	return strings.EqualFold(os.Getenv(legacyJSONRPCQueryTokenTransport), "true")
@@ -49,8 +64,9 @@ func init() {
 }
 
 type queuedRPCWriter struct {
-	conn *ws.SafeConn
-	ch   chan interface{}
+	conn  *ws.SafeConn
+	ch    chan []byte
+	quota *streamlimit.Lease
 	// stop 由 close() 关闭，通知写 goroutine 退出。ch 永不关闭：
 	// 广播 goroutine 先快照订阅者、锁外 enqueue，若连接在快照后断开，
 	// close(ch) 会让 enqueue 的 ch<-payload 触发 send-on-closed panic（S-1）。
@@ -60,11 +76,16 @@ type queuedRPCWriter struct {
 }
 
 func newQueuedRPCWriter(conn *ws.SafeConn, queueSize int) *queuedRPCWriter {
+	return newQueuedRPCWriterWithQuota(conn, queueSize, nil)
+}
+
+func newQueuedRPCWriterWithQuota(conn *ws.SafeConn, queueSize int, quota *streamlimit.Lease) *queuedRPCWriter {
 	writer := &queuedRPCWriter{
-		conn: conn,
-		ch:   make(chan interface{}, queueSize),
-		stop: make(chan struct{}),
-		done: make(chan struct{}),
+		conn:  conn,
+		ch:    make(chan []byte, queueSize),
+		quota: quota,
+		stop:  make(chan struct{}),
+		done:  make(chan struct{}),
 	}
 	go func() {
 		defer close(writer.done)
@@ -73,24 +94,11 @@ func newQueuedRPCWriter(conn *ws.SafeConn, queueSize int) *queuedRPCWriter {
 			case <-writer.stop:
 				return
 			case payload := <-writer.ch:
-				if payload == nil {
+				if len(payload) == 0 {
 					continue
 				}
-				// 预 marshal 的帧（[]byte / json.RawMessage）直接走 WriteMessage，
-				// 跳过再次 marshal——广播路径据此让 admin/guest 各 marshal 一次、广播给任意多订阅者。
-				switch raw := payload.(type) {
-				case json.RawMessage:
-					if err := writer.conn.WriteMessage(websocket.TextMessage, raw); err != nil {
-						return
-					}
-				case []byte:
-					if err := writer.conn.WriteMessage(websocket.TextMessage, raw); err != nil {
-						return
-					}
-				default:
-					if err := writer.conn.WriteJSON(payload); err != nil {
-						return
-					}
+				if err := writer.conn.WriteMessage(websocket.TextMessage, payload); err != nil {
+					return
 				}
 			}
 		}
@@ -100,8 +108,37 @@ func newQueuedRPCWriter(conn *ws.SafeConn, queueSize int) *queuedRPCWriter {
 
 func (w *queuedRPCWriter) enqueue(payload interface{}) bool {
 	select {
-	case w.ch <- payload:
+	case <-w.stop:
+		return false
+	default:
+	}
+
+	var raw []byte
+	switch value := payload.(type) {
+	case json.RawMessage:
+		raw = value
+	case []byte:
+		raw = value
+	default:
+		encoded, err := json.Marshal(payload)
+		if err != nil {
+			log.Printf("[jsonrpc] encode response failed: %v", err)
+			return false
+		}
+		raw = encoded
+	}
+	if len(raw) == 0 {
+		return false
+	}
+	if w.quota != nil && !w.quota.AllowResponseBytes(int64(len(raw))) {
+		w.closeForQuota("response-bytes")
+		return false
+	}
+	select {
+	case w.ch <- raw:
 		return true
+	case <-w.stop:
+		return false
 	default:
 		return false
 	}
@@ -111,10 +148,24 @@ func (w *queuedRPCWriter) write(payload interface{}) {
 	if w.enqueue(payload) {
 		return
 	}
-	// 直写失败（连接断）时记录日志；主循环的 ReadMessage 会随后失败触发退出（audit-L2）。
-	if err := w.conn.WriteJSON(payload); err != nil {
-		log.Printf("[jsonrpc] direct WriteJSON failed (connection may be broken): %v", err)
+	// A full response queue means this connection cannot consume work at the
+	// rate it creates it. Closing bounds queued response memory and preserves
+	// response ordering. review-2026-08-16 P1-10
+	_ = w.conn.Close()
+}
+
+func (w *queuedRPCWriter) closeForQuota(dimension string) {
+	log.Printf("[jsonrpc] websocket quota exceeded: %s", dimension)
+	_ = w.conn.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseTryAgainLater, "rpc websocket quota exceeded"))
+	_ = w.conn.Close()
+}
+
+func (w *queuedRPCWriter) rejectForQuota(id any, message, dimension string) {
+	payload, err := json.Marshal(rpc.ErrorResponse(id, http.StatusTooManyRequests, message, nil))
+	if err == nil {
+		_ = w.conn.WriteMessage(websocket.TextMessage, payload)
 	}
+	w.closeForQuota(dimension)
 }
 
 // close 停止写 goroutine 并等它退出。语义：发停止信号 + 等待退出，
@@ -207,6 +258,12 @@ func OnRpcRequest(c *gin.Context) {
 
 	// GET -> WebSocket
 	if c.Request.Method == http.MethodGet {
+		quotaLease, admitted := rpcWebSocketQuota.Acquire(c.ClientIP())
+		if !admitted {
+			api.RespondError(c, http.StatusTooManyRequests, "Too many RPC WebSocket connections")
+			return
+		}
+		defer quotaLease.Release()
 		_conn, err := ws.UpgradeRequest(c, func(r *http.Request) bool {
 			return ws.CheckOriginWithCORS(r, AllowCors)
 		})
@@ -239,7 +296,7 @@ func OnRpcRequest(c *gin.Context) {
 		case "client":
 			releaseRevocation = connectionregistry.RegisterAgent(meta.ClientUUID, func() { _ = conn.Close() })
 		}
-		writer := newQueuedRPCWriter(conn, rpcResponseQueueSize)
+		writer := newQueuedRPCWriterWithQuota(conn, rpcResponseQueueSize, quotaLease)
 		// 订阅仪表盘推送：连接存活期间，agent 上报/上下线变化会经此 writer 推送。
 		RegisterSubscriber(writer, permissionGroup)
 		inFlight := make(chan struct{}, rpcMaxInFlightCalls)
@@ -250,26 +307,28 @@ func OnRpcRequest(c *gin.Context) {
 		defer writer.close()
 		defer UnregisterSubscriber(writer)
 		for {
-			var req rpc.JsonRpcRequest
-			err := conn.ReadJSON(&req)
+			_, frame, err := conn.ReadMessage()
 			if err != nil {
-				// JSON 解析
-				var se *json.SyntaxError
-				var ute *json.UnmarshalTypeError
-				if errors.As(err, &se) || errors.As(err, &ute) {
-					writer.write(rpc.ErrorResponse(nil, rpc.InvalidRequest, "bad request: "+err.Error(), nil))
-					// 解析错误也要续期：客户端发了数据（只是格式不对），连接是活跃的。
-					_ = _conn.SetReadDeadline(time.Now().Add(10 * time.Minute))
-					continue
-				}
-				// 其它视为连接/IO 错误
+				break
+			}
+			if !quotaLease.AllowMessage() {
+				writer.rejectForQuota(nil, "RPC message quota exceeded", "message-rate")
 				break
 			}
 			// 成功读取一帧，续期读超时：活跃连接不应被 10 分钟 deadline 误杀。
 			_ = _conn.SetReadDeadline(time.Now().Add(10 * time.Minute))
+			var req rpc.JsonRpcRequest
+			if err := json.Unmarshal(frame, &req); err != nil {
+				writer.write(rpc.ErrorResponse(nil, rpc.InvalidRequest, "bad request: "+err.Error(), nil))
+				continue
+			}
 			if jerr := req.Validate(); jerr != nil {
 				writer.write(jerr.ResponseWithID(req.ID))
 				continue
+			}
+			if !quotaLease.AllowCost(rpcRequestCost(&req)) {
+				writer.rejectForQuota(req.ID, "RPC cost quota exceeded", "request-cost")
+				break
 			}
 			dispatchByPermissionWithMeta(c.Request.Context(), writer, inFlight, permissionGroup, meta, &req)
 		}
@@ -301,30 +360,7 @@ func OnRpcRequest(c *gin.Context) {
 	responses := make([]*rpc.JsonRpcResponse, 0, len(requests))
 	for _, rreq := range requests {
 		hasID := rreq.HasID()
-		// 权限与命名空间
-		fc := strings.Split(rreq.Method, ":")
-		if len(fc) == 1 {
-			fc[0] = "common"
-		}
-		allowed := false
-		switch fc[0] {
-		case "guest", "", "rpc", "common":
-			allowed = true
-		case "client":
-			if permissionGroup == "client" || permissionGroup == "admin" {
-				allowed = true
-			}
-		case "admin":
-			if permissionGroup == "admin" {
-				allowed = true
-			}
-		default:
-			if hasID {
-				responses = append(responses, rpc.ErrorResponse(rreq.ID, 401, "Unauthorized", nil))
-			}
-			continue
-		}
-		if !allowed {
+		if !rpcMethodAllowed(permissionGroup, rreq.Method) {
 			if hasID {
 				responses = append(responses, rpc.ErrorResponse(rreq.ID, 401, "Unauthorized", nil))
 			}
@@ -407,29 +443,11 @@ func buildContextMeta(c *gin.Context, permissionGroup string) *rpc.ContextMeta {
 
 // dispatchByPermissionWithMeta 与原函数类似，但会携带 meta 上下文给 handler
 func dispatchByPermissionWithMeta(baseCtx context.Context, writer *queuedRPCWriter, inFlight chan struct{}, permissionGroup string, meta *rpc.ContextMeta, req *rpc.JsonRpcRequest) {
-	fc := strings.Split(req.Method, ":")
-	if len(fc) == 1 {
-		fc[0] = "common"
-	}
 	if baseCtx == nil {
 		baseCtx = context.Background()
 	}
 	ctx := rpc.NewContextWithMeta(baseCtx, meta)
-	allowed := false
-	switch fc[0] {
-	case "guest", "", "rpc", "common":
-		allowed = true
-	case "client":
-		if permissionGroup == "client" || permissionGroup == "admin" {
-			allowed = true
-		}
-	case "admin":
-		if permissionGroup == "admin" {
-			allowed = true
-		}
-	}
-
-	if !allowed {
+	if !rpcMethodAllowed(permissionGroup, req.Method) {
 		if req.HasID() {
 			writer.write(rpc.ErrorResponse(req.ID, 401, "Unauthorized", nil))
 		}
@@ -443,6 +461,67 @@ func dispatchByPermissionWithMeta(baseCtx context.Context, writer *queuedRPCWrit
 		return
 	}
 	dispatchRPCCallAsync(writer, inFlight, ctx, req)
+}
+
+var guestRPCMethods = map[string]struct{}{
+	"rpc.ping":                    {},
+	"rpc.version":                 {},
+	"common:getMe":                {},
+	"common:getPublicInfo":        {},
+	"common:getVersion":           {},
+	"common:getNodes":             {},
+	"common:getNodesLatestStatus": {},
+	"common:getNodeRecentStatus":  {},
+	"common:getRecords":           {},
+}
+
+func rpcMethodAllowed(permission, method string) bool {
+	if permission == "guest" {
+		_, allowed := guestRPCMethods[method]
+		return allowed
+	}
+	namespace := "common"
+	if before, _, found := strings.Cut(method, ":"); found {
+		namespace = before
+	} else if strings.HasPrefix(method, "rpc.") {
+		namespace = "rpc"
+	}
+	switch namespace {
+	case "guest", "", "rpc", "common":
+		return true
+	case "client":
+		return permission == "client" || permission == "admin"
+	case "admin":
+		return permission == "admin"
+	default:
+		return false
+	}
+}
+
+func rpcRequestCost(req *rpc.JsonRpcRequest) int64 {
+	if req == nil {
+		return 1
+	}
+	switch req.Method {
+	case "common:getRecords":
+		return 20
+	case "common:getNodes", "common:getNodesLatestStatus":
+		if params, ok := req.Params.(map[string]interface{}); ok {
+			if uuid, ok := params["uuid"].(string); ok && strings.TrimSpace(uuid) != "" {
+				return 2
+			}
+			if uuids, ok := params["uuids"].([]interface{}); ok && len(uuids) > 0 {
+				return 3
+			}
+		}
+		return 10
+	case "common:getNodeRecentStatus":
+		return 3
+	case "rpc.methods", "rpc.help":
+		return 5
+	default:
+		return 1
+	}
 }
 
 // registry holds method handlers keyed by "namespace:MethodName"

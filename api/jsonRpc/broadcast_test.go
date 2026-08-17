@@ -11,6 +11,7 @@ import (
 
 	"github.com/gorilla/websocket"
 	"github.com/wait/wait/database/dbcore"
+	"github.com/wait/wait/utils/streamlimit"
 	"github.com/wait/wait/ws"
 )
 
@@ -194,5 +195,30 @@ func TestBroadcastConcurrentCloseDoesNotPanic(t *testing.T) {
 
 	for _, w := range writers {
 		UnregisterSubscriber(w)
+	}
+}
+
+func TestQueuedRPCWriterClosesWhenResponseByteQuotaIsExceeded(t *testing.T) {
+	serverConn, clientConn := startWSPair(t)
+	limiter := streamlimit.New(streamlimit.Limits{
+		MaxConnectionsGlobal:          1,
+		MaxConnectionsPerKey:          1,
+		MaxResponseBytesPerConnection: 1,
+	})
+	lease, ok := limiter.Acquire("192.0.2.1")
+	if !ok {
+		t.Fatal("expected quota lease")
+	}
+	defer lease.Release()
+
+	writer := newQueuedRPCWriterWithQuota(ws.NewSafeConn(serverConn), 1, lease)
+	defer writer.close()
+	writer.write(map[string]string{"message": "larger than one byte"})
+
+	_ = clientConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, _, err := clientConn.ReadMessage(); err == nil {
+		t.Fatal("expected response-byte quota to close the WebSocket")
+	} else if closeErr, ok := err.(*websocket.CloseError); !ok || closeErr.Code != websocket.CloseTryAgainLater {
+		t.Fatalf("expected close code %d, got %v", websocket.CloseTryAgainLater, err)
 	}
 }

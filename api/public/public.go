@@ -1,13 +1,13 @@
 package public
 
 import (
-	"crypto/subtle"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/wait/wait/api"
 	"github.com/wait/wait/config"
 	"github.com/wait/wait/database"
+	"github.com/wait/wait/utils/sharetoken"
 )
 
 func GetPublicSettings(c *gin.Context) {
@@ -32,11 +32,11 @@ func GetPublicSettings(c *gin.Context) {
 			return false
 		}
 
-		if allowTempKey == "" || subtle.ConstantTimeCompare([]byte(tempKey), []byte(allowTempKey)) != 1 {
+		if !sharetoken.Matches(tempKey, allowTempKey) {
 			return false
 		}
 		now := time.Now().Unix()
-		return tempKeyExpireTime >= now
+		return tempKeyExpireTime > now
 	}() {
 		p["private_site"] = false
 	}

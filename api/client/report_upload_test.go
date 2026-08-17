@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/gorilla/websocket"
 	"github.com/wait/wait/api"
 	"github.com/wait/wait/common"
 	"github.com/wait/wait/ws"
@@ -168,5 +170,104 @@ func TestUploadReportRejectsMissingClientUUID(t *testing.T) {
 
 	if w.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401 when client_uuid is missing, got %d: %s", w.Code, w.Body.String())
+	}
+}
+
+func TestUploadReportUsesSharedValidationAndQuota(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	resetReportCacheForTest(t)
+	originalAdmission := reportAdmission
+	reportAdmission = newReportAdmissionController(reportQuotaLimits{1, 10, 1 << 20, 10 << 20}, time.Now)
+	t.Cleanup(func() { reportAdmission = originalAdmission })
+
+	const clientUUID = "rest-quota-client"
+	router := gin.New()
+	router.POST("/report", func(c *gin.Context) {
+		c.Set("client_uuid", clientUUID)
+		UploadReport(c)
+	})
+
+	invalidReq := httptest.NewRequest(http.MethodPost, "/report", strings.NewReader(`{"cpu":{"usage":101}}`))
+	invalidResp := httptest.NewRecorder()
+	router.ServeHTTP(invalidResp, invalidReq)
+	if invalidResp.Code != http.StatusBadRequest {
+		t.Fatalf("invalid report status=%d body=%s", invalidResp.Code, invalidResp.Body.String())
+	}
+
+	validBody := `{"cpu":{"usage":1}}`
+	firstReq := httptest.NewRequest(http.MethodPost, "/report", strings.NewReader(validBody))
+	firstResp := httptest.NewRecorder()
+	router.ServeHTTP(firstResp, firstReq)
+	if firstResp.Code != http.StatusTooManyRequests {
+		// The invalid authenticated report above consumes the per-second sample
+		// budget, so the next frame must be throttled before parsing/storage.
+		t.Fatalf("quota status=%d body=%s", firstResp.Code, firstResp.Body.String())
+	}
+	if firstResp.Header().Get("Retry-After") == "" {
+		t.Fatal("expected Retry-After header on report quota response")
+	}
+}
+
+func TestWebSocketReportQuotaPolicyClosesWithTryAgainLater(t *testing.T) {
+	message, closeCode, closeConnection := websocketReportRejection(quotaError("per-node", "sample-rate"))
+	if message != "Report quota exceeded" || closeCode != websocket.CloseTryAgainLater || !closeConnection {
+		t.Fatalf("unexpected quota policy: message=%q code=%d close=%v", message, closeCode, closeConnection)
+	}
+	message, closeCode, closeConnection = websocketReportRejection(common.ErrInvalidReport)
+	if message != "Invalid report" || closeCode != 0 || closeConnection {
+		t.Fatalf("unexpected validation policy: message=%q code=%d close=%v", message, closeCode, closeConnection)
+	}
+}
+
+func TestReportPendingAdmissionEnforcesTokenIPAndGlobalLimits(t *testing.T) {
+	admission := newReportPendingAdmission(2, 1, 2)
+	releaseA, ok := admission.acquire("token-a", "192.0.2.1")
+	if !ok {
+		t.Fatal("expected first pending connection")
+	}
+	if _, ok := admission.acquire("token-a", "192.0.2.2"); ok {
+		t.Fatal("expected per-token pending limit")
+	}
+	releaseB, ok := admission.acquire("token-b", "192.0.2.1")
+	if !ok {
+		t.Fatal("expected second token on same IP within IP limit")
+	}
+	if _, ok := admission.acquire("token-c", "192.0.2.2"); ok {
+		t.Fatal("expected global pending limit")
+	}
+
+	releaseA()
+	releaseA()
+	if releaseC, ok := admission.acquire("token-c", "192.0.2.2"); !ok {
+		t.Fatal("expected released pending lease to be reusable")
+	} else {
+		releaseC()
+	}
+	releaseB()
+}
+
+func TestWebSocketReportRequiresInitialFrameBeforeDeadline(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	originalDeadline := reportHandshakeDeadline
+	reportHandshakeDeadline = 50 * time.Millisecond
+	t.Cleanup(func() { reportHandshakeDeadline = originalDeadline })
+
+	router := gin.New()
+	router.GET("/report", func(c *gin.Context) {
+		c.Set("client_uuid", "handshake-timeout-client")
+		WebSocketReport(c)
+	})
+	server := httptest.NewServer(router)
+	t.Cleanup(server.Close)
+
+	url := "ws" + strings.TrimPrefix(server.URL, "http") + "/report"
+	clientConn, _, err := websocket.DefaultDialer.Dial(url, nil)
+	if err != nil {
+		t.Fatalf("dial report websocket: %v", err)
+	}
+	t.Cleanup(func() { _ = clientConn.Close() })
+	_ = clientConn.SetReadDeadline(time.Now().Add(time.Second))
+	if _, _, err := clientConn.ReadMessage(); err == nil {
+		t.Fatal("expected handshake timeout to close the connection")
 	}
 }

@@ -3,7 +3,6 @@ package api
 import (
 	"bytes"
 	"crypto/sha256"
-	"crypto/subtle"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -20,6 +19,7 @@ import (
 	"github.com/wait/wait/database/auditlog"
 	"github.com/wait/wait/database/clients"
 	logutil "github.com/wait/wait/utils/log"
+	"github.com/wait/wait/utils/sharetoken"
 	"gorm.io/gorm"
 )
 
@@ -221,10 +221,10 @@ func hasTempAccess(c *gin.Context) bool {
 	if err != nil {
 		return false
 	}
-	if allowKey == "" || subtle.ConstantTimeCompare([]byte(tempKey), []byte(allowKey)) != 1 {
+	if !sharetoken.Matches(tempKey, allowKey) {
 		return false
 	}
-	return expireAt >= time.Now().Unix()
+	return expireAt > time.Now().Unix()
 }
 
 func extractClientToken(c *gin.Context) (string, clientTokenSource) {

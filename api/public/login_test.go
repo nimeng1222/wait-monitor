@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -284,4 +285,145 @@ func TestLoginFailsWhenUserLookupFailsAfterPasswordCheck(t *testing.T) {
 		"status":  "error",
 		"message": "Failed to load user information",
 	}, response)
+}
+
+func TestCurrentLoginDelaySaturatesWithoutOverflow(t *testing.T) {
+	maxInt := int(^uint(0) >> 1)
+	if got := currentLoginDelay(maxInt); got != loginThrottleMaxDelay {
+		t.Fatalf("currentLoginDelay(maxInt) = %v, want %v", got, loginThrottleMaxDelay)
+	}
+	if got := currentLoginDelay(loginThrottleFailureThreshold - 1); got != 0 {
+		t.Fatalf("delay below threshold = %v, want 0", got)
+	}
+	if got := saturatedLoginAttemptPressure(maxInt, loginMaxInFlightPerIP); got != maxInt {
+		t.Fatalf("saturated pressure = %d, want %d", got, maxInt)
+	}
+}
+
+func TestReserveLoginAttemptCountsInFlightAtomically(t *testing.T) {
+	resetLoginAttemptStateForTests()
+	t.Cleanup(resetLoginAttemptStateForTests)
+	now := time.Date(2026, 8, 17, 20, 0, 0, 0, time.UTC)
+
+	reservations := make([]*loginAttemptReservation, 0, loginThrottleFailureThreshold)
+	for i := 0; i < loginThrottleFailureThreshold; i++ {
+		reservation, retryAfter := reserveLoginAttempt("192.0.2.1", "same-user", now)
+		if reservation == nil || retryAfter != 0 {
+			t.Fatalf("reservation %d rejected with retryAfter=%v", i+1, retryAfter)
+		}
+		reservations = append(reservations, reservation)
+	}
+	if reservation, retryAfter := reserveLoginAttempt("192.0.2.1", "same-user", now); reservation != nil || retryAfter <= 0 {
+		t.Fatalf("expected concurrent attempt to be rejected, reservation=%v retryAfter=%v", reservation, retryAfter)
+	}
+
+	loginAttemptMu.Lock()
+	ipState := *loginAttemptsByIP["192.0.2.1"]
+	userState := *loginAttemptsByUser["same-user"]
+	loginAttemptMu.Unlock()
+	if ipState.InFlight != loginThrottleFailureThreshold || userState.InFlight != loginThrottleFailureThreshold {
+		t.Fatalf("expected %d in-flight reservations, got IP=%d user=%d", loginThrottleFailureThreshold, ipState.InFlight, userState.InFlight)
+	}
+
+	for _, reservation := range reservations {
+		completeLoginAttempt(reservation, loginAttemptCanceled, now)
+	}
+}
+
+func TestLoginPasswordSlotsBoundGlobalConcurrency(t *testing.T) {
+	releases := make([]func(), 0, loginPasswordMaxConcurrent)
+	for i := 0; i < loginPasswordMaxConcurrent; i++ {
+		release, ok := tryAcquireLoginPasswordSlot()
+		if !ok {
+			t.Fatalf("password slot %d was rejected", i+1)
+		}
+		releases = append(releases, release)
+	}
+	if _, ok := tryAcquireLoginPasswordSlot(); ok {
+		t.Fatalf("password slot %d should be rejected", loginPasswordMaxConcurrent+1)
+	}
+
+	releases[0]()
+	releases[0]()
+	if release, ok := tryAcquireLoginPasswordSlot(); !ok {
+		t.Fatal("released password slot was not reusable")
+	} else {
+		release()
+	}
+	for _, release := range releases[1:] {
+		release()
+	}
+}
+
+func TestSuccessfulLoginReservationPreservesConcurrentAttempt(t *testing.T) {
+	resetLoginAttemptStateForTests()
+	t.Cleanup(resetLoginAttemptStateForTests)
+	now := time.Date(2026, 8, 17, 20, 0, 0, 0, time.UTC)
+
+	first, _ := reserveLoginAttempt("192.0.2.2", "same-user", now)
+	second, _ := reserveLoginAttempt("192.0.2.2", "same-user", now)
+	completeLoginAttempt(first, loginAttemptSucceeded, now)
+	completeLoginAttempt(second, loginAttemptFailed, now)
+
+	loginAttemptMu.Lock()
+	ipState := *loginAttemptsByIP["192.0.2.2"]
+	userState := *loginAttemptsByUser["same-user"]
+	loginAttemptMu.Unlock()
+	if ipState.Failures != 1 || userState.Failures != 1 || ipState.InFlight != 0 || userState.InFlight != 0 {
+		t.Fatalf("concurrent failure was lost after success: IP=%+v user=%+v", ipState, userState)
+	}
+}
+
+func TestLoginRejectsBeforePasswordCheckWhenGlobalSlotsAreFull(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	resetLoginAttemptStateForTests()
+	t.Cleanup(resetLoginAttemptStateForTests)
+
+	releases := make([]func(), 0, loginPasswordMaxConcurrent)
+	for i := 0; i < loginPasswordMaxConcurrent; i++ {
+		release, ok := tryAcquireLoginPasswordSlot()
+		if !ok {
+			t.Fatalf("fill password slot %d", i+1)
+		}
+		releases = append(releases, release)
+	}
+	t.Cleanup(func() {
+		for _, release := range releases {
+			release()
+		}
+	})
+
+	originalGetDisablePasswordLogin := getDisablePasswordLogin
+	originalCheckLoginPassword := checkLoginPassword
+	originalAuditLoginEvent := auditLoginEvent
+	getDisablePasswordLogin = func() (bool, error) { return false, nil }
+	var passwordChecks atomic.Int64
+	checkLoginPassword = func(username, password string) (string, bool) {
+		passwordChecks.Add(1)
+		return "", false
+	}
+	auditLoginEvent = func(ip, uuid, message, msgType string) {}
+	t.Cleanup(func() {
+		getDisablePasswordLogin = originalGetDisablePasswordLogin
+		checkLoginPassword = originalCheckLoginPassword
+		auditLoginEvent = originalAuditLoginEvent
+	})
+
+	router := gin.New()
+	router.POST("/login", Login)
+	body, _ := json.Marshal(LoginRequest{Username: "capacity-user", Password: "password"})
+	request := httptest.NewRequest(http.MethodPost, "/login", bytes.NewReader(body))
+	request.RemoteAddr = "192.0.2.50:1234"
+	recorder := httptest.NewRecorder()
+	router.ServeHTTP(recorder, request)
+
+	if recorder.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429, got %d: %s", recorder.Code, recorder.Body.String())
+	}
+	if recorder.Header().Get("Retry-After") != "1" {
+		t.Fatalf("Retry-After = %q, want 1", recorder.Header().Get("Retry-After"))
+	}
+	if got := passwordChecks.Load(); got != 0 {
+		t.Fatalf("password check ran %d times while capacity was full", got)
+	}
 }

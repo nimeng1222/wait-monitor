@@ -30,6 +30,7 @@ import (
 	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+	gproto "google.golang.org/protobuf/proto"
 	"gorm.io/gorm"
 )
 
@@ -357,8 +358,13 @@ func (s *nezhaCompatServer) ReportSystemState(stream proto.NezhaService_ReportSy
 		// refresh presence TTL on every frame
 		ws.KeepAlivePresence(uuid, connID, 30*time.Second)
 		if err := ingestState(uuid, st); err != nil {
-			// still ack to avoid client stuck; log error
 			log.Printf("Nezha ingest state error: %v", err)
+			switch {
+			case errors.Is(err, apiClient.ErrReportQuotaExceeded):
+				return status.Error(codes.ResourceExhausted, "client report quota exceeded")
+			case errors.Is(err, common.ErrInvalidReport):
+				return status.Error(codes.InvalidArgument, "invalid client report")
+			}
 		}
 		if err := stream.Send(&proto.Receipt{Proced: true}); err != nil {
 			return err
@@ -463,8 +469,56 @@ func upsertClientFromHost(uuid, secret string, h *proto.Host) error {
 	return db.Model(&models.Client{}).Where("uuid = ?", uuid).Updates(updates).Error
 }
 
-// ingestState maps Nezha State into common.Report then saves a Record
+func checkedStateInt64(name string, value uint64) (int64, error) {
+	if value > uint64(math.MaxInt64) {
+		return 0, fmt.Errorf("%w: %s exceeds int64 range", common.ErrInvalidReport, name)
+	}
+	return int64(value), nil
+}
+
+func checkedStateInt(name string, value uint64) (int, error) {
+	maxInt := uint64(^uint(0) >> 1)
+	if value > maxInt {
+		return 0, fmt.Errorf("%w: %s exceeds int range", common.ErrInvalidReport, name)
+	}
+	return int(value), nil
+}
+
+func validateNezhaStateArrays(st *proto.State) error {
+	if len(st.Gpu) > 64 {
+		return fmt.Errorf("%w: gpu array has too many entries", common.ErrInvalidReport)
+	}
+	for i, utilization := range st.Gpu {
+		if math.IsNaN(utilization) || math.IsInf(utilization, 0) || utilization < 0 || utilization > 100 {
+			return fmt.Errorf("%w: gpu[%d] is outside the supported range", common.ErrInvalidReport, i)
+		}
+	}
+	if len(st.Temperatures) > 256 {
+		return fmt.Errorf("%w: temperatures array has too many entries", common.ErrInvalidReport)
+	}
+	for i, sensor := range st.Temperatures {
+		if sensor == nil {
+			return fmt.Errorf("%w: temperatures[%d] is nil", common.ErrInvalidReport, i)
+		}
+		if len(sensor.Name) > 256 {
+			return fmt.Errorf("%w: temperatures[%d].name is too long", common.ErrInvalidReport, i)
+		}
+		if math.IsNaN(sensor.Temperature) || math.IsInf(sensor.Temperature, 0) || sensor.Temperature < -273 || sensor.Temperature > 2000 {
+			return fmt.Errorf("%w: temperatures[%d] is outside the supported range", common.ErrInvalidReport, i)
+		}
+	}
+	return nil
+}
+
+// ingestState maps Nezha State into the same validated and quota-controlled
+// cache path as native Agent reports. review-2026-08-16 P1-9
 func ingestState(uuid string, st *proto.State) error {
+	if st == nil {
+		return fmt.Errorf("%w: missing Nezha state", common.ErrInvalidReport)
+	}
+	if err := validateNezhaStateArrays(st); err != nil {
+		return err
+	}
 	// 用 clients 包的 TTL 缓存（review-P1 #13）：Nezha agent 通常 1s 一帧，
 	// 原来每帧 db.Where("uuid = ?", uuid).First(&client) 是每秒 N 次纯冗余读
 	// （mem/swap/disk total 变化频率是天级）。改成在 30s 缓存的全量列表里查 uuid，
@@ -485,26 +539,74 @@ func ingestState(uuid string, st *proto.State) error {
 	if !found {
 		return errors.New("unauthorized: client is not pre-registered")
 	}
-	rep := common.Report{
-		CPU:  common.CPUReport{Usage: st.Cpu},
-		Ram:  common.RamReport{Total: client.MemTotal, Used: int64(st.MemUsed)},
-		Swap: common.RamReport{Total: client.SwapTotal, Used: int64(st.SwapUsed)},
-		Load: common.LoadReport{Load1: st.Load1, Load5: st.Load5, Load15: st.Load15},
-		Disk: common.DiskReport{Total: client.DiskTotal, Used: int64(st.DiskUsed)},
-		Network: common.NetworkReport{
-			Up:        int64(st.NetOutSpeed),
-			Down:      int64(st.NetInSpeed),
-			TotalUp:   int64(st.NetOutTransfer),
-			TotalDown: int64(st.NetInTransfer),
-		},
-		Uptime:    int64(st.Uptime),
-		Process:   int(st.ProcessCount),
-		UpdatedAt: time.Now(),
+	memUsed, err := checkedStateInt64("mem_used", st.MemUsed)
+	if err != nil {
+		return err
 	}
-	// 更新实时缓存供前端使用
+	swapUsed, err := checkedStateInt64("swap_used", st.SwapUsed)
+	if err != nil {
+		return err
+	}
+	diskUsed, err := checkedStateInt64("disk_used", st.DiskUsed)
+	if err != nil {
+		return err
+	}
+	netOutSpeed, err := checkedStateInt64("net_out_speed", st.NetOutSpeed)
+	if err != nil {
+		return err
+	}
+	netInSpeed, err := checkedStateInt64("net_in_speed", st.NetInSpeed)
+	if err != nil {
+		return err
+	}
+	netOutTransfer, err := checkedStateInt64("net_out_transfer", st.NetOutTransfer)
+	if err != nil {
+		return err
+	}
+	netInTransfer, err := checkedStateInt64("net_in_transfer", st.NetInTransfer)
+	if err != nil {
+		return err
+	}
+	uptime, err := checkedStateInt64("uptime", st.Uptime)
+	if err != nil {
+		return err
+	}
+	processCount, err := checkedStateInt("process_count", st.ProcessCount)
+	if err != nil {
+		return err
+	}
+	tcpCount, err := checkedStateInt("tcp_conn_count", st.TcpConnCount)
+	if err != nil {
+		return err
+	}
+	udpCount, err := checkedStateInt("udp_conn_count", st.UdpConnCount)
+	if err != nil {
+		return err
+	}
+	rep := common.Report{
+		UUID: uuid,
+		CPU:  common.CPUReport{Usage: st.Cpu},
+		Ram:  common.RamReport{Total: client.MemTotal, Used: memUsed},
+		Swap: common.RamReport{Total: client.SwapTotal, Used: swapUsed},
+		Load: common.LoadReport{Load1: st.Load1, Load5: st.Load5, Load15: st.Load15},
+		Disk: common.DiskReport{Total: client.DiskTotal, Used: diskUsed},
+		Network: common.NetworkReport{
+			Up:        netOutSpeed,
+			Down:      netInSpeed,
+			TotalUp:   netOutTransfer,
+			TotalDown: netInTransfer,
+		},
+		Connections: common.ConnectionsReport{TCP: tcpCount, UDP: udpCount},
+		Uptime:      uptime,
+		Process:     processCount,
+		UpdatedAt:   time.Now(),
+	}
+	if err := apiClient.SaveClientReportWithSize(uuid, rep, int64(gproto.Size(st))); err != nil {
+		return err
+	}
+	// Only validated and admitted reports may update the realtime snapshot.
 	ws.SetLatestReport(uuid, &rep)
-	// 写入内存缓存，入库交由定时聚合任务处理
-	return apiClient.SaveClientReport(uuid, rep)
+	return nil
 }
 
 // ReportGeoIP: 保存 Agent 上报的 IP，并回填国家码/面板启动时间

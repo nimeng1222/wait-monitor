@@ -20,6 +20,9 @@ const (
 	// maxHoursDefault is the default time window limit for JSON-RPC record queries.
 	// Setting a reasonable upper bound prevents accidental full-table scans.
 	maxHoursDefault = 168 // 7 days
+	// guestMaxHours limits anonymous history queries to one day. Authenticated
+	// clients and administrators retain the existing seven-day window.
+	guestMaxHours = 24
 	// maxMaxCount is the maximum allowed value for maxCount parameter.
 	// Non-positive values use defaultMaxCount; larger values are capped here.
 	maxMaxCount = 20000
@@ -39,6 +42,10 @@ func init() {
 
 func getRecords(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
 	meta := rpc.MetaFromContext(ctx)
+	permission := ""
+	if meta != nil {
+		permission = meta.Permission
+	}
 	var params struct {
 		Type     string `json:"type"`      // "load" | "ping"; default "load"
 		UUID     string `json:"uuid"`      // client uuid; empty = all clients
@@ -61,19 +68,19 @@ func getRecords(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpc
 		return nil, rpc.MakeError(rpc.InvalidParams, "Invalid type, expected 'load' or 'ping'", params.Type)
 	}
 
-	startTime, endTime, timeErr := resolveRecordQueryWindow(time.Now(), params.Hours, params.Start, params.End)
+	startTime, endTime, timeErr := resolveRecordQueryWindowForPermission(time.Now(), params.Hours, params.Start, params.End, permission)
 	if timeErr != nil {
 		return nil, timeErr
 	}
 
-	maxCount := normalizeRecordMaxCount(params.MaxCount)
+	maxCount := normalizeRecordMaxCountForPermission(params.MaxCount, permission)
 	if !tryAcquireHistoryQuerySlot(ctx, historyQuerySlots) {
 		return nil, rpc.MakeError(http.StatusTooManyRequests, "Too many concurrent history queries", nil)
 	}
 	defer releaseHistoryQuerySlot(historyQuerySlots)
 
 	// Hidden filtering for non-admin
-	isAdmin := meta.Permission == "admin"
+	isAdmin := permission == "admin"
 	hidden := map[string]bool{}
 	if !isAdmin {
 		// 仅查询 hidden 集合（SELECT uuid WHERE hidden），避免为过滤 hidden 而全表扫描（review-fix P-M2）。
@@ -537,6 +544,18 @@ func getLoadRecordsCombined(ctx context.Context, uuid string, start, end time.Ti
 }
 
 func resolveRecordQueryWindow(now time.Time, hours int, startRaw, endRaw string) (time.Time, time.Time, *rpc.JsonRpcError) {
+	return resolveRecordQueryWindowWithMaxHours(now, hours, startRaw, endRaw, maxHoursDefault)
+}
+
+func resolveRecordQueryWindowForPermission(now time.Time, hours int, startRaw, endRaw, permission string) (time.Time, time.Time, *rpc.JsonRpcError) {
+	maxHours := maxHoursDefault
+	if permission == "guest" {
+		maxHours = guestMaxHours
+	}
+	return resolveRecordQueryWindowWithMaxHours(now, hours, startRaw, endRaw, maxHours)
+}
+
+func resolveRecordQueryWindowWithMaxHours(now time.Time, hours int, startRaw, endRaw string, maxHours int) (time.Time, time.Time, *rpc.JsonRpcError) {
 	var start, end time.Time
 	if startRaw != "" || endRaw != "" {
 		end = now
@@ -559,8 +578,8 @@ func resolveRecordQueryWindow(now time.Time, hours int, startRaw, endRaw string)
 		if hours <= 0 {
 			hours = 1
 		}
-		if hours > maxHoursDefault {
-			hours = maxHoursDefault
+		if hours > maxHours {
+			hours = maxHours
 		}
 		end = now
 		start = end.Add(-time.Duration(hours) * time.Hour)
@@ -569,7 +588,7 @@ func resolveRecordQueryWindow(now time.Time, hours int, startRaw, endRaw string)
 	if start.After(end) {
 		return time.Time{}, time.Time{}, rpc.MakeError(rpc.InvalidParams, "Start time must not be after end time", nil)
 	}
-	maxWindow := time.Duration(maxHoursDefault) * time.Hour
+	maxWindow := time.Duration(maxHours) * time.Hour
 	if end.Sub(start) > maxWindow {
 		start = end.Add(-maxWindow)
 	}
@@ -584,6 +603,14 @@ func normalizeRecordMaxCount(maxCount int) int {
 		return maxMaxCount
 	}
 	return maxCount
+}
+
+func normalizeRecordMaxCountForPermission(maxCount int, permission string) int {
+	normalized := normalizeRecordMaxCount(maxCount)
+	if permission == "guest" && normalized > defaultMaxCount {
+		return defaultMaxCount
+	}
+	return normalized
 }
 
 func tryAcquireHistoryQuerySlot(ctx context.Context, slots chan struct{}) bool {

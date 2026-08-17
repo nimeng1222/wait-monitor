@@ -29,9 +29,13 @@ const maxHTTPResponseBytes = 1 << 20
 
 var (
 	running                sync.Map
+	notificationDeliveries sync.Map
+	deliveredUnconfirmed   sync.Map
 	getOpenAIRelay         = dmonitoring.GetOpenAIRelay
 	decryptOpenAIAPIKey    = secretstore.Decrypt
 	newSyntheticHTTPClient = httpguard.NewSafeClient
+	sendNotification       = messageSender.SendTextMessage
+	confirmNotification    = dmonitoring.ConfirmSyntheticNotification
 )
 
 // NormalizeAndValidate applies stable defaults and rejects configurations that
@@ -99,8 +103,8 @@ func NormalizeAndValidate(check *models.SyntheticCheck) error {
 		}
 	case "openai":
 		parsed, err := url.Parse(check.Target)
-		if err != nil || parsed.Hostname() == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.User != nil {
-			return fmt.Errorf("OpenAI target must be an http(s) URL without credentials")
+		if err != nil || parsed.Hostname() == "" || parsed.Scheme != "https" || parsed.User != nil {
+			return fmt.Errorf("OpenAI target must be an HTTPS URL without credentials")
 		}
 		if check.OpenAIRelayID == 0 {
 			return fmt.Errorf("relay_id is required for OpenAI checks")
@@ -191,12 +195,37 @@ func ExecuteAndRecord(parent context.Context, check models.SyntheticCheck) (mode
 	}
 	if notification != nil {
 		go func(n dmonitoring.Notification) {
-			if err := messageSender.SendTextMessage(n.Message, n.Title); err != nil {
+			if err := deliverNotification(n); err != nil {
 				log.Printf("[synthetic] send notification failed: %v", err)
 			}
 		}(*notification)
 	}
 	return result, nil
+}
+
+func deliverNotification(notification dmonitoring.Notification) error {
+	if notification.DedupeKey == "" {
+		return fmt.Errorf("synthetic notification has no dedupe key")
+	}
+	if _, loaded := notificationDeliveries.LoadOrStore(notification.DedupeKey, struct{}{}); loaded {
+		return nil
+	}
+	defer notificationDeliveries.Delete(notification.DedupeKey)
+
+	delivered := notification
+	if pending, sent := deliveredUnconfirmed.Load(notification.DedupeKey); sent {
+		delivered = pending.(dmonitoring.Notification)
+	} else {
+		if err := sendNotification(notification.Message, notification.Title); err != nil {
+			return err
+		}
+		deliveredUnconfirmed.Store(notification.DedupeKey, notification)
+	}
+	if err := confirmNotification(delivered, time.Now()); err != nil {
+		return err
+	}
+	deliveredUnconfirmed.Delete(notification.DedupeKey)
+	return nil
 }
 
 func probe(ctx context.Context, check models.SyntheticCheck) models.SyntheticResult {
@@ -283,6 +312,12 @@ type openAIResponse struct {
 }
 
 func probeOpenAI(ctx context.Context, check models.SyntheticCheck) models.SyntheticResult {
+	// Do not send a decrypted API key to legacy rows or hand-edited checks that
+	// bypass relay normalization. review-2026-08-16 P2-26
+	targetURL, parseErr := url.Parse(check.Target)
+	if parseErr != nil || targetURL.Hostname() == "" || targetURL.Scheme != "https" || targetURL.User != nil {
+		return openAIFailure("network_error", 0, "OpenAI relay must use HTTPS")
+	}
 	relay, err := getOpenAIRelay(check.OpenAIRelayID)
 	if err != nil {
 		return openAIFailure("service_error", 0, "Relay configuration is unavailable")

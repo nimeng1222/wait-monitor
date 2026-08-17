@@ -263,8 +263,8 @@ func normalizeOpenAIRelayInput(input openAIRelayInput) (models.OpenAIRelay, []st
 		return models.OpenAIRelay{}, nil, errors.New("name must not contain control characters")
 	}
 	parsed, err := url.Parse(input.BaseURL)
-	if err != nil || parsed.Hostname() == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
-		return models.OpenAIRelay{}, nil, errors.New("base_url must be an http(s) URL without credentials, query, or fragment")
+	if err != nil || parsed.Hostname() == "" || parsed.Scheme != "https" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return models.OpenAIRelay{}, nil, errors.New("base_url must be an HTTPS URL without credentials, query, or fragment")
 	}
 	if len(input.BaseURL)+len("/chat/completions") > 2048 {
 		return models.OpenAIRelay{}, nil, errors.New("base_url is too long")

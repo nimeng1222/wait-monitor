@@ -3,6 +3,8 @@ package httpguard
 import (
 	"context"
 	"net"
+	"net/http"
+	"net/url"
 	"testing"
 	"time"
 )
@@ -67,5 +69,16 @@ func TestPublicOnlyDialContextRejectsUnspecified(t *testing.T) {
 	defer cancel()
 	if _, err := PublicOnlyDialContext(ctx, "tcp", "0.0.0.0:80"); err == nil {
 		t.Fatal("expected unspecified address dial to be rejected")
+	}
+}
+
+func TestNewSafeClientRejectsHTTPSDowngradeRedirect(t *testing.T) {
+	client := NewSafeClient(time.Second)
+	from, _ := url.Parse("https://relay.example/start")
+	to, _ := url.Parse("http://relay.example/cleartext")
+	req := &http.Request{URL: to}
+	via := []*http.Request{{URL: from}}
+	if err := client.CheckRedirect(req, via); err == nil {
+		t.Fatal("expected HTTPS to HTTP redirect to be rejected")
 	}
 }

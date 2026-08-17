@@ -23,3 +23,38 @@ func TestAverageReportDoesNotMutateInputOrder(t *testing.T) {
 		}
 	}
 }
+
+func TestAverageGPUReportsUsesStableDeviceIDAcrossArrayReordering(t *testing.T) {
+	reports := []common.Report{
+		{GPU: &common.GPUDetailReport{Count: 2, DetailedInfo: []common.GPUDeviceInfo{
+			{DeviceID: "amd:uid:a", Name: "GPU A", Utilization: 10},
+			{DeviceID: "nvidia:uuid:b", Name: "GPU B", Utilization: 20},
+		}}},
+		{GPU: &common.GPUDetailReport{Count: 2, DetailedInfo: []common.GPUDeviceInfo{
+			{DeviceID: "nvidia:uuid:b", Name: "GPU B", Utilization: 40},
+			{DeviceID: "amd:uid:a", Name: "GPU A", Utilization: 30},
+		}}},
+	}
+
+	got := AverageGPUReports("node", time.Now(), reports, 0)
+	if len(got) != 2 {
+		t.Fatalf("GPU records = %d, want 2", len(got))
+	}
+	if got[0].DeviceID != "amd:uid:a" || got[0].Utilization != 20 {
+		t.Fatalf("GPU A aggregation = %#v", got[0])
+	}
+	if got[1].DeviceID != "nvidia:uuid:b" || got[1].Utilization != 30 {
+		t.Fatalf("GPU B aggregation = %#v", got[1])
+	}
+}
+
+func TestAverageGPUReportsKeepsLegacyIndexFallback(t *testing.T) {
+	reports := []common.Report{{GPU: &common.GPUDetailReport{Count: 2, DetailedInfo: []common.GPUDeviceInfo{
+		{Name: "legacy A", Utilization: 10},
+		{Name: "legacy B", Utilization: 20},
+	}}}}
+	got := AverageGPUReports("node", time.Now(), reports, 0)
+	if len(got) != 2 || got[0].DeviceIndex != 0 || got[1].DeviceIndex != 1 {
+		t.Fatalf("legacy GPU aggregation = %#v", got)
+	}
+}

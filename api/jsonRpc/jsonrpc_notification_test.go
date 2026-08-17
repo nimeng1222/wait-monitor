@@ -94,3 +94,18 @@ func TestHTTPBatchKeepsArrayShapeAfterFilteringNotifications(t *testing.T) {
 		t.Fatalf("expected only id=7 response, got %#v", responses)
 	}
 }
+
+func TestHTTPGuestCannotEnumerateRPCMethods(t *testing.T) {
+	recorder := performRPCPost(t, `{"jsonrpc":"2.0","id":9,"method":"rpc.methods"}`)
+
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("expected HTTP 200 JSON-RPC envelope, got %d: %s", recorder.Code, recorder.Body.String())
+	}
+	var response rpc.JsonRpcResponse
+	if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if response.Error == nil || response.Error.Code != http.StatusUnauthorized {
+		t.Fatalf("expected unauthorized RPC error, got %#v", response)
+	}
+}

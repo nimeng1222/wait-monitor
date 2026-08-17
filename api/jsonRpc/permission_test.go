@@ -87,6 +87,48 @@ func TestOnInternalRequestAllowsGuestToCallCommonNamespace(t *testing.T) {
 	}
 }
 
+func TestRPCMethodAllowedUsesExplicitGuestAllowlist(t *testing.T) {
+	tests := []struct {
+		permission string
+		method     string
+		want       bool
+	}{
+		{permission: "guest", method: "rpc.ping", want: true},
+		{permission: "guest", method: "common:getRecords", want: true},
+		{permission: "guest", method: "rpc.methods", want: false},
+		{permission: "guest", method: "common:nonExistentMethod", want: false},
+		{permission: "client", method: "client:report", want: true},
+		{permission: "client", method: "admin:listClients", want: false},
+		{permission: "admin", method: "admin:listClients", want: true},
+	}
+	for _, test := range tests {
+		if got := rpcMethodAllowed(test.permission, test.method); got != test.want {
+			t.Errorf("rpcMethodAllowed(%q, %q) = %t, want %t", test.permission, test.method, got, test.want)
+		}
+	}
+}
+
+func TestRPCRequestCostClassifiesExpensiveMethods(t *testing.T) {
+	tests := []struct {
+		request *rpc.JsonRpcRequest
+		want    int64
+	}{
+		{request: nil, want: 1},
+		{request: rpc.NewRequest(1, "common:getRecords", nil), want: 20},
+		{request: rpc.NewRequest(1, "common:getNodes", nil), want: 10},
+		{request: rpc.NewRequest(1, "common:getNodes", map[string]any{"uuid": "node-1"}), want: 2},
+		{request: rpc.NewRequest(1, "common:getNodesLatestStatus", map[string]any{"uuids": []any{"node-1", "node-2"}}), want: 3},
+		{request: rpc.NewRequest(1, "common:getNodeRecentStatus", nil), want: 3},
+		{request: rpc.NewRequest(1, "rpc.help", nil), want: 5},
+		{request: rpc.NewRequest(1, "rpc.ping", nil), want: 1},
+	}
+	for _, test := range tests {
+		if got := rpcRequestCost(test.request); got != test.want {
+			t.Errorf("rpcRequestCost(%v) = %d, want %d", test.request, got, test.want)
+		}
+	}
+}
+
 // TestParseRequestsRejectsEmptyBody ensures that an empty body is properly
 // rejected as a parse error.
 func TestParseRequestsRejectsEmptyBody(t *testing.T) {

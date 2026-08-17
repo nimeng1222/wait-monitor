@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -87,6 +88,12 @@ func NewSafeClient(timeout time.Duration) *http.Client {
 			}
 			if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
 				return fmt.Errorf("redirect to non-http(s) scheme is not allowed")
+			}
+			// A relay checked as HTTPS must never hand the credential to a
+			// plaintext hop. HTTP remains available only when it was the
+			// explicitly configured initial scheme.
+			if len(via) > 0 && strings.EqualFold(via[len(via)-1].URL.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
+				return fmt.Errorf("redirect from https to http is not allowed")
 			}
 			return nil
 		},

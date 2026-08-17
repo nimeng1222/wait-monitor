@@ -145,40 +145,56 @@ func topkInt64Sum(vals []int64, k int) int64 {
 	return sum
 }
 
-// AverageGPUReports 使用与 AverageReport 相同的聚合逻辑处理GPU数据
-// 返回每个GPU设备的聚合记录
+type gpuAggregateKey struct {
+	DeviceID    string
+	LegacyIndex int
+}
+
+type gpuAggregateData struct {
+	DeviceID    string
+	DeviceIndex int
+	DeviceName  string
+	MemTotal    []int64
+	MemUsed     []int64
+	Utilization []float64
+	Temperature []int
+}
+
+// AverageGPUReports 使用与 AverageReport 相同的聚合逻辑处理GPU数据。
+// 新 Agent 按稳定 device_id 聚合；旧 Agent 缺少 ID 时继续按数组索引兼容。
+// review-2026-08-16 P2-14
 func AverageGPUReports(uuid string, time time.Time, reports []common.Report, topPercentage float64) []models.GPURecord {
 	if len(reports) == 0 {
 		return []models.GPURecord{}
 	}
 
 	// 收集所有GPU设备数据
-	deviceData := make(map[int]struct {
-		DeviceName  string
-		MemTotal    []int64
-		MemUsed     []int64
-		Utilization []float64
-		Temperature []int
-	})
+	deviceData := make(map[gpuAggregateKey]gpuAggregateData)
 
 	for _, report := range reports {
 		if report.GPU != nil && len(report.GPU.DetailedInfo) > 0 {
 			for idx, gpu := range report.GPU.DetailedInfo {
-				if _, exists := deviceData[idx]; !exists {
-					deviceData[idx] = struct {
-						DeviceName  string
-						MemTotal    []int64
-						MemUsed     []int64
-						Utilization []float64
-						Temperature []int
-					}{DeviceName: gpu.Name}
+				key := gpuAggregateKey{DeviceID: gpu.DeviceID}
+				if gpu.DeviceID == "" {
+					key.LegacyIndex = idx
 				}
-				data := deviceData[idx]
+				if _, exists := deviceData[key]; !exists {
+					deviceData[key] = gpuAggregateData{
+						DeviceID:    gpu.DeviceID,
+						DeviceIndex: idx,
+						DeviceName:  gpu.Name,
+					}
+				}
+				data := deviceData[key]
+				// Prefer the latest non-empty display name without changing identity.
+				if gpu.Name != "" {
+					data.DeviceName = gpu.Name
+				}
 				data.MemTotal = append(data.MemTotal, gpu.MemoryTotal)
 				data.MemUsed = append(data.MemUsed, gpu.MemoryUsed)
 				data.Utilization = append(data.Utilization, gpu.Utilization)
 				data.Temperature = append(data.Temperature, gpu.Temperature)
-				deviceData[idx] = data
+				deviceData[key] = data
 			}
 		}
 	}
@@ -256,12 +272,13 @@ func AverageGPUReports(uuid string, time time.Time, reports []common.Report, top
 
 	// 生成每个设备的聚合记录
 	var result []models.GPURecord
-	for deviceIndex, data := range deviceData {
+	for _, data := range deviceData {
 		if len(data.MemTotal) > 0 {
 			record := models.GPURecord{
 				Client:      uuid,
 				Time:        models.FromTime(time),
-				DeviceIndex: deviceIndex,
+				DeviceID:    data.DeviceID,
+				DeviceIndex: data.DeviceIndex,
 				DeviceName:  data.DeviceName,
 				MemTotal:    sumAndSortInt64(data.MemTotal, topPercentage),
 				MemUsed:     sumAndSortInt64(data.MemUsed, topPercentage),
@@ -271,6 +288,12 @@ func AverageGPUReports(uuid string, time time.Time, reports []common.Report, top
 			result = append(result, record)
 		}
 	}
+	sort.Slice(result, func(i, j int) bool {
+		if result[i].DeviceID != result[j].DeviceID {
+			return result[i].DeviceID < result[j].DeviceID
+		}
+		return result[i].DeviceIndex < result[j].DeviceIndex
+	})
 
 	return result
 }

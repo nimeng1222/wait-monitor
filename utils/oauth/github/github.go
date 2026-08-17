@@ -1,7 +1,6 @@
 package github
 
 import (
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -70,15 +69,20 @@ func (g *Github) OnCallback(ctx *gin.Context, state string, query map[string]str
 		"code":          {code},
 	}
 
-	req, _ := http.NewRequest("POST", tokenURL, nil)
+	requestCtx, cancel := factory.RequestContext(ctx.Request.Context())
+	defer cancel()
+	client := factory.HTTPClient()
+	req, err := http.NewRequestWithContext(requestCtx, http.MethodPost, tokenURL, nil)
+	if err != nil {
+		return factory.OidcCallback{}, fmt.Errorf("failed to prepare access token request")
+	}
 	req.URL.RawQuery = data.Encode()
 	req.Header.Set("Accept", "application/json")
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return factory.OidcCallback{}, fmt.Errorf("failed to get access token: %s", utils.DataMasking(err.Error(), []string{g.Addition.ClientSecret, g.Addition.ClientId}))
 	}
-	defer resp.Body.Close()
 
 	var tokenResp struct {
 		AccessToken string `json:"access_token"`
@@ -86,23 +90,28 @@ func (g *Github) OnCallback(ctx *gin.Context, state string, query map[string]str
 		Scope       string `json:"scope"`
 	}
 
-	if err := json.NewDecoder(resp.Body).Decode(&tokenResp); err != nil {
+	if err := factory.DecodeJSONResponse(resp, &tokenResp); err != nil {
 		return factory.OidcCallback{}, fmt.Errorf("failed to parse access token response: %s", utils.DataMasking(err.Error(), []string{g.Addition.ClientSecret, g.Addition.ClientId}))
+	}
+	if tokenResp.AccessToken == "" {
+		return factory.OidcCallback{}, fmt.Errorf("access token response did not contain an access token")
 	}
 
 	// 获取用户信息
-	userReq, _ := http.NewRequest("GET", "https://api.github.com/user", nil)
+	userReq, err := http.NewRequestWithContext(requestCtx, http.MethodGet, "https://api.github.com/user", nil)
+	if err != nil {
+		return factory.OidcCallback{}, fmt.Errorf("failed to prepare user info request")
+	}
 	userReq.Header.Set("Authorization", "Bearer "+tokenResp.AccessToken)
 	userReq.Header.Set("Accept", "application/json")
 
-	userResp, err := http.DefaultClient.Do(userReq)
+	userResp, err := client.Do(userReq)
 	if err != nil {
 		return factory.OidcCallback{}, fmt.Errorf("failed to get user info: %v", err)
 	}
-	defer userResp.Body.Close()
 
 	var githubUser GitHubUser
-	if err := json.NewDecoder(userResp.Body).Decode(&githubUser); err != nil {
+	if err := factory.DecodeJSONResponse(userResp, &githubUser); err != nil {
 		return factory.OidcCallback{}, fmt.Errorf("failed to parse user info response: %v", err)
 	}
 

@@ -3,7 +3,7 @@ package client
 import (
 	"bytes"
 	"encoding/json"
-	"fmt"
+	"errors"
 	"io"
 	"log/slog"
 	"sync"
@@ -13,7 +13,6 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
-	"github.com/patrickmn/go-cache"
 	"github.com/wait/wait/api"
 	"github.com/wait/wait/common"
 	"github.com/wait/wait/database/models"
@@ -22,6 +21,7 @@ import (
 	"github.com/wait/wait/utils/connectionregistry"
 	logutil "github.com/wait/wait/utils/log"
 	"github.com/wait/wait/utils/notifier"
+	"github.com/wait/wait/utils/streamlimit"
 	"github.com/wait/wait/ws"
 )
 
@@ -29,12 +29,53 @@ import (
 // 与 /api/rpc2 和 agent 侧保持一致（1MiB）。review-2026-07-26 复审
 const clientReportReadLimit int64 = 1 << 20
 
+var reportHandshakeDeadline = 10 * time.Second
+
 const (
 	defaultReadWait    = 11 * time.Second
 	minReadWait        = 11 * time.Second
 	maxReadWait        = 5 * time.Minute
 	readWaitMultiplier = 3.0
 )
+
+type reportPendingAdmission struct {
+	byToken *streamlimit.Limiter
+	byIP    *streamlimit.Limiter
+}
+
+func newReportPendingAdmission(maxGlobal, maxPerToken, maxPerIP int) *reportPendingAdmission {
+	return &reportPendingAdmission{
+		byToken: streamlimit.New(streamlimit.Limits{MaxConnectionsPerKey: maxPerToken}),
+		byIP: streamlimit.New(streamlimit.Limits{
+			MaxConnectionsGlobal: maxGlobal,
+			MaxConnectionsPerKey: maxPerIP,
+		}),
+	}
+}
+
+func (admission *reportPendingAdmission) acquire(token, remoteIP string) (func(), bool) {
+	if admission == nil {
+		return func() {}, true
+	}
+	tokenLease, ok := admission.byToken.Acquire(token)
+	if !ok {
+		return func() {}, false
+	}
+	ipLease, ok := admission.byIP.Acquire(remoteIP)
+	if !ok {
+		tokenLease.Release()
+		return func() {}, false
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			tokenLease.Release()
+			ipLease.Release()
+		})
+	}, true
+}
+
+var reportPending = newReportPendingAdmission(128, 2, 8)
 
 func heartbeatIntervalToReadWait(intervalSeconds float64) time.Duration {
 	if intervalSeconds <= 0 {
@@ -133,24 +174,15 @@ func UploadReport(c *gin.Context) {
 		return
 	}
 
-	var report common.Report
-	err = json.Unmarshal(bodyBytes, &report)
-	if err != nil {
-		api.RespondError(c, http.StatusBadRequest, "Invalid request body")
-		return
-	}
-	report.UpdatedAt = time.Now()
-
 	uuid := api.ClientUUIDFromContext(c)
 	if uuid == "" {
 		api.RespondError(c, http.StatusUnauthorized, "Unauthorized")
 		return
 	}
-	report.UUID = uuid
-
-	err = SaveClientReport(uuid, report)
+	report, err := IngestClientReportJSON(uuid, bodyBytes)
 	if err != nil {
-		api.RespondError(c, http.StatusInternalServerError, fmt.Sprintf("%v", err))
+		logReportRejection("rest", uuid, c.ClientIP(), len(bodyBytes), err)
+		respondReportError(c, err)
 		return
 	}
 	ws.SetLatestReport(uuid, &report)
@@ -171,9 +203,25 @@ func WebSocketReport(c *gin.Context) {
 			return ws.CheckAgentOrigin(r)
 		},
 	}
+	// 从中间件上下文获取已认证的 client UUID（IdentityMiddleware 已验证 token）。
+	uuid := api.ClientUUIDFromContext(c)
+	if uuid == "" {
+		api.RespondError(c, http.StatusUnauthorized, "Unauthorized")
+		return
+	}
+	// 首帧前的连接只占用有限 pending 配额；首帧读到后释放，active 生命周期由
+	// connectionregistry + connectedClients 管理。review-2026-08-16 P2-22
+	releasePending, admitted := reportPending.acquire(uuid, c.ClientIP())
+	if !admitted {
+		c.Header("Retry-After", "1")
+		api.RespondError(c, http.StatusTooManyRequests, "Too many pending report connections")
+		return
+	}
+
 	// Upgrade the HTTP connection to a WebSocket connection
 	unsafeConn, err := upgrader.Upgrade(c.Writer, c.Request, nil)
 	if err != nil {
+		releasePending()
 		api.RespondErrorInternal(c, http.StatusBadRequest, "Failed to upgrade to WebSocket.", err)
 		return
 	}
@@ -184,23 +232,21 @@ func WebSocketReport(c *gin.Context) {
 	conn.SetReadLimit(clientReportReadLimit)
 	defer conn.Close()
 
-	// 从中间件上下文获取已认证的 client UUID（IdentityMiddleware 已验证 token）
-	uuid := api.ClientUUIDFromContext(c)
-	if uuid == "" {
-		conn.WriteJSON(gin.H{"status": "error", "message": "Unauthorized"})
-		return
-	}
-	releaseRevocation := connectionregistry.RegisterAgent(uuid, func() { _ = conn.Close() })
-	defer releaseRevocation()
-
+	// 首帧必须在短 deadline 内到达，避免 token 持有者占满 pending 连接。
+	_ = conn.SetReadDeadline(time.Now().Add(reportHandshakeDeadline))
 	_, message, err := conn.ReadMessage()
 	if err != nil {
+		releasePending()
 		logutil.Warn("REPORT", "failed to read initial websocket message",
 			slog.String("client_uuid", uuid),
 			slog.String("error", err.Error()),
 		)
 		return
 	}
+	releasePending()
+
+	releaseRevocation := connectionregistry.RegisterAgent(uuid, func() { _ = conn.Close() })
+	defer releaseRevocation()
 
 	// 接受新连接，并处理旧连接
 	if oldConn, exists := ws.GetConnectedClient(uuid); exists {
@@ -223,7 +269,9 @@ func WebSocketReport(c *gin.Context) {
 	}()
 
 	// 首先处理第一次ws conn收到的消息
-	processMessage(conn, message, uuid)
+	if !processMessage(conn, message, uuid, c.ClientIP()) {
+		return
+	}
 	readWait := heartbeatIntervalToReadWait(extractHeartbeatInterval(message))
 	for {
 		conn.SetReadDeadline(time.Now().Add(readWait))
@@ -239,7 +287,9 @@ func WebSocketReport(c *gin.Context) {
 			break
 		}
 		readWait = heartbeatIntervalToReadWait(extractHeartbeatInterval(message))
-		processMessage(conn, message, uuid)
+		if !processMessage(conn, message, uuid, c.ClientIP()) {
+			return
+		}
 	}
 }
 
@@ -254,7 +304,7 @@ func extractHeartbeatInterval(message []byte) float64 {
 	return payload.HeartbeatInterval
 }
 
-func processMessage(conn *ws.SafeConn, message []byte, uuid string) {
+func processMessage(conn *ws.SafeConn, message []byte, uuid, remoteIP string) bool {
 	type MessageType struct {
 		Type string `json:"type"`
 	}
@@ -262,22 +312,22 @@ func processMessage(conn *ws.SafeConn, message []byte, uuid string) {
 	err := json.Unmarshal(message, &msgType)
 	if err != nil {
 		conn.WriteJSON(gin.H{"status": "error", "message": "Invalid JSON"})
-		return
+		return true
 	}
 
 	switch msgType.Type {
 	case "", "report":
-		report := common.Report{}
-		err = json.Unmarshal(message, &report)
+		report, reportErr := IngestClientReportJSON(uuid, message)
+		err = reportErr
 		if err != nil {
-			conn.WriteJSON(gin.H{"status": "error", "message": "Invalid report format"})
-			return
-		}
-		report.UpdatedAt = time.Now()
-		err = SaveClientReport(uuid, report)
-		if err != nil {
-			conn.WriteJSON(gin.H{"status": "error", "message": fmt.Sprintf("%v", err)})
-			return
+			logReportRejection("websocket", uuid, remoteIP, len(message), err)
+			message, closeCode, closeConnection := websocketReportRejection(err)
+			_ = conn.WriteJSON(gin.H{"status": "error", "message": message})
+			if closeConnection {
+				_ = conn.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(closeCode, "report quota exceeded"))
+				return false
+			}
+			return true
 		}
 		ws.SetLatestReport(uuid, &report)
 	case "ping_result":
@@ -290,7 +340,7 @@ func processMessage(conn *ws.SafeConn, message []byte, uuid string) {
 		err = json.Unmarshal(message, &reqBody)
 		if err != nil {
 			conn.WriteJSON(gin.H{"status": "error", "message": "Invalid ping result format"})
-			return
+			return true
 		}
 		// FinishedAt 的「未来时间戳 clamp」已下沉到 tasks.SavePingRecord（review-P2 #41），
 		// HTTP/WS 两条路径共用一份逻辑，此处不再重复 clamp。
@@ -313,44 +363,34 @@ func processMessage(conn *ws.SafeConn, message []byte, uuid string) {
 		)
 		conn.WriteJSON(gin.H{"status": "error", "message": "Unknown message type"})
 	}
+	return true
 }
 
-func trimRecentReports(reports []common.Report, now time.Time) []common.Report {
-	if len(reports) == 0 {
-		return nil
+func websocketReportRejection(err error) (message string, closeCode int, closeConnection bool) {
+	if errors.Is(err, ErrReportQuotaExceeded) {
+		return "Report quota exceeded", websocket.CloseTryAgainLater, true
 	}
-	cutoff := now.Add(-time.Minute).Unix()
-	// 必须分配新切片（reports[:0] 会改写缓存里共享的底层数组，
-	// 导致 getNodeRecentStatus / SaveClientReportToDB 等读取侧并发 range 时读到被改写的元素，
-	// 触发 data race。review-P0 #3。
-	trimmed := make([]common.Report, 0, len(reports))
-	for _, report := range reports {
-		if report.UpdatedAt.Unix() >= cutoff {
-			trimmed = append(trimmed, report)
-		}
-	}
-	return trimmed
+	return "Invalid report", 0, false
 }
 
-// SaveClientReport 对 api.Records 做「读出切片→trim→append→写回」的 RMW，
-// 必须持有 api.RecordsRMWMu（锁定义与约定见 api/Common.go），与
-// SaveClientReportToDB 的 drain 互斥，否则并发下会互相覆盖丢数据。
-func SaveClientReport(uuid string, report common.Report) error {
-	api.RecordsRMWMu.Lock()
-	defer api.RecordsRMWMu.Unlock()
+func logReportRejection(transport, uuid, remoteIP string, payloadBytes int, err error) {
+	logutil.Warn("REPORT", "client report rejected",
+		slog.String("transport", transport),
+		slog.String("client_uuid", uuid),
+		slog.String("remote_ip", remoteIP),
+		slog.Int("payload_bytes", payloadBytes),
+		slog.String("error", err.Error()),
+	)
+}
 
-	existing, _ := api.Records.Get(uuid)
-	reports, _ := existing.([]common.Report)
-	if reports == nil {
-		reports = []common.Report{}
+func respondReportError(c *gin.Context, err error) {
+	switch {
+	case errors.Is(err, ErrReportQuotaExceeded):
+		c.Header("Retry-After", "60")
+		api.RespondError(c, http.StatusTooManyRequests, "Report quota exceeded")
+	case errors.Is(err, common.ErrInvalidReport):
+		api.RespondError(c, http.StatusBadRequest, "Invalid report")
+	default:
+		api.RespondError(c, http.StatusInternalServerError, "Failed to store report")
 	}
-	reports = trimRecentReports(reports, report.UpdatedAt)
-	if report.CPU.Usage < 0.01 {
-		report.CPU.Usage = 0.01
-	}
-	// 这里赋值的是 trimRecentReports 新分配的切片，不再是缓存里的旧底层数组。
-	reports = append(reports, report)
-	api.Records.Set(uuid, reports, cache.DefaultExpiration)
-
-	return nil
 }

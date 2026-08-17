@@ -1,17 +1,15 @@
 package qq
 
 import (
-	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/patrickmn/go-cache"
 	"github.com/wait/wait/utils"
 	"github.com/wait/wait/utils/oauth/factory"
-	"github.com/patrickmn/go-cache"
 )
 
 func (q *QQ) GetName() string {
@@ -36,19 +34,17 @@ func (q *QQ) GetAuthorizationURL(redirectURI string) (string, string) {
 	)
 
 	// 向聚合登录平台发送请求
-	resp, err := http.Get(requestURL)
+	requestCtx, cancel := factory.RequestContext(nil)
+	defer cancel()
+	req, err := http.NewRequestWithContext(requestCtx, http.MethodGet, requestURL, nil)
+	if err != nil {
+		return "", state
+	}
+	resp, err := factory.HTTPClient().Do(req)
 	if err != nil {
 		// 如果请求失败，返回错误信息
 		return "", state
 	}
-	defer resp.Body.Close()
-
-	// 读取响应内容
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return "", state
-	}
-
 	// 解析响应JSON
 	var result struct {
 		Code int    `json:"code"`
@@ -56,7 +52,7 @@ func (q *QQ) GetAuthorizationURL(redirectURI string) (string, string) {
 		URL  string `json:"url"`
 	}
 
-	if err := json.Unmarshal(body, &result); err != nil {
+	if err := factory.DecodeJSONResponse(resp, &result); err != nil {
 		return "", state
 	}
 
@@ -111,21 +107,20 @@ func (q *QQ) OnCallback(ctx *gin.Context, state string, query map[string]string,
 		url.QueryEscape(code),
 	)
 
-	resp, err := http.Get(callbackURL)
+	requestCtx, cancel := factory.RequestContext(ctx.Request.Context())
+	defer cancel()
+	req, err := http.NewRequestWithContext(requestCtx, http.MethodGet, callbackURL, nil)
+	if err != nil {
+		return factory.OidcCallback{}, fmt.Errorf("failed to prepare user info request")
+	}
+	resp, err := factory.HTTPClient().Do(req)
 	if err != nil {
 		return factory.OidcCallback{}, fmt.Errorf("failed to get user info: %v", err)
 	}
-	defer resp.Body.Close()
-
 	// 检查HTTP响应状态
 	if resp.StatusCode != http.StatusOK {
+		resp.Body.Close()
 		return factory.OidcCallback{}, fmt.Errorf("HTTP request failed with status code: %d", resp.StatusCode)
-	}
-
-	// 读取响应
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return factory.OidcCallback{}, fmt.Errorf("failed to read response: %v", err)
 	}
 
 	// 解析响应
@@ -142,8 +137,8 @@ func (q *QQ) OnCallback(ctx *gin.Context, state string, query map[string]string,
 		IP          string `json:"ip"`
 	}
 
-	if err := json.Unmarshal(body, &result); err != nil {
-		return factory.OidcCallback{}, fmt.Errorf("failed to parse callback response: %v, response body: %s", err, string(body))
+	if err := factory.DecodeJSONResponse(resp, &result); err != nil {
+		return factory.OidcCallback{}, fmt.Errorf("failed to parse callback response: %v", err)
 	}
 
 	// 检查返回状态码
@@ -153,7 +148,7 @@ func (q *QQ) OnCallback(ctx *gin.Context, state string, query map[string]string,
 
 	// 检查是否返回了用户唯一标识
 	if result.SocialUid == "" {
-		return factory.OidcCallback{}, fmt.Errorf("empty social_uid returned, full response: %s", string(body))
+		return factory.OidcCallback{}, fmt.Errorf("empty social_uid returned")
 	}
 
 	// 返回用户唯一标识
@@ -161,6 +156,10 @@ func (q *QQ) OnCallback(ctx *gin.Context, state string, query map[string]string,
 }
 
 func (q *QQ) Init() error {
+	parsed, err := url.Parse(q.Addition.AggregationURL)
+	if err != nil || parsed.Hostname() == "" || parsed.Scheme != "https" || parsed.User != nil {
+		return fmt.Errorf("aggregation_url must be an HTTPS URL without credentials")
+	}
 	q.stateCache = cache.New(time.Minute*5, time.Minute*10)
 	return nil
 }

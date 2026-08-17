@@ -1,6 +1,8 @@
 package client
 
 import (
+	"errors"
+	"math"
 	"testing"
 	"time"
 
@@ -9,15 +11,30 @@ import (
 	"github.com/wait/wait/common"
 )
 
+func resetReportCacheForTest(t *testing.T) {
+	t.Helper()
+	api.RecordsRMWMu.Lock()
+	api.Records.Flush()
+	api.RecordsSampleCount = 0
+	api.RecordsRMWMu.Unlock()
+	t.Cleanup(func() {
+		api.RecordsRMWMu.Lock()
+		api.Records.Flush()
+		api.RecordsSampleCount = 0
+		api.RecordsRMWMu.Unlock()
+	})
+}
+
 func TestSaveClientReportTrimsStaleCachedReports(t *testing.T) {
 	const uuid = "client-report-test"
-	defer api.Records.Delete(uuid)
+	resetReportCacheForTest(t)
 
 	now := time.Date(2026, 4, 19, 12, 0, 0, 0, time.UTC)
 	api.Records.Set(uuid, []common.Report{
 		{UpdatedAt: now.Add(-2 * time.Minute)},
 		{UpdatedAt: now.Add(-30 * time.Second)},
 	}, cache.DefaultExpiration)
+	api.RecordsSampleCount = 2
 
 	err := SaveClientReport(uuid, common.Report{
 		UpdatedAt: now,
@@ -43,5 +60,134 @@ func TestSaveClientReportTrimsStaleCachedReports(t *testing.T) {
 	}
 	if reports[1].CPU.Usage != 0.01 {
 		t.Fatalf("expected zero cpu usage to be normalized, got %#v", reports[1])
+	}
+}
+
+func TestReportAdmissionEnforcesSampleAndByteQuotas(t *testing.T) {
+	base := time.Date(2026, 8, 17, 12, 0, 0, 0, time.UTC)
+
+	t.Run("per-node samples", func(t *testing.T) {
+		now := base
+		controller := newReportAdmissionController(reportQuotaLimits{2, 10, 100, 1000}, func() time.Time { return now })
+		if err := controller.allow("node-a", 1); err != nil {
+			t.Fatal(err)
+		}
+		if err := controller.allow("node-a", 1); err != nil {
+			t.Fatal(err)
+		}
+		if err := controller.allow("node-a", 1); !errors.Is(err, ErrReportQuotaExceeded) {
+			t.Fatalf("expected per-node sample quota error, got %v", err)
+		}
+		now = now.Add(time.Second)
+		if err := controller.allow("node-a", 1); err != nil {
+			t.Fatalf("expected sample window reset, got %v", err)
+		}
+	})
+
+	t.Run("per-node bytes", func(t *testing.T) {
+		controller := newReportAdmissionController(reportQuotaLimits{10, 10, 10, 1000}, func() time.Time { return base })
+		if err := controller.allow("node-a", 6); err != nil {
+			t.Fatal(err)
+		}
+		if err := controller.allow("node-a", 5); !errors.Is(err, ErrReportQuotaExceeded) {
+			t.Fatalf("expected per-node byte quota error, got %v", err)
+		}
+	})
+
+	t.Run("global samples", func(t *testing.T) {
+		controller := newReportAdmissionController(reportQuotaLimits{10, 2, 100, 1000}, func() time.Time { return base })
+		if err := controller.allow("node-a", 1); err != nil {
+			t.Fatal(err)
+		}
+		if err := controller.allow("node-b", 1); err != nil {
+			t.Fatal(err)
+		}
+		if err := controller.allow("node-c", 1); !errors.Is(err, ErrReportQuotaExceeded) {
+			t.Fatalf("expected global sample quota error, got %v", err)
+		}
+	})
+
+	t.Run("global bytes", func(t *testing.T) {
+		controller := newReportAdmissionController(reportQuotaLimits{10, 10, 100, 10}, func() time.Time { return base })
+		if err := controller.allow("node-a", 6); err != nil {
+			t.Fatal(err)
+		}
+		if err := controller.allow("node-b", 5); !errors.Is(err, ErrReportQuotaExceeded) {
+			t.Fatalf("expected global byte quota error, got %v", err)
+		}
+	})
+}
+
+func TestReportCacheHasPerNodeAndGlobalHardCapacity(t *testing.T) {
+	resetReportCacheForTest(t)
+	now := time.Now()
+	for i := 0; i < maxCachedReportsPerClient+5; i++ {
+		if err := appendClientReport("bounded-node", common.Report{UpdatedAt: now.Add(time.Duration(i) * time.Nanosecond), Process: i}); err != nil {
+			t.Fatalf("append %d failed: %v", i, err)
+		}
+	}
+	raw, ok := api.Records.Get("bounded-node")
+	if !ok {
+		t.Fatal("expected bounded node cache")
+	}
+	reports := raw.([]common.Report)
+	if len(reports) != maxCachedReportsPerClient {
+		t.Fatalf("cached reports = %d, want %d", len(reports), maxCachedReportsPerClient)
+	}
+	if reports[0].Process != 5 {
+		t.Fatalf("expected oldest samples to be evicted, first process=%d", reports[0].Process)
+	}
+
+	api.RecordsRMWMu.Lock()
+	api.Records.Flush()
+	api.RecordsSampleCount = api.MaxCachedReportSamples
+	api.RecordsRMWMu.Unlock()
+	err := appendClientReport("new-node", common.Report{UpdatedAt: now})
+	if !errors.Is(err, ErrReportQuotaExceeded) {
+		t.Fatalf("expected global cache quota error, got %v", err)
+	}
+}
+
+func TestValidateReportRejectsNonFiniteRangesAndOversizedArrays(t *testing.T) {
+	tooManyGPUs := make([]common.GPUDeviceInfo, 65)
+	longDeviceID := string(make([]byte, 257))
+	tests := []struct {
+		name   string
+		report common.Report
+	}{
+		{name: "NaN CPU", report: common.Report{CPU: common.CPUReport{Usage: math.NaN()}}},
+		{name: "infinite load", report: common.Report{Load: common.LoadReport{Load5: math.Inf(1)}}},
+		{name: "negative network", report: common.Report{Network: common.NetworkReport{Down: -1}}},
+		{name: "used above total", report: common.Report{Ram: common.RamReport{Used: 2, Total: 1}}},
+		{name: "GPU count mismatch", report: common.Report{GPU: &common.GPUDetailReport{Count: 1}}},
+		{name: "GPU array too large", report: common.Report{GPU: &common.GPUDetailReport{Count: len(tooManyGPUs), DetailedInfo: tooManyGPUs}}},
+		{name: "GPU device ID too long", report: common.Report{GPU: &common.GPUDetailReport{Count: 1, DetailedInfo: []common.GPUDeviceInfo{{DeviceID: longDeviceID}}}}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if err := common.ValidateReport(test.report); !errors.Is(err, common.ErrInvalidReport) {
+				t.Fatalf("expected invalid report error, got %v", err)
+			}
+		})
+	}
+}
+
+func TestDecodeClientReportRejectsUnknownAndTrailingFields(t *testing.T) {
+	for _, payload := range [][]byte{
+		[]byte(`{"cpu":{"usage":1},"unexpected":true}`),
+		[]byte(`{"cpu":{"usage":1}} {"cpu":{"usage":2}}`),
+	} {
+		if _, err := decodeClientReport(payload); !errors.Is(err, common.ErrInvalidReport) {
+			t.Fatalf("expected strict decode error for %s, got %v", payload, err)
+		}
+	}
+	if _, err := decodeClientReport([]byte(`{"type":"report","cpu":{"usage":1}}`)); err != nil {
+		t.Fatalf("expected report envelope to decode, got %v", err)
+	}
+	if _, err := decodeClientReport([]byte(`{"gpu":{"models":["fallback GPU"]}}`)); err != nil {
+		t.Fatalf("expected known GPU fallback field to decode, got %v", err)
+	}
+	if _, err := decodeClientReport([]byte(`{"error":"failed to marshal report"}`)); !errors.Is(err, common.ErrInvalidReport) {
+		t.Fatalf("expected agent collection failure to be rejected explicitly, got %v", err)
 	}
 }

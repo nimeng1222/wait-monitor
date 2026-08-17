@@ -1,7 +1,6 @@
 package generic
 
 import (
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -68,37 +67,48 @@ func (g *Generic) OnCallback(ctx *gin.Context, state string, query map[string]st
 		"grant_type":    {"authorization_code"},
 	}
 
-	req, _ := http.NewRequest("POST", g.Addition.TokenURL, strings.NewReader(data.Encode()))
+	requestCtx := ctx.Request.Context()
+	requestCtx, cancel := factory.RequestContext(requestCtx)
+	defer cancel()
+	client := factory.HTTPClient()
+	req, err := http.NewRequestWithContext(requestCtx, http.MethodPost, g.Addition.TokenURL, strings.NewReader(data.Encode()))
+	if err != nil {
+		return factory.OidcCallback{}, fmt.Errorf("failed to prepare access token request")
+	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return factory.OidcCallback{}, fmt.Errorf("failed to get access token: %s", utils.DataMasking(err.Error(), []string{g.Addition.ClientSecret, g.Addition.ClientId}))
 	}
-	defer resp.Body.Close()
 
 	var tokenResp struct {
 		AccessToken string `json:"access_token"`
 	}
 
-	if err := json.NewDecoder(resp.Body).Decode(&tokenResp); err != nil {
+	if err := factory.DecodeJSONResponse(resp, &tokenResp); err != nil {
 		return factory.OidcCallback{}, fmt.Errorf("failed to parse access token response: %s", utils.DataMasking(err.Error(), []string{g.Addition.ClientSecret, g.Addition.ClientId}))
+	}
+	if tokenResp.AccessToken == "" {
+		return factory.OidcCallback{}, fmt.Errorf("access token response did not contain an access token")
 	}
 
 	// 获取用户信息
-	userReq, _ := http.NewRequest("GET", g.Addition.UserInfoURL, nil)
+	userReq, err := http.NewRequestWithContext(requestCtx, http.MethodGet, g.Addition.UserInfoURL, nil)
+	if err != nil {
+		return factory.OidcCallback{}, fmt.Errorf("failed to prepare user info request")
+	}
 	userReq.Header.Set("Authorization", "Bearer "+tokenResp.AccessToken)
 	userReq.Header.Set("Accept", "application/json")
 
-	userResp, err := http.DefaultClient.Do(userReq)
+	userResp, err := client.Do(userReq)
 	if err != nil {
 		return factory.OidcCallback{}, fmt.Errorf("failed to get user info: %v", err)
 	}
-	defer userResp.Body.Close()
 
 	var user map[string]interface{}
-	if err := json.NewDecoder(userResp.Body).Decode(&user); err != nil {
+	if err := factory.DecodeJSONResponse(userResp, &user); err != nil {
 		return factory.OidcCallback{}, fmt.Errorf("failed to parse user info response: %v", err)
 	}
 
@@ -110,6 +120,14 @@ func (g *Generic) OnCallback(ctx *gin.Context, state string, query map[string]st
 	return factory.OidcCallback{UserId: fmt.Sprintf("%v", userId)}, nil
 }
 func (g *Generic) Init() error {
+	for name, rawURL := range map[string]string{
+		"auth_url": g.Addition.AuthURL, "token_url": g.Addition.TokenURL, "user_info_url": g.Addition.UserInfoURL,
+	} {
+		parsed, err := url.Parse(rawURL)
+		if err != nil || parsed.Hostname() == "" || parsed.Scheme != "https" || parsed.User != nil {
+			return fmt.Errorf("%s must be an HTTPS URL without credentials", name)
+		}
+	}
 	g.stateCache = cache.New(time.Minute*5, time.Minute*10)
 	return nil
 }

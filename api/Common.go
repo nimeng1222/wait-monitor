@@ -1,8 +1,10 @@
 package api
 
 import (
+	"io"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -10,9 +12,6 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/patrickmn/go-cache"
 	"github.com/wait/wait/common"
-
-	"strconv"
-
 	"github.com/wait/wait/database/dbcore"
 	"github.com/wait/wait/database/models"
 	"github.com/wait/wait/utils"
@@ -20,8 +19,16 @@ import (
 )
 
 var (
-	Records = cache.New(1*time.Minute, 1*time.Minute)
+	// Reports are expired by the minute drain rather than go-cache's janitor so
+	// RecordsSampleCount remains exact. Both per-node and global hard limits
+	// bound memory even if the drain is delayed. review-2026-08-16 P1-9
+	Records = cache.New(cache.NoExpiration, 0)
 )
+
+const MaxCachedReportSamples = 65_536
+
+// RecordsSampleCount is guarded by RecordsRMWMu.
+var RecordsSampleCount int
 
 // RecordsRMWMu 串行化对 Records 的 read-modify-write（review-P0 #3 / review 返工 #4）。
 // go-cache 的 Get/Set/Delete 各自线程安全，但「读出切片→改→写回」这个复合操作没有锁
@@ -37,6 +44,16 @@ var RecordsRMWMu sync.Mutex
 
 const defaultRequestBodyLimitBytes int64 = 1 << 20
 
+const (
+	// A finite request body must make progress even when the peer trickles bytes.
+	// The deadline is cleared as soon as the body is consumed so it cannot affect
+	// long-running handler work or response streaming.
+	defaultRequestBodyDeadline = 15 * time.Second
+	maxConcurrentRequestBodies = 64
+)
+
+var requestBodySlots = make(chan struct{}, maxConcurrentRequestBodies)
+
 // reportDrainWriteBatchSize is the batch size for bulk inserts during report drain.
 const reportDrainWriteBatchSize = 256
 
@@ -51,6 +68,16 @@ func ApplyRequestBodyLimit(c *gin.Context, maxBytes int64) {
 }
 
 func LimitRequestBody(maxBytes int64) gin.HandlerFunc {
+	return LimitRequestBodyWithDeadline(maxBytes, defaultRequestBodyDeadline)
+}
+
+// LimitRequestBodyWithDeadline limits both the size and the time/concurrency
+// budget for ordinary finite HTTP request bodies. It intentionally does nothing
+// for GET-like requests and for requests with no body, so it is safe to attach
+// to a route group that also contains read-only handlers. WebSocket and other
+// streaming routes should not attach this middleware.
+// review-2026-08-16 P2-25
+func LimitRequestBodyWithDeadline(maxBytes int64, deadline time.Duration) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		if maxBytes <= 0 {
 			maxBytes = defaultRequestBodyLimitBytes
@@ -60,9 +87,73 @@ func LimitRequestBody(maxBytes int64) gin.HandlerFunc {
 			c.Abort()
 			return
 		}
+		if !requestHasFiniteBody(c.Request) {
+			c.Next()
+			return
+		}
+		select {
+		case requestBodySlots <- struct{}{}:
+			// Continue below.
+		default:
+			c.Header("Retry-After", "1")
+			RespondError(c, http.StatusTooManyRequests, "Too many request bodies in progress")
+			c.Abort()
+			return
+		}
+
 		ApplyRequestBodyLimit(c, maxBytes)
+		guard := newRequestBodyGuard(c.Request, c.Writer, deadline)
+		c.Request.Body = guard
+		defer guard.release()
 		c.Next()
 	}
+}
+
+func requestHasFiniteBody(r *http.Request) bool {
+	if r == nil || r.Body == nil || r.Body == http.NoBody {
+		return false
+	}
+	switch r.Method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions, http.MethodTrace:
+		return false
+	default:
+		return true
+	}
+}
+
+type requestBodyGuard struct {
+	io.ReadCloser
+	controller    *http.ResponseController
+	contentLength int64
+	read          int64
+	releaseOnce   sync.Once
+}
+
+func newRequestBodyGuard(r *http.Request, writer http.ResponseWriter, deadline time.Duration) *requestBodyGuard {
+	guard := &requestBodyGuard{ReadCloser: r.Body, contentLength: r.ContentLength}
+	if deadline > 0 && writer != nil {
+		guard.controller = http.NewResponseController(writer)
+		_ = guard.controller.SetReadDeadline(time.Now().Add(deadline))
+	}
+	return guard
+}
+
+func (g *requestBodyGuard) Read(p []byte) (int, error) {
+	n, err := g.ReadCloser.Read(p)
+	g.read += int64(n)
+	if err == io.EOF || (g.contentLength >= 0 && g.read >= g.contentLength) {
+		g.release()
+	}
+	return n, err
+}
+
+func (g *requestBodyGuard) release() {
+	g.releaseOnce.Do(func() {
+		if g.controller != nil {
+			_ = g.controller.SetReadDeadline(time.Time{})
+		}
+		<-requestBodySlots
+	})
 }
 
 func ContextString(c *gin.Context, key string) string {
@@ -109,6 +200,7 @@ func SaveClientReportToDB() error {
 	// 聚合与 DB 批量插入放在锁外，避免阻塞上报路径。
 	RecordsRMWMu.Lock()
 	items := Records.Items()
+	retainedSampleCount := 0
 	type drainedReports struct {
 		uuid     string
 		filtered []common.Report
@@ -118,6 +210,7 @@ func SaveClientReportToDB() error {
 	// 遍历所有客户端记录
 	for uuid, x := range items {
 		if uuid == "" {
+			Records.Delete(uuid)
 			continue
 		}
 
@@ -126,6 +219,7 @@ func SaveClientReportToDB() error {
 			logutil.Warn("REPORT", "invalid report cache payload type",
 				slog.String("client_uuid", uuid),
 			)
+			Records.Delete(uuid)
 			continue
 		}
 
@@ -142,9 +236,11 @@ func SaveClientReportToDB() error {
 			Records.Delete(uuid)
 			continue
 		}
-		Records.Set(uuid, filtered, cache.DefaultExpiration)
+		Records.Set(uuid, filtered, cache.NoExpiration)
+		retainedSampleCount += len(filtered)
 		drained = append(drained, drainedReports{uuid: uuid, filtered: filtered})
 	}
+	RecordsSampleCount = retainedSampleCount
 	RecordsRMWMu.Unlock()
 
 	records := make([]models.Record, 0, len(drained))
@@ -186,7 +282,11 @@ func SaveClientReportToDB() error {
 		// GPU记录也需要去重，防止重复插入
 		gpuUnique := make(map[string]models.GPURecord, len(gpuRecords))
 		for _, rec := range gpuRecords {
-			key := rec.Client + "_" + strconv.Itoa(rec.DeviceIndex) + "_" + strconv.FormatInt(rec.Time.ToTime().Unix(), 10)
+			identity := rec.DeviceID
+			if identity == "" {
+				identity = "legacy:" + strconv.Itoa(rec.DeviceIndex) + ":" + rec.DeviceName
+			}
+			key := rec.Client + "_" + identity + "_" + strconv.FormatInt(rec.Time.ToTime().Unix(), 10)
 			gpuUnique[key] = rec
 		}
 		gpuDeduped := make([]models.GPURecord, 0, len(gpuUnique))

@@ -2,6 +2,7 @@ package synthetic
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"github.com/wait/wait/database/models"
+	dmonitoring "github.com/wait/wait/database/monitoring"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -20,6 +22,7 @@ func (fn roundTripFunc) RoundTrip(request *http.Request) (*http.Response, error)
 func TestNormalizeAndValidateRejectsUnsafeOrInvalidConfiguration(t *testing.T) {
 	cases := []models.SyntheticCheck{
 		{Name: "bad", Type: "http", Target: "file:///etc/passwd", IntervalSeconds: 60, TimeoutSeconds: 10, FailureThreshold: 1, RecoveryThreshold: 1},
+		{Name: "bad", Type: "openai", Target: "http://relay.example/v1/chat/completions", Model: "gpt-test", OpenAIRelayID: 1, LatencyThresholdMS: 1000, IntervalSeconds: 60, TimeoutSeconds: 10, FailureThreshold: 1, RecoveryThreshold: 1},
 		{Name: "bad", Type: "tcp", Target: "example.com", IntervalSeconds: 60, TimeoutSeconds: 10, FailureThreshold: 1, RecoveryThreshold: 1},
 		{Name: "bad", Type: "dns", Target: "https://example.com", IntervalSeconds: 60, TimeoutSeconds: 10, FailureThreshold: 1, RecoveryThreshold: 1},
 	}
@@ -28,6 +31,71 @@ func TestNormalizeAndValidateRejectsUnsafeOrInvalidConfiguration(t *testing.T) {
 		if err := NormalizeAndValidate(&check); err == nil {
 			t.Fatalf("expected invalid check to fail: %#v", check)
 		}
+	}
+}
+
+func TestDeliverNotificationConfirmsOnlyAfterSenderSuccess(t *testing.T) {
+	originalSend := sendNotification
+	originalConfirm := confirmNotification
+	t.Cleanup(func() {
+		sendNotification = originalSend
+		confirmNotification = originalConfirm
+		notificationDeliveries.Delete("synthetic:test:alert:1")
+		deliveredUnconfirmed.Delete("synthetic:test:alert:1")
+	})
+
+	notification := dmonitoring.Notification{
+		IncidentID: 1,
+		CheckID:    2,
+		Kind:       dmonitoring.NotificationKindAlert,
+		Sequence:   1,
+		DedupeKey:  "synthetic:test:alert:1",
+		Title:      "check unavailable",
+		Message:    "timeout",
+	}
+	sendCalls := 0
+	confirmCalls := 0
+	sendNotification = func(_, _ string) error {
+		sendCalls++
+		if sendCalls == 1 {
+			return errors.New("provider unavailable")
+		}
+		return nil
+	}
+	confirmNotification = func(got dmonitoring.Notification, _ time.Time) error {
+		confirmCalls++
+		if got.DedupeKey != notification.DedupeKey {
+			t.Fatalf("notification=%#v", got)
+		}
+		if got.Message != notification.Message {
+			t.Fatalf("confirmed message %q, want delivered message %q", got.Message, notification.Message)
+		}
+		if confirmCalls == 1 {
+			return errors.New("database temporarily unavailable")
+		}
+		return nil
+	}
+
+	if err := deliverNotification(notification); err == nil {
+		t.Fatal("expected the failed sender attempt to remain unconfirmed")
+	}
+	if confirmCalls != 0 {
+		t.Fatalf("confirm calls after sender failure = %d", confirmCalls)
+	}
+	err := deliverNotification(notification)
+	if err == nil || !strings.Contains(err.Error(), "database temporarily unavailable") {
+		t.Fatalf("expected confirmation error, got %v", err)
+	}
+	if sendCalls != 2 || confirmCalls != 1 {
+		t.Fatalf("send calls=%d confirm calls=%d", sendCalls, confirmCalls)
+	}
+	retry := notification
+	retry.Message = "newer probe failure"
+	if err := deliverNotification(retry); err != nil {
+		t.Fatalf("confirmation retry failed: %v", err)
+	}
+	if sendCalls != 2 || confirmCalls != 2 {
+		t.Fatalf("send calls=%d confirm calls=%d", sendCalls, confirmCalls)
 	}
 }
 
@@ -131,6 +199,23 @@ func TestProbeOpenAIClassifiesTimeout(t *testing.T) {
 	}
 	result := probeOpenAI(context.Background(), models.SyntheticCheck{OpenAIRelayID: 1, Model: "gpt-test", Target: "https://relay.example/v1/chat/completions", TimeoutSeconds: 1})
 	if result.Status != "timeout" || result.Success {
+		t.Fatalf("result=%#v", result)
+	}
+}
+
+func TestProbeOpenAIRejectsHTTPBeforeDecryptingAPIKey(t *testing.T) {
+	originalDecrypt := decryptOpenAIAPIKey
+	t.Cleanup(func() { decryptOpenAIAPIKey = originalDecrypt })
+	decryptOpenAIAPIKey = func(string) (string, error) {
+		t.Fatal("API key must not be decrypted for an HTTP relay")
+		return "", nil
+	}
+	result := probeOpenAI(context.Background(), models.SyntheticCheck{
+		OpenAIRelayID:  1,
+		Target:         "http://relay.example/v1/chat/completions",
+		TimeoutSeconds: 1,
+	})
+	if result.Status != "network_error" || result.Success {
 		t.Fatalf("result=%#v", result)
 	}
 }

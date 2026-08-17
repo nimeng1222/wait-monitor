@@ -37,6 +37,10 @@ func TestSanitizeClientReportDoesNotMutateOriginal(t *testing.T) {
 	if original.GPU.DetailedInfo[0].Name != "gpu-1" {
 		t.Fatalf("expected original GPU details to remain unchanged, got %q", original.GPU.DetailedInfo[0].Name)
 	}
+	sanitized.GPU.Models = append(sanitized.GPU.Models, "changed")
+	if len(original.GPU.Models) != 0 {
+		t.Fatalf("expected original GPU model fallback slice to remain unchanged, got %#v", original.GPU.Models)
+	}
 }
 
 func TestGetHiddenClientUUIDMapCachedUsesTTLAndClonesResults(t *testing.T) {

@@ -4,12 +4,15 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
+	"errors"
+	"math"
 	"path/filepath"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/wait/wait/cmd/flags"
+	"github.com/wait/wait/common"
 	"github.com/wait/wait/compat/nezha/proto"
 	"github.com/wait/wait/database/clients"
 	"github.com/wait/wait/database/dbcore"
@@ -253,6 +256,30 @@ func TestIngestStateRejectsUnregisteredClient(t *testing.T) {
 	}
 	if err.Error() != "unauthorized: client is not pre-registered" {
 		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestNezhaStateIntegerConversionsRejectOverflow(t *testing.T) {
+	if _, err := checkedStateInt64("mem_used", uint64(math.MaxInt64)+1); !errors.Is(err, common.ErrInvalidReport) {
+		t.Fatalf("expected int64 overflow to be rejected, got %v", err)
+	}
+	if got, err := checkedStateInt64("mem_used", uint64(math.MaxInt64)); err != nil || got != math.MaxInt64 {
+		t.Fatalf("expected max int64 to pass, got value=%d err=%v", got, err)
+	}
+	if _, err := checkedStateInt("process_count", ^uint64(0)); !errors.Is(err, common.ErrInvalidReport) {
+		t.Fatalf("expected int overflow to be rejected, got %v", err)
+	}
+}
+
+func TestValidateNezhaStateArraysRejectsNonFiniteAndOversizedInput(t *testing.T) {
+	if err := validateNezhaStateArrays(&proto.State{Gpu: []float64{math.NaN()}}); !errors.Is(err, common.ErrInvalidReport) {
+		t.Fatalf("expected non-finite GPU value to be rejected, got %v", err)
+	}
+	if err := validateNezhaStateArrays(&proto.State{Temperatures: make([]*proto.State_SensorTemperature, 257)}); !errors.Is(err, common.ErrInvalidReport) {
+		t.Fatalf("expected oversized temperature array to be rejected, got %v", err)
+	}
+	if err := validateNezhaStateArrays(&proto.State{Temperatures: []*proto.State_SensorTemperature{nil}}); !errors.Is(err, common.ErrInvalidReport) {
+		t.Fatalf("expected nil temperature sensor to be rejected, got %v", err)
 	}
 }
 

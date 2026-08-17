@@ -1,58 +1,29 @@
 package admin
 
 import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/gin-gonic/gin"
 	"github.com/wait/wait/config"
+	"github.com/wait/wait/database/dbcore"
+	"github.com/wait/wait/utils/sharetoken"
 )
 
-// review-2026-07-26 P0-8
-//
-// 前端「生成/撤销分享链接」只会 POST tempory_share_token 与
-// tempory_share_token_expire_at 这两个键。它们此前不在 allowedSettingsKeys 里，
-// EditSettings 一律 400，所以 hasTempAccess 永远返回 false、整个临时分享功能是死的。
-//
-// 关键在于：既有测试（public/public_test.go）之所以是绿的，是因为它们直接调
-// config.SetMany 绕过了 HTTP 处理器。这里刻意走 validateSettingsUpdate ——
-// 也就是处理器真正用的那条校验路径。
-
-// 前端 handleGenerateShareLink 发出的确切载荷。
-func generatePayload(hours int) map[string]interface{} {
-	return map[string]interface{}{
-		config.TemporyShareTokenKey:         "0123456789abcdef0123456789abcdef",
-		config.TemporyShareTokenExpireAtKey: float64(time.Now().Add(time.Duration(hours) * time.Hour).Unix()),
-	}
-}
-
-// 前端 handleRevokeShareLink 发出的确切载荷。
-func revokePayload() map[string]interface{} {
-	return map[string]interface{}{
-		config.TemporyShareTokenKey:         "",
-		config.TemporyShareTokenExpireAtKey: float64(0),
-	}
-}
-
-func TestGenerateShareLinkPayloadIsAccepted(t *testing.T) {
-	for _, hours := range []int{1, 4, 24, 24 * 7} {
-		if err := validateSettingsUpdate(generatePayload(hours)); err != nil {
-			t.Fatalf("the exact payload SiteSettingsPage sends for %dh was rejected: %v", hours, err)
-		}
-	}
-}
-
-func TestRevokeShareLinkPayloadIsAccepted(t *testing.T) {
-	if err := validateSettingsUpdate(revokePayload()); err != nil {
-		t.Fatalf("the exact revoke payload SiteSettingsPage sends was rejected: %v", err)
-	}
-}
-
-// 固定住回归的形状本身：这两个键必须在白名单里。
-func TestShareTokenKeysAreAllowlisted(t *testing.T) {
+// review-2026-08-16 P3-16: only the dedicated server-side generator may write
+// a non-empty credential. The generic settings endpoint cannot bypass it.
+func TestShareTokenKeysRequireDedicatedEndpoint(t *testing.T) {
 	for _, key := range []string{config.TemporyShareTokenKey, config.TemporyShareTokenExpireAtKey} {
-		if _, ok := allowedSettingsKeys[key]; !ok {
-			t.Errorf("%q missing from allowedSettingsKeys; the share-link feature is unreachable without it", key)
+		if _, ok := allowedSettingsKeys[key]; ok {
+			t.Errorf("%q must not be writable through generic settings", key)
+		}
+		if err := validateSettingsUpdate(map[string]interface{}{key: "client-controlled"}); err == nil {
+			t.Errorf("generic settings accepted %q", key)
 		}
 	}
 }
@@ -67,28 +38,104 @@ func TestShareTokenKeyNamesMatchStoredSpelling(t *testing.T) {
 	}
 }
 
-func TestShareTokenValidationRejectsBadInput(t *testing.T) {
-	cases := map[string]map[string]interface{}{
-		"token is not a string": {
-			config.TemporyShareTokenKey: 12345,
-		},
-		"token too long": {
-			config.TemporyShareTokenKey: strings.Repeat("a", maxShareTokenLength+1),
-		},
-		"expiry is not a number": {
-			config.TemporyShareTokenExpireAtKey: "soon",
-		},
-		"expiry in the past": {
-			config.TemporyShareTokenExpireAtKey: float64(time.Now().Add(-time.Hour).Unix()),
-		},
-		"expiry effectively never": {
-			config.TemporyShareTokenExpireAtKey: float64(time.Now().Add(maxShareTokenLifetime + 24*time.Hour).Unix()),
-		},
-	}
-	for name, payload := range cases {
-		if err := validateSettingsUpdate(payload); err == nil {
-			t.Errorf("%s: expected rejection, got nil", name)
+func TestShareTokenLifetimeValidation(t *testing.T) {
+	for _, seconds := range []int64{-1, 0, 59, int64(maxShareTokenLifetime/time.Second) + 1} {
+		if _, err := validateShareTokenLifetime(seconds); err == nil {
+			t.Errorf("lifetime %d unexpectedly accepted", seconds)
 		}
+	}
+	for _, seconds := range []int64{60, 3600, int64(maxShareTokenLifetime / time.Second)} {
+		if _, err := validateShareTokenLifetime(seconds); err != nil {
+			t.Errorf("lifetime %d rejected: %v", seconds, err)
+		}
+	}
+}
+
+func preserveShareSettings(t *testing.T) {
+	t.Helper()
+	_ = dbcore.GetDBInstance()
+	originalToken, _ := config.GetAs[string](config.TemporyShareTokenKey, "")
+	originalExpiry, _ := config.GetAs[int64](config.TemporyShareTokenExpireAtKey, 0)
+	t.Cleanup(func() {
+		_ = config.SetMany(map[string]any{
+			config.TemporyShareTokenKey:         originalToken,
+			config.TemporyShareTokenExpireAtKey: originalExpiry,
+		})
+	})
+}
+
+func TestCreateShareTokenGeneratesPersistsAndAudits(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	preserveShareSettings(t)
+	fixedToken := strings.Repeat("A", sharetoken.EncodedLength)
+	fixedNow := time.Unix(1_800_000_000, 0)
+	originalGenerate, originalNow, originalAudit := generateShareToken, shareTokenNow, auditShareToken
+	t.Cleanup(func() {
+		generateShareToken, shareTokenNow, auditShareToken = originalGenerate, originalNow, originalAudit
+	})
+	generateShareToken = func() (string, error) { return fixedToken, nil }
+	shareTokenNow = func() time.Time { return fixedNow }
+	var auditMessage string
+	auditShareToken = func(_, _, message, _ string) { auditMessage = message }
+
+	router := gin.New()
+	router.POST("/api/admin/settings/share-token", func(c *gin.Context) {
+		c.Set("uuid", "admin-1")
+		CreateShareToken(c)
+	})
+	body, _ := json.Marshal(map[string]any{"expires_in_seconds": 3600})
+	req := httptest.NewRequest(http.MethodPost, "/api/admin/settings/share-token", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d: %s", w.Code, w.Body.String())
+	}
+	storedToken, _ := config.GetAs[string](config.TemporyShareTokenKey, "")
+	storedExpiry, _ := config.GetAs[int64](config.TemporyShareTokenExpireAtKey, 0)
+	if storedToken != fixedToken || storedExpiry != fixedNow.Add(time.Hour).Unix() {
+		t.Fatalf("stored token state = (%q, %d)", storedToken, storedExpiry)
+	}
+	if auditMessage != "generated temporary share token" {
+		t.Fatalf("audit message = %q", auditMessage)
+	}
+	if strings.Contains(w.Body.String(), "expires_in_seconds") || !strings.Contains(w.Body.String(), fixedToken) {
+		t.Fatalf("unexpected response: %s", w.Body.String())
+	}
+}
+
+func TestRevokeShareTokenClearsCredentialAndAudits(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	preserveShareSettings(t)
+	if err := config.SetMany(map[string]any{
+		config.TemporyShareTokenKey:         strings.Repeat("A", sharetoken.EncodedLength),
+		config.TemporyShareTokenExpireAtKey: time.Now().Add(time.Hour).Unix(),
+	}); err != nil {
+		t.Fatalf("seed share settings: %v", err)
+	}
+	originalAudit := auditShareToken
+	t.Cleanup(func() { auditShareToken = originalAudit })
+	var auditMessage string
+	auditShareToken = func(_, _, message, _ string) { auditMessage = message }
+
+	router := gin.New()
+	router.DELETE("/api/admin/settings/share-token", func(c *gin.Context) {
+		c.Set("uuid", "admin-1")
+		RevokeShareToken(c)
+	})
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, httptest.NewRequest(http.MethodDelete, "/api/admin/settings/share-token", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d: %s", w.Code, w.Body.String())
+	}
+	storedToken, _ := config.GetAs[string](config.TemporyShareTokenKey, "missing")
+	storedExpiry, _ := config.GetAs[int64](config.TemporyShareTokenExpireAtKey, -1)
+	if storedToken != "" || storedExpiry != 0 {
+		t.Fatalf("share state not cleared: (%q, %d)", storedToken, storedExpiry)
+	}
+	if auditMessage != "revoked temporary share token" {
+		t.Fatalf("audit message = %q", auditMessage)
 	}
 }
 

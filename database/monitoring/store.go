@@ -34,9 +34,19 @@ func notifyIncidentChanged() {
 }
 
 type Notification struct {
-	Title   string
-	Message string
+	IncidentID uint
+	CheckID    uint
+	Kind       string
+	Sequence   int
+	DedupeKey  string
+	Title      string
+	Message    string
 }
+
+const (
+	NotificationKindAlert    = "alert"
+	NotificationKindRecovery = "recovery"
+)
 
 type ExternalTransition struct {
 	IncidentID uint
@@ -364,6 +374,88 @@ func RecordIncidentNotification(id uint, message string, now time.Time) error {
 	return err
 }
 
+// ConfirmSyntheticNotification records cooldown and timeline state only after
+// the message sender reports success. Sequence makes repeated confirmations
+// idempotent while still allowing later cooldown notifications for one incident.
+func ConfirmSyntheticNotification(notification Notification, now time.Time) error {
+	if notification.IncidentID == 0 || notification.CheckID == 0 || notification.Sequence < 1 {
+		return fmt.Errorf("invalid synthetic notification identity")
+	}
+	if notification.Kind != NotificationKindAlert && notification.Kind != NotificationKindRecovery {
+		return fmt.Errorf("invalid synthetic notification kind %q", notification.Kind)
+	}
+
+	changed := false
+	err := getDB().Transaction(func(tx *gorm.DB) error {
+		updates := map[string]any{
+			"notification_count": notification.Sequence,
+			"notification_sent":  true,
+			"last_notified_at":   models.FromTime(now),
+		}
+		eventMessage := notification.Message
+		if notification.Kind == NotificationKindRecovery {
+			updates["recovery_notification_pending"] = false
+			updates["recovery_notification_sent"] = true
+			eventMessage = "Recovery notification sent"
+		}
+
+		incidentQuery := tx.Model(&models.Incident{}).
+			Where("id = ? AND source_type = ? AND source_id = ? AND notification_count = ?",
+				notification.IncidentID, "synthetic", strconv.FormatUint(uint64(notification.CheckID), 10), notification.Sequence-1)
+		if notification.Kind == NotificationKindRecovery {
+			incidentQuery = incidentQuery.Where("recovery_notification_pending = ?", true)
+		}
+		result := incidentQuery.Updates(updates)
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected == 0 {
+			var incident models.Incident
+			if err := tx.Select("notification_count").First(&incident, notification.IncidentID).Error; err != nil {
+				return err
+			}
+			if incident.NotificationCount >= notification.Sequence {
+				return nil
+			}
+			return fmt.Errorf("synthetic notification %q is out of order", notification.DedupeKey)
+		}
+
+		if notification.Kind == NotificationKindAlert {
+			var check models.SyntheticCheck
+			if err := tx.Select("id", "notification_enabled", "recovery_notification_enabled").First(&check, notification.CheckID).Error; err != nil {
+				return err
+			}
+			checkUpdate := tx.Model(&models.SyntheticCheck{}).Where("id = ?", check.Id).
+				Update("last_notified_at", models.FromTime(now))
+			if checkUpdate.Error != nil {
+				return checkUpdate.Error
+			}
+			if checkUpdate.RowsAffected == 0 {
+				return gorm.ErrRecordNotFound
+			}
+			// An async alert can finish after the probe has already recovered. In
+			// that case queue the matching recovery so users are not left with a
+			// stale outage message. review-2026-08-16 P2-23
+			if check.NotificationEnabled && check.RecoveryNotificationEnabled {
+				if err := tx.Model(&models.Incident{}).
+					Where("id = ? AND status = ? AND recovery_notification_sent = ?", notification.IncidentID, "resolved", false).
+					Update("recovery_notification_pending", true).Error; err != nil {
+					return err
+				}
+			}
+		}
+		if err := addIncidentEvent(tx, notification.IncidentID, "notification_sent", "", eventMessage, now); err != nil {
+			return err
+		}
+		changed = true
+		return nil
+	})
+	if err == nil && changed {
+		notifyIncidentChanged()
+	}
+	return err
+}
+
 // RecordPingResult turns a server-side ping sample into a network-quality
 // incident. A value below zero is the agent's loss/failure sentinel; any
 // non-negative value immediately resolves the active cycle.
@@ -555,17 +647,16 @@ func openIncident(tx *gorm.DB, check *models.SyntheticCheck, message string, mai
 	if incident.NotificationSent && !cooldownElapsed {
 		return nil, nil
 	}
-	check.LastNotifiedAt = models.FromTime(now)
-	incident.LastNotifiedAt = models.FromTime(now)
-	incident.NotificationCount++
-	incident.NotificationSent = true
-	if err := tx.Save(&incident).Error; err != nil {
-		return nil, err
-	}
-	if err := addIncidentEvent(tx, incident.Id, "notification_sent", "", message, now); err != nil {
-		return nil, err
-	}
-	return &Notification{Title: incident.Title, Message: message}, nil
+	sequence := incident.NotificationCount + 1
+	return &Notification{
+		IncidentID: incident.Id,
+		CheckID:    check.Id,
+		Kind:       NotificationKindAlert,
+		Sequence:   sequence,
+		DedupeKey:  fmt.Sprintf("synthetic:%d:alert:%d", incident.Id, sequence),
+		Title:      incident.Title,
+		Message:    message,
+	}, nil
 }
 
 func resolveIncident(tx *gorm.DB, check models.SyntheticCheck, maintenance bool, now time.Time) (*Notification, error) {
@@ -612,17 +703,16 @@ func resolveIncident(tx *gorm.DB, check models.SyntheticCheck, maintenance bool,
 		}
 		return nil, err
 	}
-	incident.RecoveryNotificationPending = false
-	incident.RecoveryNotificationSent = true
-	incident.NotificationCount++
-	incident.LastNotifiedAt = models.FromTime(now)
-	if err := tx.Save(&incident).Error; err != nil {
-		return nil, err
-	}
-	if err := addIncidentEvent(tx, incident.Id, "notification_sent", "", "Recovery notification sent", now); err != nil {
-		return nil, err
-	}
-	return &Notification{Title: check.Name + " recovered", Message: "The probe succeeded and the incident recovered."}, nil
+	sequence := incident.NotificationCount + 1
+	return &Notification{
+		IncidentID: incident.Id,
+		CheckID:    check.Id,
+		Kind:       NotificationKindRecovery,
+		Sequence:   sequence,
+		DedupeKey:  fmt.Sprintf("synthetic:%d:recovery:%d", incident.Id, sequence),
+		Title:      check.Name + " recovered",
+		Message:    "The probe succeeded and the incident recovered.",
+	}, nil
 }
 
 func syntheticResourceType(check *models.SyntheticCheck) string {

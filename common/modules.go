@@ -61,18 +61,18 @@ type IPAddress struct {
 	Ipv6 string `json:"ipv6"`
 }
 type Report struct {
-	UUID        string            `json:"uuid,omitempty"`
-	CPU         CPUReport         `json:"cpu"`
-	Ram         RamReport         `json:"ram"`
-	Swap        RamReport         `json:"swap"`
-	Load        LoadReport        `json:"load"`
-	Disk        DiskReport        `json:"disk"`
-	Network     NetworkReport     `json:"network"`
-	Connections ConnectionsReport `json:"connections"`
-	GPU         *GPUDetailReport  `json:"gpu,omitempty"` // 新增GPU详细信息
-	Uptime      int64             `json:"uptime"`
-	Process     int               `json:"process"`
-	Message     string            `json:"message"`
+	UUID              string            `json:"uuid,omitempty"`
+	CPU               CPUReport         `json:"cpu"`
+	Ram               RamReport         `json:"ram"`
+	Swap              RamReport         `json:"swap"`
+	Load              LoadReport        `json:"load"`
+	Disk              DiskReport        `json:"disk"`
+	Network           NetworkReport     `json:"network"`
+	Connections       ConnectionsReport `json:"connections"`
+	GPU               *GPUDetailReport  `json:"gpu,omitempty"` // 新增GPU详细信息
+	Uptime            int64             `json:"uptime"`
+	Process           int               `json:"process"`
+	Message           string            `json:"message"`
 	Method            string            `json:"method,omitempty"`
 	HeartbeatInterval float64           `json:"heartbeat_interval,omitempty"`
 	UpdatedAt         time.Time         `json:"updated_at"`
@@ -87,18 +87,20 @@ type CPUReport struct {
 
 // GPUDetailReport 详细GPU信息报告
 type GPUDetailReport struct {
-	Count          int                 `json:"count"`          // GPU数量
-	AverageUsage   float64             `json:"average_usage"`  // 平均使用率
-	DetailedInfo   []GPUDeviceInfo     `json:"detailed_info"`  // 每个GPU的详细信息
+	Count        int             `json:"count"`            // GPU数量
+	AverageUsage float64         `json:"average_usage"`    // 平均使用率
+	DetailedInfo []GPUDeviceInfo `json:"detailed_info"`    // 每个GPU的详细信息
+	Models       []string        `json:"models,omitempty"` // 详细采集失败时的兼容降级字段
 }
 
 // GPUDeviceInfo 单个GPU设备信息
 type GPUDeviceInfo struct {
-	Name         string  `json:"name"`          // GPU型号名称
-	MemoryTotal  int64   `json:"memory_total"`  // 显存总量(字节)
-	MemoryUsed   int64   `json:"memory_used"`   // 显存已用(字节)
-	Utilization  float64 `json:"utilization"`   // GPU使用率(%)
-	Temperature  int     `json:"temperature"`   // GPU温度(°C)
+	DeviceID    string  `json:"device_id,omitempty"` // Agent 提供的稳定设备标识；旧 Agent 可为空
+	Name        string  `json:"name"`                // GPU型号名称
+	MemoryTotal int64   `json:"memory_total"`        // 显存总量(字节)
+	MemoryUsed  int64   `json:"memory_used"`         // 显存已用(字节)
+	Utilization float64 `json:"utilization"`         // GPU使用率(%)
+	Temperature int     `json:"temperature"`         // GPU温度(°C)
 }
 
 // 保持向后兼容的旧GPUReport结构

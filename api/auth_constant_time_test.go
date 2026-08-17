@@ -3,12 +3,14 @@ package api
 import (
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/wait/wait/config"
 	"github.com/wait/wait/database/dbcore"
+	"github.com/wait/wait/utils/sharetoken"
 )
 
 func TestHasTempAccessUsesTempKeyCookie(t *testing.T) {
@@ -24,7 +26,7 @@ func TestHasTempAccessUsesTempKeyCookie(t *testing.T) {
 		})
 	}()
 
-	allowKey := "temp-key-123456"
+	allowKey := strings.Repeat("A", sharetoken.EncodedLength)
 	_ = config.SetMany(map[string]any{
 		"tempory_share_token":           allowKey,
 		"tempory_share_token_expire_at": time.Now().Add(5 * time.Minute).Unix(),

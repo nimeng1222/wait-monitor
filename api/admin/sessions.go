@@ -16,7 +16,7 @@ func GetSessions(c *gin.Context) {
 		return
 	}
 	current, _ := c.Cookie("session_token")
-	c.JSON(200, gin.H{"status": "success", "current": accounts.SessionPublicID(current), "data": ss})
+	c.JSON(200, gin.H{"status": "success", "current": accounts.SessionManagementID(current), "data": ss})
 }
 
 func DeleteSession(c *gin.Context) {
@@ -27,7 +27,7 @@ func DeleteSession(c *gin.Context) {
 		api.RespondErrorInternal(c, 400, "Invalid request", err)
 		return
 	}
-	err := accounts.DeleteSession(req.Session)
+	err := accounts.DeleteSessionByManagementID(req.Session)
 	if err != nil {
 		api.RespondErrorInternal(c, 500, "Failed to delete session", err)
 		return

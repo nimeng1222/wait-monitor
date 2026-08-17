@@ -807,7 +807,11 @@ func initializeDatabase() (database *gorm.DB, returnErr error) {
 	if err != nil {
 		log.Printf("Failed to create gpu_records_long_term table, it may already exist: %v", err)
 	}
-	db.Exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_gpu_records_lt_client_device_time ON gpu_records_long_term (client, device_index, device_name, time)")
+	// device_id is optional for legacy agents. Including the legacy index/name
+	// columns preserves their old identity while new agents remain stable across
+	// array reordering. review-2026-08-16 P2-14
+	db.Exec("DROP INDEX IF EXISTS idx_gpu_records_lt_client_device_time")
+	db.Exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_gpu_records_lt_client_identity_time ON gpu_records_long_term (client, device_id, device_index, device_name, time)")
 	db.Exec("CREATE INDEX IF NOT EXISTS idx_ping_records_client_time ON ping_records (client, time)")
 	db.Exec("CREATE INDEX IF NOT EXISTS idx_ping_records_task_time ON ping_records (task_id, time)")
 	db.Exec("CREATE INDEX IF NOT EXISTS idx_ping_records_client_task_time ON ping_records (client, task_id, time)")
@@ -822,7 +826,8 @@ func initializeDatabase() (database *gorm.DB, returnErr error) {
 	db.Exec("DROP INDEX IF EXISTS idx_incidents_fingerprint_unique")
 	db.Exec("UPDATE incidents SET status = 'open' WHERE status = 'acknowledged'")
 	db.Exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_incidents_active_fingerprint ON incidents (fingerprint) WHERE status = 'open'")
-	db.Exec("CREATE INDEX IF NOT EXISTS idx_gpu_records_client_device_time ON gpu_records (client, device_index, device_name, time)")
+	db.Exec("DROP INDEX IF EXISTS idx_gpu_records_client_device_time")
+	db.Exec("CREATE INDEX IF NOT EXISTS idx_gpu_records_client_identity_time ON gpu_records (client, device_id, device_index, device_name, time)")
 	// 清理历史 GORM 自动创建的单列索引（P-M3 移除了对应标签，但 AutoMigrate 不会
 	// drop 已有索引）：client/device_index 单列查询均被上面的复合索引覆盖，删掉省写 I/O。
 	db.Exec("DROP INDEX IF EXISTS idx_gpu_records_client")

@@ -221,7 +221,7 @@ func TestMigrateGPURecordsBatchFlushDoesNotDeadlockWithSingleSQLiteConnection(t 
 
 	assert.NoError(t, db.AutoMigrate(&models.GPURecord{}))
 	assert.NoError(t, db.Table("gpu_records_long_term").AutoMigrate(&models.GPURecord{}))
-	assert.NoError(t, db.Exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_gpu_lt_client_device_time ON gpu_records_long_term (client, device_index, device_name, time)").Error)
+	assert.NoError(t, db.Exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_gpu_lt_client_identity_time ON gpu_records_long_term (client, device_id, device_index, device_name, time)").Error)
 
 	now := time.Now()
 	for i := 0; i < recordCompactionWriteBatchSize+5; i++ {
@@ -262,7 +262,7 @@ func TestMigrateGPURecordsKeysetPaginatesByDeviceName(t *testing.T) {
 
 	assert.NoError(t, db.AutoMigrate(&models.GPURecord{}))
 	assert.NoError(t, db.Table("gpu_records_long_term").AutoMigrate(&models.GPURecord{}))
-	assert.NoError(t, db.Exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_gpu_lt_client_device_time ON gpu_records_long_term (client, device_index, device_name, time)").Error)
+	assert.NoError(t, db.Exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_gpu_lt_client_identity_time ON gpu_records_long_term (client, device_id, device_index, device_name, time)").Error)
 
 	// All records share the same client + device_index; only device_name varies.
 	// This forces pagination to advance via the "device_name > ?" keyset condition.
@@ -372,13 +372,13 @@ func TestMigrateOldRecordsCrossBoundary(t *testing.T) {
 }
 
 // TestMigrateGPURecordsGroupsByDevice tests that GPU compaction groups by the full
-// (client, device_index, device_name, slot) key and does not mix devices.
+// (client, device_id, device_index, device_name, slot) key and does not mix devices.
 func TestMigrateGPURecordsGroupsByDevice(t *testing.T) {
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
 	assert.NoError(t, err)
 	assert.NoError(t, db.AutoMigrate(&models.GPURecord{}))
 	assert.NoError(t, db.Table("gpu_records_long_term").AutoMigrate(&models.GPURecord{}))
-	assert.NoError(t, db.Exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_gpu_lt_client_device_time ON gpu_records_long_term (client, device_index, device_name, time)").Error)
+	assert.NoError(t, db.Exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_gpu_lt_client_identity_time ON gpu_records_long_term (client, device_id, device_index, device_name, time)").Error)
 
 	now := time.Now()
 	// All at -5h30m: migratable AND deletable (within deleteBefore=now-5h window)
@@ -411,6 +411,66 @@ func TestMigrateGPURecordsGroupsByDevice(t *testing.T) {
 	// Device 1: [20,40] → index=0.7 → 20 + 0.7*(40-20) = 34
 	if v, ok := utilByDevice[1]; ok {
 		assert.Equal(t, float32(34), v)
+	}
+}
+
+func TestMigrateGPURecordsDoesNotMixStableIDsAtSameLegacyIndex(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	assert.NoError(t, err)
+	assert.NoError(t, db.AutoMigrate(&models.GPURecord{}))
+	assert.NoError(t, db.Table("gpu_records_long_term").AutoMigrate(&models.GPURecord{}))
+	assert.NoError(t, db.Exec("CREATE UNIQUE INDEX idx_gpu_lt_identity ON gpu_records_long_term (client, device_id, device_index, device_name, time)").Error)
+
+	slot := time.Now().Add(-6 * time.Hour).Truncate(15 * time.Minute)
+	recs := []models.GPURecord{
+		{Client: "gpu-stable", DeviceID: "amd:uid:a", DeviceIndex: 0, DeviceName: "Same Model", Time: models.FromTime(slot.Add(time.Minute)), Utilization: 10},
+		{Client: "gpu-stable", DeviceID: "nvidia:uuid:b", DeviceIndex: 0, DeviceName: "Same Model", Time: models.FromTime(slot.Add(2 * time.Minute)), Utilization: 90},
+	}
+	assert.NoError(t, db.Create(&recs).Error)
+	assert.NoError(t, migrateGPURecords(db))
+
+	var compacted []models.GPURecord
+	assert.NoError(t, db.Table("gpu_records_long_term").Order("device_id").Find(&compacted).Error)
+	if assert.Len(t, compacted, 2) {
+		assert.Equal(t, "amd:uid:a", compacted[0].DeviceID)
+		assert.Equal(t, float32(10), compacted[0].Utilization)
+		assert.Equal(t, "nvidia:uuid:b", compacted[1].DeviceID)
+		assert.Equal(t, float32(90), compacted[1].Utilization)
+	}
+}
+
+func TestMergeRecordHistoryIsGloballyAscendingAcrossStorageTiers(t *testing.T) {
+	base := time.Now().UTC().Truncate(time.Hour)
+	recent := []models.Record{
+		{Client: "ordered", Time: models.FromTime(base.Add(-2 * time.Hour)), Cpu: 20},
+		{Client: "ordered", Time: models.FromTime(base.Add(-3 * time.Hour)), Cpu: 10},
+	}
+	longTerm := []models.Record{
+		{Client: "ordered", Time: models.FromTime(base.Add(-5 * time.Hour)), Cpu: 2},
+		{Client: "ordered", Time: models.FromTime(base.Add(-6 * time.Hour)), Cpu: 1},
+	}
+
+	merged := mergeRecordHistory(recent, longTerm)
+	if assert.Len(t, merged, 4) {
+		assert.Equal(t, []float32{1, 2, 10, 20}, []float32{merged[0].Cpu, merged[1].Cpu, merged[2].Cpu, merged[3].Cpu})
+	}
+}
+
+func TestMergeGPURecordHistoryUsesTimeThenStableDeviceIdentity(t *testing.T) {
+	base := time.Now().UTC().Truncate(time.Hour)
+	recent := []models.GPURecord{
+		{Client: "ordered-gpu", DeviceID: "nvidia:b", DeviceIndex: 0, DeviceName: "same", Time: models.FromTime(base.Add(-2 * time.Hour))},
+		{Client: "ordered-gpu", DeviceID: "amd:a", DeviceIndex: 1, DeviceName: "same", Time: models.FromTime(base.Add(-2 * time.Hour))},
+	}
+	longTerm := []models.GPURecord{
+		{Client: "ordered-gpu", DeviceID: "nvidia:b", DeviceIndex: 0, DeviceName: "same", Time: models.FromTime(base.Add(-6 * time.Hour))},
+	}
+
+	merged := mergeGPURecordHistory(recent, longTerm)
+	if assert.Len(t, merged, 3) {
+		assert.True(t, merged[0].Time.ToTime().Before(merged[1].Time.ToTime()))
+		assert.Equal(t, "amd:a", merged[1].DeviceID)
+		assert.Equal(t, "nvidia:b", merged[2].DeviceID)
 	}
 }
 

@@ -20,6 +20,11 @@ const (
 	maxPingBatchClients = 50
 )
 
+var (
+	getRecordsByClientAndTime    = records.GetRecordsByClientAndTime
+	getGPURecordsByClientAndTime = records.GetGPURecordsByClientAndTime
+)
+
 func GetRecordsByUUID(c *gin.Context) {
 	uuid := c.Query("uuid")
 	loadType := c.Query("load_type")
@@ -60,7 +65,7 @@ func GetRecordsByUUID(c *gin.Context) {
 	validLoadTypes := map[string]bool{
 		"cpu": true, "ram": true, "swap": true,
 		"load": true, "temp": true, "disk": true, "network": true,
-		"process": true, "connections": true, "all": true, "": true,
+		"process": true, "connections": true, "gpu": true, "all": true, "": true,
 	}
 
 	if !validLoadTypes[loadType] {
@@ -68,7 +73,7 @@ func GetRecordsByUUID(c *gin.Context) {
 		return
 	}
 
-	clientRecords, err := records.GetRecordsByClientAndTime(uuid, time.Now().Add(-time.Duration(hoursInt)*time.Hour), time.Now())
+	clientRecords, err := getRecordsByClientAndTime(uuid, time.Now().Add(-time.Duration(hoursInt)*time.Hour), time.Now())
 	if err != nil {
 		api.RespondErrorInternal(c, 500, "Failed to fetch records", err)
 		return
@@ -92,17 +97,21 @@ func GetRecordsByUUID(c *gin.Context) {
 
 	// 自动检测是否有GPU数据并附加到响应中
 	if loadType == "" || loadType == "all" || loadType == "gpu" {
-		gpuRecords, err := records.GetGPURecordsByClientAndTime(uuid, time.Now().Add(-time.Duration(hoursInt)*time.Hour), time.Now())
+		gpuRecords, err := getGPURecordsByClientAndTime(uuid, time.Now().Add(-time.Duration(hoursInt)*time.Hour), time.Now())
 		if err == nil && len(gpuRecords) > 0 {
-			// 按设备索引分组数据，构建简化的设备结构
+			// 新 Agent 按稳定 ID 分组；旧 Agent 没有 ID 时兼容索引。
 			gpuDevices := make(map[string]interface{})
 
 			for _, record := range gpuRecords {
-				deviceKey := strconv.Itoa(record.DeviceIndex)
+				deviceKey := record.DeviceID
+				if deviceKey == "" {
+					deviceKey = strconv.Itoa(record.DeviceIndex)
+				}
 
 				// 如果设备还没有初始化，创建设备信息
 				if gpuDevices[deviceKey] == nil {
 					gpuDevices[deviceKey] = gin.H{
+						"device_id":    record.DeviceID,
 						"device_index": record.DeviceIndex,
 						"device_name":  record.DeviceName,
 						"records":      []models.GPURecord{},

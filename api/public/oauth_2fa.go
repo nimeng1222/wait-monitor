@@ -58,15 +58,18 @@ func OAuth2FAVerify(c *gin.Context) {
 	// 不限速的 TOTP 爆破入口（6 位码空间只有 10^6）。
 	now := time.Now()
 	throttleKey := "oauth2fa:" + uuid
-	if retryAfter := getLoginThrottleDelay(c.ClientIP(), throttleKey, now); retryAfter > 0 {
-		c.Header("Retry-After", strconv.Itoa(max(1, int(retryAfter.Round(time.Second).Seconds()))))
+	reservation, retryAfter := reserveLoginAttempt(c.ClientIP(), throttleKey, now)
+	if reservation == nil {
+		c.Header("Retry-After", strconv.Itoa(loginRetryAfterSeconds(retryAfter)))
 		auditlog.Log(c.ClientIP(), uuid, "OAuth 2FA rate limited", "auth")
 		api.RespondError(c, http.StatusTooManyRequests, "Too many attempts, please retry later")
 		return
 	}
+	outcome := loginAttemptCanceled
+	defer func() { completeLoginAttempt(reservation, outcome, time.Now()) }()
 
 	if ok, err := accounts.Verify2Fa(uuid, data.TwoFa); err != nil || !ok {
-		noteLoginFailure(c.ClientIP(), throttleKey, now)
+		outcome = loginAttemptFailed
 		auditlog.Log(c.ClientIP(), uuid, "failed OAuth 2FA verification", "auth")
 		api.RespondError(c, http.StatusUnauthorized, "Invalid 2FA code")
 		return
@@ -84,12 +87,12 @@ func OAuth2FAVerify(c *gin.Context) {
 		api.RespondErrorInternal(c, http.StatusInternalServerError, "Failed to create session", err)
 		return
 	}
-	clearLoginFailures(c.ClientIP(), throttleKey)
 	utils.SetCookieSameSite(c, "session_token", session, 2592000, "/", "", true, http.SameSiteStrictMode)
 	if err := api.EnsureCSRFCookie(c); err != nil {
 		api.RespondError(c, http.StatusInternalServerError, "Failed to initialize CSRF token")
 		return
 	}
+	outcome = loginAttemptSucceeded
 	auditlog.Log(c.ClientIP(), uuid, "logged in (OAuth + 2FA)", "login")
 	api.RespondSuccess(c, nil)
 }

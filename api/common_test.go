@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 )
@@ -30,6 +31,62 @@ func TestLimitRequestBodyRejectsOversizedPayload(t *testing.T) {
 	if w.Code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("expected oversized request to fail with 413, got %d", w.Code)
 	}
+}
+
+type readDeadlineRecorder struct {
+	*httptest.ResponseRecorder
+	deadlines []time.Time
+}
+
+func (w *readDeadlineRecorder) SetReadDeadline(deadline time.Time) error {
+	w.deadlines = append(w.deadlines, deadline)
+	return nil
+}
+
+func TestRequestBodyGuardSetsAndClearsReadDeadline(t *testing.T) {
+	oldSlots := requestBodySlots
+	requestBodySlots = make(chan struct{}, 1)
+	requestBodySlots <- struct{}{}
+	defer func() { requestBodySlots = oldSlots }()
+
+	w := &readDeadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader("body"))
+	guard := newRequestBodyGuard(req, w, time.Second)
+	if _, err := io.ReadAll(guard); err != nil {
+		t.Fatalf("read guarded body: %v", err)
+	}
+	if len(w.deadlines) != 2 {
+		t.Fatalf("expected set and clear deadlines, got %d calls", len(w.deadlines))
+	}
+	if w.deadlines[0].IsZero() || !w.deadlines[1].IsZero() {
+		t.Fatalf("unexpected deadlines: %#v", w.deadlines)
+	}
+	if len(requestBodySlots) != 0 {
+		t.Fatal("request body slot was not released after EOF")
+	}
+}
+
+func TestLimitRequestBodyRejectsWhenBodySlotsAreFull(t *testing.T) {
+	oldSlots := requestBodySlots
+	requestBodySlots = make(chan struct{}, 1)
+	requestBodySlots <- struct{}{}
+	defer func() { requestBodySlots = oldSlots }()
+
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	router.POST("/limited", LimitRequestBody(8), func(c *gin.Context) {
+		c.Status(http.StatusNoContent)
+	})
+	req := httptest.NewRequest(http.MethodPost, "/limited", strings.NewReader("body"))
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	if w.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected saturated body slots to return 429, got %d", w.Code)
+	}
+	if got := w.Header().Get("Retry-After"); got != "1" {
+		t.Fatalf("Retry-After = %q, want 1", got)
+	}
+	<-requestBodySlots
 }
 
 func TestClientUUIDFromContextReturnsTrimmedValue(t *testing.T) {

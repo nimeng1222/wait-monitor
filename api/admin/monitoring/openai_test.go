@@ -68,7 +68,7 @@ func TestNormalizeOpenAIRelayInputPreservesDisabledRecoveryNotifications(t *test
 }
 
 func TestNormalizeOpenAIRelayInputRejectsPrivateAndCredentialURLs(t *testing.T) {
-	for _, target := range []string{"http://127.0.0.1/v1", "https://user:pass@relay.example/v1", "file:///tmp/api"} {
+	for _, target := range []string{"http://127.0.0.1/v1", "http://relay.example/v1", "https://user:pass@relay.example/v1", "file:///tmp/api"} {
 		_, _, err := normalizeOpenAIRelayInput(openAIRelayInput{Name: "relay", BaseURL: target, Models: []string{"gpt-a"}})
 		if err == nil {
 			t.Fatalf("target %q was accepted", target)

@@ -3,6 +3,7 @@ package admin
 import (
 	"archive/zip"
 	"context"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -165,6 +166,50 @@ func TestReadThemeDataLimitedRejectsOversizedArchive(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "不能超过") {
 		t.Fatalf("expected size limit error, got %v", err)
+	}
+}
+
+func TestValidateThemeArchiveMetadataRejectsEntryCountAndCompressionRatio(t *testing.T) {
+	countZip := filepath.Join(t.TempDir(), "too-many.zip")
+	countFile, err := os.Create(countZip)
+	if err != nil {
+		t.Fatalf("create count fixture: %v", err)
+	}
+	countWriter := zip.NewWriter(countFile)
+	for i := 0; i < maxThemeArchiveEntries+1; i++ {
+		if _, err := countWriter.Create(fmt.Sprintf("entry-%04d", i)); err != nil {
+			t.Fatalf("create count entry: %v", err)
+		}
+	}
+	if err := countWriter.Close(); err != nil {
+		t.Fatalf("close count fixture: %v", err)
+	}
+	if err := countFile.Close(); err != nil {
+		t.Fatalf("close count file: %v", err)
+	}
+	if err := validateThemeArchiveMetadata(openThemeZipEntries(t, countZip)); err == nil {
+		t.Fatal("expected excessive entry count to be rejected")
+	}
+
+	ratioZip := writeThemeZipFixture(t, map[string]string{
+		"assets/zeros.bin": strings.Repeat("0", 1<<20),
+	}, "")
+	if err := validateThemeArchiveMetadata(openThemeZipEntries(t, ratioZip)); err == nil {
+		t.Fatal("expected excessive compression ratio to be rejected")
+	} else if !strings.Contains(err.Error(), "压缩比") {
+		t.Fatalf("expected compression-ratio error, got %v", err)
+	}
+}
+
+func TestReadThemeConfigFileRejectsOversizedPayload(t *testing.T) {
+	zipPath := writeThemeZipFixture(t, map[string]string{
+		"wait-theme.json": strings.Repeat("x", maxThemeConfigBytes+1),
+	}, "")
+	files := openThemeZipEntries(t, zipPath)
+	if _, err := readThemeConfigFile(files[0]); err == nil {
+		t.Fatal("expected oversized theme config to be rejected")
+	} else if !strings.Contains(err.Error(), "过大") && !strings.Contains(err.Error(), "超过") {
+		t.Fatalf("expected config-size error, got %v", err)
 	}
 }
 

@@ -30,8 +30,8 @@ func DoScheduledWork(ctx context.Context) {
 	// 30 分钟一次的重清理（DELETE 四张表 + 压缩 + auditlog）放在独立 goroutine，
 	// 不再阻塞每分钟的 SaveClientReportToDB（drain）。
 	// 原设计两者共用一个 select 串行执行，清理大表跑起来会卡住 drain，
-	// 而 api.Records 是 60s TTL 缓存，drain 被卡 > 60s 会让错过的上报被裁掉，
-	// 历史图表出现规律性缺口（review-P0 #1）。
+	// api.Records 由 drain 做分钟裁剪；将重清理隔离后也能避免缓存触及全局硬上限，
+	// 或历史图表因过时样本被裁掉而出现缺口（review-P0 #1 / review-2026-08-16 P1-9）。
 	go runHeavyCleanup(ctx)
 
 	minute := time.NewTicker(60 * time.Second)

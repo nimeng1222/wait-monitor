@@ -12,8 +12,11 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/wait/wait/api"
 	"github.com/wait/wait/config"
 	"github.com/wait/wait/database/dbcore"
+	"github.com/wait/wait/database/models"
+	"github.com/wait/wait/utils/sharetoken"
 )
 
 // --- MJPEG frame cache tests ---
@@ -270,7 +273,7 @@ func TestGetPublicSettingsAllowsMatchingTempKeyCookie(t *testing.T) {
 		})
 	}()
 
-	const allowKey = "share-token-123"
+	allowKey := strings.Repeat("A", sharetoken.EncodedLength)
 	if err := config.SetMany(map[string]any{
 		"tempory_share_token":           allowKey,
 		"tempory_share_token_expire_at": time.Now().Add(5 * time.Minute).Unix(),
@@ -302,5 +305,91 @@ func TestGetPublicSettingsAllowsMatchingTempKeyCookie(t *testing.T) {
 	privateSite, _ := response.Data[config.PrivateSiteKey].(bool)
 	if privateSite {
 		t.Fatalf("expected matching temp key cookie to expose public view, got %#v", response.Data)
+	}
+}
+
+func TestGetRecordsByUUIDGPUResponseContracts(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	originalRecords := getRecordsByClientAndTime
+	originalGPURecords := getGPURecordsByClientAndTime
+	t.Cleanup(func() {
+		getRecordsByClientAndTime = originalRecords
+		getGPURecordsByClientAndTime = originalGPURecords
+	})
+
+	getRecordsByClientAndTime = func(uuid string, _, _ time.Time) ([]models.Record, error) {
+		return []models.Record{{Client: uuid, Time: models.FromTime(time.Now()), Cpu: 25, Gpu: 50}}, nil
+	}
+	getGPURecordsByClientAndTime = func(uuid string, _, _ time.Time) ([]models.GPURecord, error) {
+		if uuid == "no-gpu" {
+			return nil, nil
+		}
+		return []models.GPURecord{{
+			Client: uuid, DeviceID: "gpu-a", DeviceIndex: 0, DeviceName: "GPU A",
+			Time: models.FromTime(time.Now()), Utilization: 50,
+		}}, nil
+	}
+
+	router := gin.New()
+	router.Use(func(c *gin.Context) {
+		c.Set("role", api.RoleAdmin)
+		c.Next()
+	})
+	router.GET("/api/records/load", GetRecordsByUUID)
+
+	tests := []struct {
+		name         string
+		query        string
+		wantLoadType bool
+		wantGPUData  bool
+	}{
+		{name: "explicit gpu", query: "uuid=with-gpu&load_type=gpu", wantLoadType: true, wantGPUData: true},
+		{name: "all", query: "uuid=with-gpu&load_type=all", wantGPUData: true},
+		{name: "default", query: "uuid=with-gpu", wantGPUData: true},
+		{name: "no gpu data", query: "uuid=no-gpu&load_type=gpu", wantLoadType: true, wantGPUData: false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			request := httptest.NewRequest(http.MethodGet, "/api/records/load?"+tc.query, nil)
+			responseRecorder := httptest.NewRecorder()
+			router.ServeHTTP(responseRecorder, request)
+			if responseRecorder.Code != http.StatusOK {
+				t.Fatalf("status=%d body=%s", responseRecorder.Code, responseRecorder.Body.String())
+			}
+
+			var response struct {
+				Status string                     `json:"status"`
+				Data   map[string]json.RawMessage `json:"data"`
+			}
+			if err := json.Unmarshal(responseRecorder.Body.Bytes(), &response); err != nil {
+				t.Fatal(err)
+			}
+			if response.Status != "success" {
+				t.Fatalf("response=%s", responseRecorder.Body.String())
+			}
+
+			var hasGPUData bool
+			if err := json.Unmarshal(response.Data["has_gpu_data"], &hasGPUData); err != nil {
+				t.Fatalf("has_gpu_data: %v", err)
+			}
+			if hasGPUData != tc.wantGPUData {
+				t.Fatalf("has_gpu_data=%v want %v", hasGPUData, tc.wantGPUData)
+			}
+			_, hasGPUDevices := response.Data["gpu_devices"]
+			if hasGPUDevices != tc.wantGPUData {
+				t.Fatalf("gpu_devices present=%v want %v", hasGPUDevices, tc.wantGPUData)
+			}
+			_, hasLoadType := response.Data["load_type"]
+			if hasLoadType != tc.wantLoadType {
+				t.Fatalf("load_type present=%v want %v", hasLoadType, tc.wantLoadType)
+			}
+			if tc.wantLoadType {
+				var loadType string
+				if err := json.Unmarshal(response.Data["load_type"], &loadType); err != nil || loadType != "gpu" {
+					t.Fatalf("load_type=%q err=%v", loadType, err)
+				}
+			}
+		})
 	}
 }

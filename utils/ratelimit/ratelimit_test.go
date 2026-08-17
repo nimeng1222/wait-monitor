@@ -74,6 +74,20 @@ func TestLimiterSeparatesIPs(t *testing.T) {
 	}
 }
 
+func TestLimiterResetClearsOneIP(t *testing.T) {
+	l := setupTestLimiter(1)
+	l.Allow("1.1.1.1")
+	l.Allow("2.2.2.2")
+	l.Reset("1.1.1.1")
+
+	if allowed, _ := l.Allow("1.1.1.1"); !allowed {
+		t.Fatal("reset IP should receive a fresh budget")
+	}
+	if allowed, _ := l.Allow("2.2.2.2"); allowed {
+		t.Fatal("reset must not clear a different IP")
+	}
+}
+
 func TestLimiterEmptyIPAllowed(t *testing.T) {
 	l := setupTestLimiter(1)
 	if allowed, _ := l.Allow(""); !allowed {
