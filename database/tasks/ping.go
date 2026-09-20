@@ -261,6 +261,12 @@ func PublicPingRecords(ctx context.Context, uuids []string, taskID int, start, e
 	}
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
+	return queryPublicPingRecords(ctx, uuids, taskID, start, end)
+}
+
+// review-2026-09-20 R04-CI: keep the production deadline at the public boundary,
+// so row-budget tests do not depend on scanning 50,001 rows within three seconds.
+func queryPublicPingRecords(ctx context.Context, uuids []string, taskID int, start, end time.Time) ([]models.PingRecord, error) {
 	query := dbcore.GetDBInstance().WithContext(ctx).Model(&models.PingRecord{}).Where("time >= ? AND time <= ?", start, end)
 	if len(uuids) > 0 {
 		query = query.Where("client IN ?", uuids)

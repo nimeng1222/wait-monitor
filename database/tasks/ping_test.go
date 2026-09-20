@@ -23,13 +23,21 @@ func TestPublicPingHistoryBudgetAndCancellation(t *testing.T) {
 	if err := db.CreateInBatches(rows, 500).Error; err != nil {
 		t.Fatal(err)
 	}
-	if _, err := PublicPingRecords(context.Background(), []string{client}, -1, now.Add(-time.Hour), now.Add(time.Second)); !errors.Is(err, ErrPingHistoryTooLarge) {
+	// review-2026-09-20 R04-CI: race instrumentation on shared CI runners may
+	// exceed the public three-second deadline before reaching the row budget.
+	// Verify the actual production row limit independently of that deadline.
+	if records, err := queryPublicPingRecords(context.Background(), []string{client}, -1, now.Add(-time.Hour), now.Add(time.Second)); !errors.Is(err, ErrPingHistoryTooLarge) || records != nil {
 		t.Fatalf("budget err=%v", err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	if _, err := PublicPingRecords(ctx, []string{client}, -1, now.Add(-time.Hour), now.Add(time.Second)); !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancellation err=%v", err)
+	}
+	ctx, cancel = context.WithDeadline(context.Background(), now.Add(-time.Second))
+	defer cancel()
+	if records, err := PublicPingRecords(ctx, []string{client}, -1, now.Add(-time.Hour), now.Add(time.Second)); !errors.Is(err, context.DeadlineExceeded) || records != nil {
+		t.Fatalf("deadline err=%v", err)
 	}
 }
 
