@@ -190,6 +190,13 @@ func GetSession(session string) (uuid string, err error) {
 	return sessionRecord.UUID, nil
 }
 
+// SessionExpiry supplies an absolute lifetime for long-lived transports.
+// review-2026-09-20 R05: activity must not extend authentication expiry.
+func SessionExpiry(session string) (time.Time, error) {
+	record, err := lookupSessionRecord(dbcore.GetDBInstance(), session)
+	return record.Expires.ToTime(), err
+}
+
 func GetUserBySession(session string) (models.User, error) {
 	db := dbcore.GetDBInstance()
 	sessionRecord, err := lookupSessionRecord(db, session)
@@ -268,5 +275,16 @@ func DeleteSessionsByUUID(uuid string) error {
 // 用 expires < now 而非 latest_online，与 GetSession 的过期判断语义一致。
 func DeleteExpiredSessions() error {
 	db := dbcore.GetDBInstance()
-	return db.Where("expires < ?", time.Now()).Delete(&models.Session{}).Error
+	var expired []models.Session
+	now := time.Now()
+	if err := db.Where("expires <= ?", now).Find(&expired).Error; err != nil {
+		return err
+	}
+	if err := db.Where("expires <= ?", now).Delete(&models.Session{}).Error; err != nil {
+		return err
+	}
+	for _, session := range expired {
+		connectionregistry.RevokeAdminSession(session.Session)
+	}
+	return nil
 }

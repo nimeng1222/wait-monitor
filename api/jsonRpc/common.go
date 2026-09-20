@@ -265,6 +265,9 @@ func getPingStatsForClients(uuids []string, pingTasks []models.PingTask) map[str
 
 	// Single DB query for all uncached uuids
 	recs, err := tasks.GetPingRecordsByClients(uncached, start, end)
+	if err != nil {
+		return cachedResult
+	}
 	// Group by (client, taskId)
 	type key struct {
 		uuid   string

@@ -2,11 +2,14 @@ package tasks
 
 import (
 	"context"
+	"errors"
+	"slices"
 	"time"
 
 	"github.com/wait/wait/database/dbcore"
 	"github.com/wait/wait/database/models"
 	"github.com/wait/wait/utils"
+	"github.com/wait/wait/utils/ratelimit"
 	"gorm.io/gorm"
 )
 
@@ -124,24 +127,54 @@ func UpdatePingTaskOrder(order map[uint]int) error {
 	return nil
 }
 
-// SavePingRecord 写入一条 ping 结果。HTTP（UploadPingResult）与 WS（ping_result）
-// 两条上报路径都经过此函数。
-// FinishedAt 来自 agent 上报，时钟异常/恶意的 agent 可写入未来时间戳，导致记录
-// 永远清不掉（清理用 time < cutoff）且污染统计（review-P2 #41）。这里统一把
-// 未来时间戳 clamp 到服务端 now，两处调用方不再各自重复 clamp。
-// 注：task_id 无对应 PingTask 时记录仍会写入（SQLite 未启用外键约束），与历史行为一致。
+// review-2026-09-20 R06: both transports share validation and admission quotas.
+var (
+	ErrInvalidPingResult = errors.New("invalid or unassigned ping result")
+	ErrPingRateLimited   = errors.New("ping result quota exceeded")
+	pingNodeLimiter      = ratelimit.New(ratelimit.WithMaxBurst(1200))
+	pingGlobalLimiter    = ratelimit.New(ratelimit.WithMaxBurst(120000))
+)
+
 func SavePingRecord(record models.PingRecord) error {
+	if ok, _ := pingNodeLimiter.Allow(record.Client); !ok {
+		return ErrPingRateLimited
+	}
+	if ok, _ := pingGlobalLimiter.Allow("all"); !ok {
+		return ErrPingRateLimited
+	}
+	now := time.Now()
+	if record.Client == "" || record.TaskId == 0 || record.Value < -1 || record.Value > 120000 || record.Time.ToTime().Before(now.Add(-24*time.Hour)) {
+		return ErrInvalidPingResult
+	}
 	db := dbcore.GetDBInstance()
-	if now := time.Now(); record.Time.ToTime().After(now) {
+	var task models.PingTask
+	if err := db.First(&task, record.TaskId).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return ErrInvalidPingResult
+		}
+		return err
+	}
+	if !slices.Contains(task.Clients, record.Client) {
+		return ErrInvalidPingResult
+	}
+	if record.Time.ToTime().After(now) {
 		record.Time = models.FromTime(now)
 	}
 	return db.Create(&record).Error
 }
 
-func DeletePingRecordsBefore(time time.Time) error {
+// review-2026-09-20 performance: bound each writer transaction, not GORM DELETE Limit.
+func DeletePingRecordsBefore(cutoff time.Time) error {
 	db := dbcore.GetDBInstance()
-	err := db.Where("time < ?", time).Delete(&models.PingRecord{}).Error
-	return err
+	for {
+		result := db.Exec("DELETE FROM ping_records WHERE rowid IN (SELECT rowid FROM ping_records WHERE time < ? LIMIT 1000)", cutoff)
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected < 1000 {
+			return nil
+		}
+	}
 }
 
 // DeletePingRecords 删除指定任务的 ping 记录。
@@ -213,13 +246,35 @@ func GetPingRecordsByClients(uuids []string, start, end time.Time) ([]models.Pin
 	if len(uuids) == 0 {
 		return nil, nil
 	}
-	db := dbcore.GetDBInstance()
+	return PublicPingRecords(context.Background(), uuids, -1, start, end)
+}
+
+// PublicPingRecords bounds allocations and database time before application aggregation.
+// Oversized windows fail explicitly instead of showing truncated statistics. R04.
+const MaxPublicPingRecords = 50000
+
+var ErrPingHistoryTooLarge = errors.New("ping history exceeds query budget; use fewer nodes or a shorter time range")
+
+func PublicPingRecords(ctx context.Context, uuids []string, taskID int, start, end time.Time) ([]models.PingRecord, error) {
+	if len(uuids) == 0 && taskID <= 0 {
+		return nil, errors.New("a client or positive task ID is required")
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	query := dbcore.GetDBInstance().WithContext(ctx).Model(&models.PingRecord{}).Where("time >= ? AND time <= ?", start, end)
+	if len(uuids) > 0 {
+		query = query.Where("client IN ?", uuids)
+	}
+	if taskID > 0 {
+		query = query.Where("task_id = ?", taskID)
+	}
 	var records []models.PingRecord
-	if err := db.Model(&models.PingRecord{}).
-		Where("client IN ? AND time >= ? AND time <= ?", uuids, start, end).
-		Order("time DESC").
-		Find(&records).Error; err != nil {
+	err := query.Order("time DESC").Limit(MaxPublicPingRecords + 1).Find(&records).Error
+	if err != nil {
 		return nil, err
+	}
+	if len(records) > MaxPublicPingRecords {
+		return nil, ErrPingHistoryTooLarge
 	}
 	return records, nil
 }

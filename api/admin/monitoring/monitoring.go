@@ -18,6 +18,7 @@ import (
 
 type syntheticCheckInput struct {
 	models.SyntheticCheck
+	Enabled                     *bool `json:"enabled"`
 	NotificationEnabled         *bool `json:"notification_enabled"`
 	RecoveryNotificationEnabled *bool `json:"recovery_notification_enabled"`
 }
@@ -61,13 +62,21 @@ func CreateCheck(c *gin.Context) {
 	api.RespondSuccess(c, check)
 }
 
-func bindSyntheticCheck(c *gin.Context, notificationEnabledDefault, recoveryNotificationEnabledDefault bool) (models.SyntheticCheck, bool) {
-	var input syntheticCheckInput
+func bindSyntheticCheck(c *gin.Context, notificationEnabledDefault, recoveryNotificationEnabledDefault bool, enabledDefaults ...bool) (models.SyntheticCheck, bool) {
+	enabledDefault := true
+	if len(enabledDefaults) > 0 {
+		enabledDefault = enabledDefaults[0]
+	}
+	input := syntheticCheckInput{SyntheticCheck: models.SyntheticCheck{Enabled: enabledDefault}}
 	if err := c.ShouldBindJSON(&input); err != nil {
 		api.RespondErrorInternal(c, http.StatusBadRequest, "Invalid request body", err)
 		return models.SyntheticCheck{}, false
 	}
 	check := input.SyntheticCheck
+	// review-2026-09-20 R07: preserve explicit false, default only omitted input.
+	if input.Enabled != nil {
+		check.Enabled = *input.Enabled
+	}
 	check.NotificationEnabled = notificationEnabledDefault
 	if input.NotificationEnabled != nil {
 		check.NotificationEnabled = *input.NotificationEnabled
@@ -93,7 +102,7 @@ func UpdateCheck(c *gin.Context) {
 		api.RespondError(c, http.StatusBadRequest, "OpenAI checks must be managed through relay settings")
 		return
 	}
-	check, ok := bindSyntheticCheck(c, existing.NotificationEnabled, existing.RecoveryNotificationEnabled)
+	check, ok := bindSyntheticCheck(c, existing.NotificationEnabled, existing.RecoveryNotificationEnabled, existing.Enabled)
 	if !ok {
 		return
 	}
@@ -151,6 +160,10 @@ func RunCheck(c *gin.Context) {
 		return
 	}
 	result, err := synthetic.ExecuteByID(c.Request.Context(), id)
+	if errors.Is(err, synthetic.ErrProbeBusy) {
+		api.RespondError(c, 429, err.Error())
+		return
+	}
 	if err != nil {
 		api.RespondErrorInternal(c, http.StatusInternalServerError, "Failed to run check", err)
 		return
@@ -287,7 +300,7 @@ func ListMaintenanceWindows(c *gin.Context) {
 }
 
 func CreateMaintenanceWindow(c *gin.Context) {
-	var window models.MaintenanceWindow
+	window := models.MaintenanceWindow{Enabled: true}
 	if !bindMaintenanceWindow(c, &window) {
 		return
 	}
@@ -304,7 +317,7 @@ func UpdateMaintenanceWindow(c *gin.Context) {
 	if !ok {
 		return
 	}
-	var window models.MaintenanceWindow
+	window := models.MaintenanceWindow{Enabled: true}
 	if !bindMaintenanceWindow(c, &window) {
 		return
 	}

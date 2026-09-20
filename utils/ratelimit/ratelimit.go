@@ -45,6 +45,7 @@ type ipRateState struct {
 // Limiter 是一个可配置的 IP 限流器。
 type Limiter struct {
 	mu               sync.Mutex
+	nextCleanup      time.Time
 	states           map[string]*ipRateState
 	now              func() time.Time
 	stateTTL         time.Duration
@@ -113,10 +114,17 @@ func (l *Limiter) Allow(ip string) (allowed bool, retryAfter time.Duration) {
 	defer l.mu.Unlock()
 
 	// 清理过期状态（惰性清理，每次调用扫一遍但 map 通常较小）
-	l.purgeExpired(now)
+	// review-2026-09-20 performance: sweep at most once a minute; bound distinct callers.
+	if !now.Before(l.nextCleanup) {
+		l.purgeExpired(now)
+		l.nextCleanup = now.Add(time.Minute)
+	}
 
 	s, ok := l.states[ip]
 	if !ok {
+		if len(l.states) >= 65536 {
+			return false, time.Minute
+		}
 		s = &ipRateState{}
 		l.states[ip] = s
 	}
@@ -169,6 +177,7 @@ func (l *Limiter) ResetForTests() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.states = map[string]*ipRateState{}
+	l.nextCleanup = time.Time{}
 }
 
 // Reset clears one caller's history after a successful credential exchange.

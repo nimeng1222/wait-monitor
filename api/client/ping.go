@@ -1,6 +1,7 @@
 package client
 
 import (
+	"errors"
 	"net/http"
 	"time"
 
@@ -48,6 +49,14 @@ func UploadPingResult(c *gin.Context) {
 		Time:   models.FromTime(req.FinishedAt),
 	}
 	if err := tasks.SavePingRecord(record); err != nil {
+		if errors.Is(err, tasks.ErrInvalidPingResult) {
+			api.RespondError(c, 400, err.Error())
+			return
+		}
+		if errors.Is(err, tasks.ErrPingRateLimited) {
+			api.RespondError(c, 429, err.Error())
+			return
+		}
 		api.RespondErrorInternal(c, http.StatusInternalServerError, "Failed to save ping result", err)
 		return
 	}

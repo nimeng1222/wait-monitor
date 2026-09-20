@@ -28,7 +28,7 @@ var scheduleBackupRestoreRestart = func() {
 	}()
 }
 
-const maxBackupUploadSize = 500 << 20 // 500 MB
+const maxBackupUploadSize = 600 << 20 // compressed ZIP budget includes overhead above 512 MiB restore capacity
 
 // UploadBackup 用于接收上传的备份文件并将其内容恢复到原始位置
 func UploadBackup(c *gin.Context) {
@@ -79,7 +79,7 @@ func UploadBackup(c *gin.Context) {
 	}
 	tempFile.Close() // 关闭文件以便后续操作
 
-	if err := dbcore.ValidateBackupArchive(tempFilePath); err != nil {
+	if err := dbcore.PreflightBackupArchive(tempFilePath); err != nil {
 		// 保留原始 message：ValidateBackupArchive 返回的是用户可见的业务校验反馈
 		//（如 "missing wait.db"），用户上传不合规 zip 时需要知道具体原因，
 		// 不属于内部信息泄露范畴，不走 RespondErrorInternal 脱敏。

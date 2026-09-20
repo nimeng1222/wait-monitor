@@ -3,11 +3,13 @@ package admin
 import (
 	"archive/zip"
 	"bytes"
+	"database/sql"
 	"io"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -148,9 +150,24 @@ func TestUploadBackupAcceptsBothMarkupAndDB(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	isolateUploadBackupTest(t)
 
+	dbPath := filepath.Join(t.TempDir(), "wait.db")
+	db, err := sql.Open("sqlite3", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, stmt := range []string{"CREATE TABLE users (id INTEGER)", "CREATE TABLE clients (id INTEGER)", "CREATE TABLE configs (id INTEGER)"} {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	db.Close()
+	dbBytes, err := os.ReadFile(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
 	zipBuf := createBackupZip(t, map[string][]byte{
 		"wait-backup-markup": []byte("2026-04-20"),
-		"wait.db":            []byte("sqlite db content"),
+		"wait.db":            dbBytes,
 	})
 
 	router := gin.New()
@@ -207,6 +224,23 @@ func TestUploadBackupRejectsNonZipFile(t *testing.T) {
 	}
 	if !bytes.Contains(w.Body.Bytes(), []byte("ZIP archive")) {
 		t.Fatalf("expected error about ZIP format, got %s", w.Body.String())
+	}
+}
+
+func TestUploadBackupRejectsCorruptDatabaseWithoutRestart(t *testing.T) {
+	isolateUploadBackupTest(t)
+	restarted := false
+	scheduleBackupRestoreRestart = func() { restarted = true }
+	archive := createBackupZip(t, map[string][]byte{"wait-backup-markup": []byte("fixture"), "wait.db": []byte("not SQLite")})
+	router := gin.New()
+	router.POST("/api/admin/backup/upload", UploadBackup)
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, makeUploadRequest(t, archive))
+	if response.Code != http.StatusBadRequest || restarted {
+		t.Fatalf("code=%d restarted=%v", response.Code, restarted)
+	}
+	if _, err := os.Stat("./data/backup.zip"); !os.IsNotExist(err) {
+		t.Fatal("invalid backup was staged")
 	}
 }
 

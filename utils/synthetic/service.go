@@ -29,6 +29,8 @@ const maxHTTPResponseBytes = 1 << 20
 
 var (
 	running                sync.Map
+	probeSlots             = make(chan struct{}, 32)
+	ErrProbeBusy           = errors.New("probe concurrency limit reached or check already running")
 	notificationDeliveries sync.Map
 	deliveredUnconfirmed   sync.Map
 	getOpenAIRelay         = dmonitoring.GetOpenAIRelay
@@ -138,6 +140,7 @@ func validateHostPort(target string) error {
 // Run starts the persistent scheduler. It queries the database each cycle so
 // CRUD changes take effect without replacing tickers or leaking goroutines.
 func Run(ctx context.Context) {
+	go pruneResultsLoop(ctx)
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
 	runDue(ctx)
@@ -157,16 +160,19 @@ func runDue(ctx context.Context) {
 		log.Printf("[synthetic] list checks failed: %v", err)
 		return
 	}
+	// Oldest checks first prevents large fleets from starving behind busy probes.
+	sort.SliceStable(checks, func(i, j int) bool { return checks[i].LastCheckedAt.ToTime().Before(checks[j].LastCheckedAt.ToTime()) })
 	now := time.Now()
 	for _, check := range checks {
 		if !check.Enabled || (!check.LastCheckedAt.ToTime().IsZero() && now.Before(check.LastCheckedAt.ToTime().Add(time.Duration(check.IntervalSeconds)*time.Second))) {
 			continue
 		}
-		if _, loaded := running.LoadOrStore(check.Id, struct{}{}); loaded {
+		release, ok := acquireProbe(check.Id)
+		if !ok {
 			continue
 		}
 		go func(check models.SyntheticCheck) {
-			defer running.Delete(check.Id)
+			defer release()
 			if _, err := ExecuteAndRecord(ctx, check); err != nil {
 				log.Printf("[synthetic] check %d failed to persist: %v", check.Id, err)
 			}
@@ -174,7 +180,25 @@ func runDue(ctx context.Context) {
 	}
 }
 
+// review-2026-09-20 performance: manual and scheduled probes share bounded admission.
+func acquireProbe(id uint) (func(), bool) {
+	if _, loaded := running.LoadOrStore(id, struct{}{}); loaded {
+		return nil, false
+	}
+	select {
+	case probeSlots <- struct{}{}:
+		return func() { <-probeSlots; running.Delete(id) }, true
+	default:
+		running.Delete(id)
+		return nil, false
+	}
+}
 func ExecuteByID(ctx context.Context, id uint) (models.SyntheticResult, error) {
+	release, ok := acquireProbe(id)
+	if !ok {
+		return models.SyntheticResult{}, ErrProbeBusy
+	}
+	defer release()
 	check, err := dmonitoring.GetCheck(id)
 	if err != nil {
 		return models.SyntheticResult{}, err
@@ -498,4 +522,19 @@ func probeTLS(ctx context.Context, check models.SyntheticCheck) (models.LocalTim
 		return models.FromTime(expires), fmt.Errorf("certificate expires at %s", expires.Format(time.RFC3339))
 	}
 	return models.FromTime(expires), nil
+}
+
+func pruneResultsLoop(ctx context.Context) {
+	ticker := time.NewTicker(time.Minute)
+	defer ticker.Stop()
+	for {
+		if err := dmonitoring.PruneResults(ctx); err != nil && ctx.Err() == nil {
+			log.Printf("[synthetic] prune results: %v", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
 }

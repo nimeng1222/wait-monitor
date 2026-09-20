@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"github.com/wait/wait/api"
 	"image"
 	"image/color"
 	"image/jpeg"
@@ -557,6 +558,11 @@ func MjpegLiveHandler(c *gin.Context) {
 	// review-2026-07-26 复审
 	ctx, cancel := context.WithTimeout(c.Request.Context(), maxMjpegStreamDuration)
 	defer cancel()
+	authorized, releaseAuthorization := api.NewStreamAuthorization(c, cancel)
+	defer releaseAuthorization()
+	if !authorized() {
+		return
+	}
 
 	// 单帧写超时：底层连接不接收时，写调用必须返回错误而不是无限期阻塞。
 	rc := http.NewResponseController(c.Writer)
@@ -574,6 +580,9 @@ func MjpegLiveHandler(c *gin.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			if !authorized() {
+				return
+			}
 			if !writeFrameWithDeadline(rc, c.Writer, ctx, lang, tzOffset) {
 				return
 			}

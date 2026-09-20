@@ -1,6 +1,7 @@
 package public
 
 import (
+	"errors"
 	"slices"
 	"strconv"
 	"strings"
@@ -259,89 +260,90 @@ func parsePingBatchUUIDs(raw string) ([]string, string) {
 	return uuids, ""
 }
 
-func buildPingBatchNode(uuid string, records []models.PingRecord, pingTasks []models.PingTask) pingBatchNode {
-	node := emptyPingBatchNode()
-	for _, record := range records {
-		if record.Client != uuid {
-			continue
-		}
-		node.Records = append(node.Records, pingBatchRecord{
-			TaskID: record.TaskId,
-			Time:   record.Time.ToTime().Format(time.RFC3339),
-			Value:  record.Value,
-		})
-	}
-
-	for _, task := range pingTasks {
-		if !slices.Contains(task.Clients, uuid) {
-			continue
-		}
-		aggregate := summarizePingTaskRecords(records, task.Id, uuid, nil)
-		node.Tasks = append(node.Tasks, pingBatchTask{
-			ID:       task.Id,
-			Name:     task.Name,
-			Interval: task.Interval,
-			Loss:     aggregate.LossRate,
-			Min:      aggregate.MinLatency,
-			Max:      aggregate.MaxLatency,
-			Avg:      aggregate.AvgLatency,
-			Total:    aggregate.TotalCount,
-		})
-	}
-	return node
+// review-2026-09-20 performance/R12: aggregate once without copying full DB models.
+type pingAccumulator struct {
+	total, lost, valid, sum, min, max int
 }
 
+func (a *pingAccumulator) add(value int) {
+	a.total++
+	if value < 0 {
+		a.lost++
+		return
+	}
+	a.valid++
+	a.sum += value
+	if a.valid == 1 || value < a.min {
+		a.min = value
+	}
+	if value > a.max {
+		a.max = value
+	}
+}
+func (a *pingAccumulator) summary() pingTaskAggregate {
+	result := pingTaskAggregate{TotalCount: a.total, MinLatency: a.min, MaxLatency: a.max}
+	if a.total > 0 {
+		result.LossRate = float64(a.lost) / float64(a.total) * 100
+	}
+	if a.valid > 0 {
+		result.AvgLatency = a.sum / a.valid
+	}
+	return result
+}
+func buildPingBatchNode(uuid string, records []models.PingRecord, pingTasks []models.PingTask) pingBatchNode {
+	return buildPingBatchNodes([]string{uuid}, records, pingTasks)[uuid]
+}
+func buildPingBatchNodes(uuids []string, records []models.PingRecord, pingTasks []models.PingTask) map[string]pingBatchNode {
+	nodes := make(map[string]pingBatchNode, len(uuids))
+	aggregates := make(map[string]map[uint]*pingAccumulator, len(uuids))
+	for _, uuid := range uuids {
+		nodes[uuid] = emptyPingBatchNode()
+		aggregates[uuid] = make(map[uint]*pingAccumulator)
+	}
+	for i := range records {
+		record := &records[i]
+		node, ok := nodes[record.Client]
+		if !ok {
+			continue
+		}
+		node.Records = append(node.Records, pingBatchRecord{TaskID: record.TaskId, Time: record.Time.ToTime().Format(time.RFC3339), Value: record.Value})
+		nodes[record.Client] = node
+		accumulator := aggregates[record.Client][record.TaskId]
+		if accumulator == nil {
+			accumulator = &pingAccumulator{}
+			aggregates[record.Client][record.TaskId] = accumulator
+		}
+		accumulator.add(record.Value)
+	}
+	for _, task := range pingTasks {
+		seen := make(map[string]bool)
+		for _, uuid := range task.Clients {
+			node, ok := nodes[uuid]
+			if !ok || seen[uuid] {
+				continue
+			}
+			seen[uuid] = true
+			accumulator := aggregates[uuid][task.Id]
+			aggregate := pingTaskAggregate{}
+			if accumulator != nil {
+				aggregate = accumulator.summary()
+			}
+			node.Tasks = append(node.Tasks, pingBatchTask{ID: task.Id, Name: task.Name, Interval: task.Interval, Loss: aggregate.LossRate, Min: aggregate.MinLatency, Max: aggregate.MaxLatency, Avg: aggregate.AvgLatency, Total: aggregate.TotalCount})
+			nodes[uuid] = node
+		}
+	}
+	return nodes
+}
 func summarizePingTaskRecords(records []models.PingRecord, taskID uint, uuid string, hiddenMap map[string]bool) pingTaskAggregate {
-	totalCount := 0
-	lossCount := 0
-	minLatency := 0
-	maxLatency := 0
-	avgLatency := 0
-	sumLatency := 0
-	validCount := 0
-
-	for _, r := range records {
-		if r.TaskId != taskID {
+	accumulator := pingAccumulator{}
+	for i := range records {
+		r := &records[i]
+		if r.TaskId != taskID || (uuid != "" && r.Client != uuid) || hiddenMap[r.Client] {
 			continue
 		}
-		if uuid != "" && r.Client != uuid {
-			continue
-		}
-		if hiddenMap[r.Client] {
-			continue
-		}
-
-		totalCount++
-		if r.Value < 0 {
-			lossCount++
-			continue
-		}
-
-		validCount++
-		sumLatency += r.Value
-		if minLatency == 0 || r.Value < minLatency {
-			minLatency = r.Value
-		}
-		if r.Value > maxLatency {
-			maxLatency = r.Value
-		}
+		accumulator.add(r.Value)
 	}
-
-	lossRate := float64(0)
-	if totalCount > 0 {
-		lossRate = float64(lossCount) / float64(totalCount) * 100
-	}
-	if validCount > 0 {
-		avgLatency = sumLatency / validCount
-	}
-
-	return pingTaskAggregate{
-		LossRate:   lossRate,
-		MinLatency: minLatency,
-		MaxLatency: maxLatency,
-		AvgLatency: avgLatency,
-		TotalCount: totalCount,
-	}
+	return accumulator.summary()
 }
 
 // GetPingRecordsBatch serves the latency cards through one bounded query. It
@@ -390,11 +392,15 @@ func GetPingRecordsBatch(c *gin.Context) {
 	}
 
 	endTime := time.Now()
-	records, err := tasks.GetPingRecordsByClients(
-		visibleUUIDs,
+	records, err := tasks.PublicPingRecords(
+		c.Request.Context(), visibleUUIDs, -1,
 		endTime.Add(-time.Duration(hoursInt)*time.Hour),
 		endTime,
 	)
+	if errors.Is(err, tasks.ErrPingHistoryTooLarge) {
+		api.RespondError(c, 422, err.Error())
+		return
+	}
 	if err != nil {
 		api.RespondErrorInternal(c, 500, "Failed to fetch ping records", err)
 		return
@@ -405,8 +411,8 @@ func GetPingRecordsBatch(c *gin.Context) {
 		return
 	}
 
-	for _, uuid := range visibleUUIDs {
-		nodes[uuid] = buildPingBatchNode(uuid, records, pingTasks)
+	for uuid, node := range buildPingBatchNodes(visibleUUIDs, records, pingTasks) {
+		nodes[uuid] = node
 	}
 	api.RespondSuccess(c, gin.H{"nodes": nodes})
 }
@@ -484,14 +490,26 @@ func GetPingRecords(c *gin.Context) {
 	taskId := -1
 	if taskIdStr != "" {
 		taskId, err = strconv.Atoi(taskIdStr)
-		if err != nil {
+		if err != nil || taskId <= 0 {
 			api.RespondError(c, 400, "Invalid task_id parameter")
 			return
 		}
 	}
 
 	// 查询记录，现在支持 uuid + task_id 组合查询
-	records, err = tasks.GetPingRecords(uuid, taskId, startTime, endTime)
+	var queryUUIDs []string
+	if uuid != "" {
+		queryUUIDs = []string{uuid}
+	}
+	records, err = tasks.PublicPingRecords(c.Request.Context(), queryUUIDs, taskId, startTime, endTime)
+	if errors.Is(err, tasks.ErrPingHistoryTooLarge) {
+		api.RespondError(c, 422, err.Error())
+		return
+	}
+	if errors.Is(err, tasks.ErrPingHistoryTooLarge) {
+		api.RespondError(c, 422, err.Error())
+		return
+	}
 	if err != nil {
 		api.RespondErrorInternal(c, 500, "Failed to fetch ping records", err)
 		return
@@ -521,7 +539,7 @@ func GetPingRecords(c *gin.Context) {
 		if r.Value < 0 {
 			stats.loss++
 		} else {
-			if stats.min == 0 || r.Value < stats.min {
+			if stats.total-stats.loss == 1 || r.Value < stats.min {
 				stats.min = r.Value
 			}
 			if r.Value > stats.max {

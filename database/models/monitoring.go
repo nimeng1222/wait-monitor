@@ -45,6 +45,7 @@ type IncidentEvent struct {
 
 // SyntheticCheck describes a server-side availability probe. Target uses a
 // type-specific format: URL for HTTP, host:port for TCP/TLS, and a hostname for DNS.
+// review-2026-09-20 R07: Enabled defaults belong to API input, not GORM zero-value substitution.
 type SyntheticCheck struct {
 	Id                          uint      `json:"id" gorm:"primaryKey;autoIncrement"`
 	Name                        string    `json:"name" gorm:"type:varchar(255);not null;index"`
@@ -62,7 +63,7 @@ type SyntheticCheck struct {
 	CooldownSeconds             int       `json:"cooldown_seconds" gorm:"not null;default:1800"`
 	NotificationEnabled         bool      `json:"notification_enabled" gorm:"not null;default:true"`
 	RecoveryNotificationEnabled bool      `json:"recovery_notification_enabled" gorm:"not null;default:true"`
-	Enabled                     bool      `json:"enabled" gorm:"not null;default:true;index"`
+	Enabled                     bool      `json:"enabled" gorm:"not null;index"`
 	ConsecutiveFailures         int       `json:"consecutive_failures" gorm:"not null;default:0"`
 	ConsecutiveSuccesses        int       `json:"consecutive_successes" gorm:"not null;default:0"`
 	LastSuccess                 bool      `json:"last_success" gorm:"not null;default:false"`
@@ -103,7 +104,7 @@ type OpenAIRelay struct {
 	CooldownSeconds             int    `json:"cooldown_seconds" gorm:"not null;default:1800"`
 	NotificationEnabled         bool   `json:"notification_enabled" gorm:"not null;default:true"`
 	RecoveryNotificationEnabled bool   `json:"recovery_notification_enabled" gorm:"not null;default:true"`
-	Enabled                     bool   `json:"enabled" gorm:"not null;default:true;index"`
+	Enabled                     bool   `json:"enabled" gorm:"not null;index"`
 }
 
 // MaintenanceWindow suppresses incident escalation and notifications while
@@ -115,5 +116,5 @@ type MaintenanceWindow struct {
 	EndsAt    LocalTime   `json:"ends_at" gorm:"not null;index"`
 	CheckIDs  StringArray `json:"check_ids" gorm:"type:longtext"`
 	NodeUUIDs StringArray `json:"node_uuids" gorm:"type:longtext"`
-	Enabled   bool        `json:"enabled" gorm:"not null;default:true;index"`
+	Enabled   bool        `json:"enabled" gorm:"not null;index"`
 }

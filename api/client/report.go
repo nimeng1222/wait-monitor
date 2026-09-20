@@ -352,6 +352,7 @@ func processMessage(conn *ws.SafeConn, message []byte, uuid, remoteIP string) bo
 		}
 		if err := tasks.SavePingRecord(pingResult); err != nil {
 			logutil.Warn("REPORT", "failed to save ping result", slog.String("client_uuid", uuid), slog.String("error", err.Error()))
+			return true
 		}
 		if err := dmonitoring.RecordPingResult(reqBody.PingTaskID, uuid, reqBody.PingResult, time.Now()); err != nil {
 			logutil.Warn("REPORT", "failed to record ping incident", slog.String("client_uuid", uuid), slog.String("error", err.Error()))

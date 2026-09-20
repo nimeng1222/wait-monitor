@@ -2,6 +2,7 @@ package tasks
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -9,6 +10,48 @@ import (
 	"github.com/wait/wait/database/dbcore"
 	"github.com/wait/wait/database/models"
 )
+
+func TestPublicPingHistoryBudgetAndCancellation(t *testing.T) {
+	db := dbcore.GetDBInstance()
+	client := uuid.NewString()
+	now := time.Now()
+	t.Cleanup(func() { db.Where("client = ?", client).Delete(&models.PingRecord{}) })
+	rows := make([]models.PingRecord, MaxPublicPingRecords+1)
+	for i := range rows {
+		rows[i] = models.PingRecord{Client: client, TaskId: 123, Value: 10, Time: models.FromTime(now)}
+	}
+	if err := db.CreateInBatches(rows, 500).Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := PublicPingRecords(context.Background(), []string{client}, -1, now.Add(-time.Hour), now.Add(time.Second)); !errors.Is(err, ErrPingHistoryTooLarge) {
+		t.Fatalf("budget err=%v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := PublicPingRecords(ctx, []string{client}, -1, now.Add(-time.Hour), now.Add(time.Second)); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancellation err=%v", err)
+	}
+}
+
+func TestPingResultRejectsUnassignedNodeAndQuotaExhaustion(t *testing.T) {
+	db := dbcore.GetDBInstance()
+	node := uuid.NewString()
+	task := models.PingTask{Name: t.Name(), Target: "example.com", Clients: models.StringArray{"another-node"}}
+	if err := db.Create(&task).Error; err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Delete(&task); pingNodeLimiter.Reset(node) })
+	record := models.PingRecord{Client: node, TaskId: task.Id, Value: 10, Time: models.FromTime(time.Now())}
+	if err := SavePingRecord(record); !errors.Is(err, ErrInvalidPingResult) {
+		t.Fatalf("assignment err=%v", err)
+	}
+	for i := 0; i < 1200; i++ {
+		pingNodeLimiter.Allow(node)
+	}
+	if err := SavePingRecord(record); !errors.Is(err, ErrPingRateLimited) {
+		t.Fatalf("quota err=%v", err)
+	}
+}
 
 // TestSavePingRecordClampsFutureFinishedAt 验证 review-P2 #41 的 clamp 已下沉到
 // SavePingRecord：agent 上报未来时间戳时，写入库的记录被 clamp 到服务端 now，
@@ -19,7 +62,11 @@ func TestSavePingRecordClampsFutureFinishedAt(t *testing.T) {
 		t.Fatal("database not initialized")
 	}
 	clientUUID := uuid.NewString()
-	const taskID = 424242 // 故意不存在的 task_id：SQLite 未启用外键约束，仍应写入成功（历史行为）
+	const taskID = 424242
+	if err := db.Create(&models.PingTask{Id: taskID, Name: t.Name(), Target: "example.com", Clients: models.StringArray{clientUUID}}).Error; err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Delete(&models.PingTask{}, taskID) })
 
 	future := time.Now().Add(24 * time.Hour)
 	rec := models.PingRecord{
@@ -59,6 +106,10 @@ func TestSavePingRecordKeepsPastFinishedAt(t *testing.T) {
 	}
 	clientUUID := uuid.NewString()
 	const taskID = 424243
+	if err := db.Create(&models.PingTask{Id: taskID, Name: t.Name(), Target: "example.com", Clients: models.StringArray{clientUUID}}).Error; err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Delete(&models.PingTask{}, taskID) })
 
 	past := time.Now().Add(-time.Hour)
 	rec := models.PingRecord{
@@ -89,6 +140,10 @@ func TestGetPingRecordsLimitedAppliesLimitInDatabaseQuery(t *testing.T) {
 	db := dbcore.GetDBInstance()
 	clientUUID := uuid.NewString()
 	const taskID = 424244
+	if err := db.Create(&models.PingTask{Id: taskID, Name: t.Name(), Target: "example.com", Clients: models.StringArray{clientUUID}}).Error; err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Delete(&models.PingTask{}, taskID) })
 	now := time.Now()
 	t.Cleanup(func() {
 		_ = db.Where("client = ?", clientUUID).Delete(&models.PingRecord{}).Error

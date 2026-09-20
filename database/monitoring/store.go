@@ -1,6 +1,7 @@
 package monitoring
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strconv"
@@ -528,16 +529,6 @@ func RecordResult(checkID uint, result models.SyntheticResult, now time.Time) (*
 		if err := tx.Create(&result).Error; err != nil {
 			return err
 		}
-		retention := resultRetentionPerCheck
-		if check.Type == "openai" {
-			retention = openAIResultRetentionPerCheck
-		}
-		// SQLite ignores LIMIT on DELETE. Retain the newest rows through a subquery.
-		if err := tx.Exec(`DELETE FROM synthetic_results WHERE check_id = ? AND id NOT IN (
-			SELECT id FROM synthetic_results WHERE check_id = ? ORDER BY checked_at DESC, id DESC LIMIT ?
-		)`, checkID, checkID, retention).Error; err != nil {
-			return err
-		}
 
 		maintenance, err := maintenanceActive(tx, checkID, "", now)
 		if err != nil {
@@ -759,4 +750,32 @@ func contains(values []string, wanted string) bool {
 		}
 	}
 	return false
+}
+
+// PruneResults moves retention scans out of each sample transaction. R performance,
+// review-2026-09-20: each deletion holds the single SQLite writer for at most 500 rows.
+func PruneResults(ctx context.Context) error {
+	db := getDB().WithContext(ctx)
+	var checks []models.SyntheticCheck
+	if err := db.Select("id", "type").Find(&checks).Error; err != nil {
+		return err
+	}
+	for _, check := range checks {
+		retention := resultRetentionPerCheck
+		if check.Type == "openai" {
+			retention = openAIResultRetentionPerCheck
+		}
+		for {
+			result := db.Exec(`DELETE FROM synthetic_results WHERE id IN (
+    SELECT id FROM synthetic_results WHERE check_id = ? ORDER BY checked_at DESC, id DESC LIMIT 500 OFFSET ?
+   )`, check.Id, retention)
+			if result.Error != nil {
+				return result.Error
+			}
+			if result.RowsAffected < 500 {
+				break
+			}
+		}
+	}
+	return nil
 }

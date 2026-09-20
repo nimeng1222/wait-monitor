@@ -19,7 +19,6 @@ import (
 	"github.com/wait/wait/config"
 	"github.com/wait/wait/database/accounts"
 	dmonitoring "github.com/wait/wait/database/monitoring"
-	"github.com/wait/wait/utils/connectionregistry"
 	"github.com/wait/wait/utils/rpc"
 	"github.com/wait/wait/utils/streamlimit"
 	"github.com/wait/wait/ws"
@@ -282,20 +281,11 @@ func OnRpcRequest(c *gin.Context) {
 		_conn.SetReadLimit(1024 * 1024)
 		_ = _conn.SetReadDeadline(time.Now().Add(10 * time.Minute))
 		conn := ws.NewSafeConn(_conn)
+		authorized, releaseAuthorization := api.NewStreamAuthorization(c, func() { _ = conn.Close() })
+		defer releaseAuthorization()
 		permissionGroup := detectPermissionGroup(c)
 		meta := buildContextMeta(c, permissionGroup)
-		releaseRevocation := func() {}
-		switch permissionGroup {
-		case "admin":
-			if api.IsAPIKeyRequest(c) {
-				releaseRevocation = connectionregistry.RegisterAPIKeyAdmin(func() { _ = conn.Close() })
-			} else {
-				sessionID := accounts.SessionPublicID(api.ContextString(c, "session"))
-				releaseRevocation = connectionregistry.RegisterAdmin(sessionID, meta.UserUUID, func() { _ = conn.Close() })
-			}
-		case "client":
-			releaseRevocation = connectionregistry.RegisterAgent(meta.ClientUUID, func() { _ = conn.Close() })
-		}
+
 		writer := newQueuedRPCWriterWithQuota(conn, rpcResponseQueueSize, quotaLease)
 		// 订阅仪表盘推送：连接存活期间，agent 上报/上下线变化会经此 writer 推送。
 		RegisterSubscriber(writer, permissionGroup)
@@ -303,12 +293,14 @@ func OnRpcRequest(c *gin.Context) {
 		// defer LIFO：连接退出时先 UnregisterSubscriber 摘掉推送订阅，
 		// 再 close writer 停止写 goroutine，最后关闭底层连接。
 		defer conn.Close()
-		defer releaseRevocation()
 		defer writer.close()
 		defer UnregisterSubscriber(writer)
 		for {
 			_, frame, err := conn.ReadMessage()
 			if err != nil {
+				break
+			}
+			if !authorized() {
 				break
 			}
 			if !quotaLease.AllowMessage() {

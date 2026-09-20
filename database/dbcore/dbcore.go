@@ -26,7 +26,7 @@ import (
 
 const (
 	backupRestoreMaxEntries   = 1024
-	backupRestoreMaxFileSize  = 100 << 20
+	backupRestoreMaxFileSize  = 512 << 20
 	backupRestoreMaxTotalSize = 512 << 20
 	backupMarkupFileName      = "wait-backup-markup"
 	backupDatabaseFileName    = "wait.db"
@@ -71,7 +71,72 @@ func ValidateBackupArchive(zipPath string) error {
 	}
 	defer zr.Close()
 
-	return validateBackupArchiveEntries(zr.File)
+	if err := validateBackupArchiveEntries(zr.File); err != nil {
+		return err
+	}
+	// review-2026-09-20 R08: reject archive budget/path errors before restart.
+	if len(zr.File) > backupRestoreMaxEntries {
+		return errors.New("backup contains too many entries")
+	}
+	var total uint64
+	seen := make(map[string]bool)
+	for _, f := range zr.File {
+		name := filepath.ToSlash(filepath.Clean(f.Name))
+		if name == "." || strings.HasPrefix(name, "../") || filepath.IsAbs(name) || seen[name] || f.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("invalid backup path %q", f.Name)
+		}
+		seen[name] = true
+		if f.UncompressedSize64 > backupRestoreMaxFileSize || f.UncompressedSize64 > uint64(backupRestoreMaxTotalSize)-total {
+			return errors.New("backup exceeds 512 MiB decompressed size limit")
+		}
+		total += f.UncompressedSize64
+	}
+	return nil
+}
+
+// PreflightBackupArchive checks actual decompression, CRC and SQLite integrity
+// before the upload is accepted. All work happens in an isolated temp directory.
+func PreflightBackupArchive(path string) error {
+	if err := ValidateBackupArchive(path); err != nil {
+		return err
+	}
+	dir, err := os.MkdirTemp("", "wait-restore-preflight-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+	if err := unzipToDir(path, dir); err != nil {
+		return err
+	}
+	return validateBackupSQLite(filepath.Join(dir, backupDatabaseFileName))
+}
+
+// ValidateBackupDirectory keeps exported backups inside the restore contract.
+func ValidateBackupDirectory(dir string) error {
+	var total int64
+	count := 1 // markup entry
+	return filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		if path == dir {
+			return nil
+		}
+		count++
+		if count > backupRestoreMaxEntries {
+			return errors.New("backup contains too many entries")
+		}
+		if !info.IsDir() {
+			if !info.Mode().IsRegular() {
+				return fmt.Errorf("unsupported backup file %s", path)
+			}
+			total += info.Size()
+			if info.Size() > backupRestoreMaxFileSize || total > backupRestoreMaxTotalSize-1024 {
+				return errors.New("backup exceeds 512 MiB restore capacity; reduce retained history before exporting")
+			}
+		}
+		return nil
+	})
 }
 
 func validateBackupSQLite(dbPath string) error {

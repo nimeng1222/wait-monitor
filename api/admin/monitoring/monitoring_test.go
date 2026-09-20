@@ -44,6 +44,25 @@ func TestBindSyntheticCheckPreservesRecoveryNotificationDefault(t *testing.T) {
 	}
 }
 
+func TestBindSyntheticCheckEnabledDefaultAndExplicitFalse(t *testing.T) {
+	for _, item := range []struct {
+		body               string
+		defaultValue, want bool
+	}{
+		{`{"name":"new"}`, true, true},
+		{`{"name":"disabled","enabled":false}`, true, false},
+		{`{"name":"existing"}`, false, false},
+		{`{"name":"enable","enabled":true}`, false, true},
+	} {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest("POST", "/", strings.NewReader(item.body))
+		check, ok := bindSyntheticCheck(c, true, true, item.defaultValue)
+		if !ok || check.Enabled != item.want {
+			t.Fatalf("body=%s enabled=%v want=%v", item.body, check.Enabled, item.want)
+		}
+	}
+}
+
 func TestMuteIncidentInputModes(t *testing.T) {
 	for _, mode := range []string{"until_recovery", "until_time"} {
 		if mode == "" {

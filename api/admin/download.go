@@ -4,7 +4,6 @@ import (
 	"archive/zip"
 	"fmt"
 	"io"
-	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -132,28 +131,61 @@ func sanitizeBackupDatabase(destDBPath string, sanitizedExport bool) error {
 		}
 	}()
 
-	// 容错：表/列可能因 schema 演进而缺失，用 Exec 忽略单条失败继续后续。
-	statements := []string{
-		`DELETE FROM sessions`,
-		`UPDATE open_ai_relays SET api_key_ciphertext = ''`,
+	// review-2026-09-20 R01/R02: remove secret bytes as well as logical values.
+	// Keep the copy on one connection so secure_delete applies to every mutation.
+	sqlDB, err := sanitizerDB.DB()
+	if err != nil {
+		return err
 	}
+	sqlDB.SetMaxOpenConns(1)
+	if err := sanitizerDB.Exec("PRAGMA secure_delete = ON").Error; err != nil {
+		return err
+	}
+	type redaction struct{ table, column, expression string }
+	rules := []redaction{{"open_ai_relays", "api_key_ciphertext", "''"}}
 	if sanitizedExport {
-		// Keep rows structurally valid and unique while making the credential
-		// unusable: presented values with the sha256: storage prefix are rejected.
-		statements = append(statements,
-			`UPDATE clients SET token = 'sha256:redacted-' || uuid WHERE token IS NOT NULL AND token != ''`,
-			`UPDATE users SET passwd = '!', sso_id = '', sso_type = '', two_factor = ''`,
-			`UPDATE configs SET value = '""' WHERE key IN ('api_key', 'api_key_hash', 'tempory_share_token')`,
-			`UPDATE configs SET value = '0' WHERE key = 'tempory_share_token_expire_at'`,
-			`UPDATE oidc_providers SET addition = '{}'`,
-			`UPDATE message_sender_providers SET addition = '{}'`,
+		rules = append(rules,
+			redaction{"clients", "token", "'sha256:redacted-' || uuid"},
+			redaction{"users", "passwd", "'!'"},
+			redaction{"users", "sso_id", "''"},
+			redaction{"users", "sso_type", "''"},
+			redaction{"users", "two_factor", "''"},
+			redaction{"oidc_providers", "addition", "'{}'"},
+			redaction{"message_sender_providers", "addition", "'{}'"},
 		)
 	}
-	for _, stmt := range statements {
-		if result := sanitizerDB.Exec(stmt); result.Error != nil {
-			log.Printf("[backup] sanitization statement skipped (may be benign): %q -> %v", stmt, result.Error)
+	if err := sanitizerDB.Transaction(func(tx *gorm.DB) error {
+		if tx.Migrator().HasTable("sessions") {
+			if err := tx.Exec("DELETE FROM sessions").Error; err != nil {
+				return err
+			}
 		}
+		for _, rule := range rules {
+			// Older backups may lack a table/column. Execution failures must not be ignored.
+			if !tx.Migrator().HasTable(rule.table) || !tx.Migrator().HasColumn(rule.table, rule.column) {
+				continue
+			}
+			if err := tx.Exec("UPDATE " + rule.table + " SET " + rule.column + " = " + rule.expression).Error; err != nil {
+				return fmt.Errorf("redact %s.%s: %w", rule.table, rule.column, err)
+			}
+		}
+		if sanitizedExport && tx.Migrator().HasTable("configs") {
+			if err := tx.Exec(`UPDATE configs SET value = '""' WHERE key IN ('api_key', 'api_key_hash', 'auto_discovery_key', 'tempory_share_token')`).Error; err != nil {
+				return err
+			}
+			if err := tx.Exec(`UPDATE configs SET value = '0' WHERE key = 'tempory_share_token_expire_at'`).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		return fmt.Errorf("backup sanitization failed: %w", err)
 	}
+	// VACUUM rebuilds the already-sanitized copy and discards all freelist pages.
+	if err := sanitizerDB.Exec("VACUUM").Error; err != nil {
+		return fmt.Errorf("compact sanitized backup: %w", err)
+	}
+
 	return nil
 }
 
@@ -207,6 +239,11 @@ func downloadBackup(c *gin.Context, sanitizedExport bool) {
 		}
 	}
 
+	// review-2026-09-20 R08: never offer a backup beyond restore capacity.
+	if err := dbcore.ValidateBackupDirectory(tempDir); err != nil {
+		api.RespondError(c, 422, err.Error())
+		return
+	}
 	// 4) 开始写出 ZIP（以临时目录为根）
 	prefix := "backup"
 	if sanitizedExport {

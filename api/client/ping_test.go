@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/wait/wait/database/dbcore"
+	"github.com/wait/wait/database/models"
 )
 
 func TestUploadPingResultRejectsOversizedBody(t *testing.T) {
@@ -33,6 +35,12 @@ func TestUploadPingResultRejectsOversizedBody(t *testing.T) {
 }
 
 func TestUploadPingResultAcceptsValidBody(t *testing.T) {
+	db := dbcore.GetDBInstance()
+	task := models.PingTask{Name: t.Name(), Target: "example.com", Clients: models.StringArray{"client-valid"}}
+	if err := db.Create(&task).Error; err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Delete(&task) })
 	gin.SetMode(gin.TestMode)
 
 	router := gin.New()
@@ -42,7 +50,7 @@ func TestUploadPingResultAcceptsValidBody(t *testing.T) {
 	})
 
 	body := map[string]interface{}{
-		"task_id":     1,
+		"task_id":     task.Id,
 		"value":       20,
 		"ping_type":   "icmp",
 		"finished_at": time.Now().Format(time.RFC3339),

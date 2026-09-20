@@ -12,9 +12,7 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/wait/wait/common"
 	"github.com/wait/wait/config"
-	"github.com/wait/wait/database/accounts"
 	dbclients "github.com/wait/wait/database/clients"
-	"github.com/wait/wait/utils/connectionregistry"
 	logutil "github.com/wait/wait/utils/log"
 	"github.com/wait/wait/utils/streamlimit"
 	"github.com/wait/wait/ws"
@@ -178,16 +176,8 @@ func GetClients(c *gin.Context) {
 		return
 	}
 	defer conn.Close()
-	if isAdmin {
-		var releaseRevocation func()
-		if IsAPIKeyRequest(c) {
-			releaseRevocation = connectionregistry.RegisterAPIKeyAdmin(func() { _ = conn.Close() })
-		} else {
-			sessionID := accounts.SessionPublicID(ContextString(c, "session"))
-			releaseRevocation = connectionregistry.RegisterAdmin(sessionID, RequesterUUIDFromContext(c), func() { _ = conn.Close() })
-		}
-		defer releaseRevocation()
-	}
+	authorized, releaseAuthorization := NewStreamAuthorization(c, func() { _ = conn.Close() })
+	defer releaseAuthorization()
 
 	// 单帧读上限：gorilla 的 readLimit 默认是 0（不限），而这是一个未认证即可
 	// 建立的连接——不设上限时，攻击者持续推送一个巨型帧就能让 ReadMessage 在
@@ -224,6 +214,9 @@ func GetClients(c *gin.Context) {
 		// 写超时（review-fix S-H1）：每轮写前设绝对写截止时间；慢/卡读的客户端会让
 		// 下方任一 WriteJSON 超时返回错误，从而 return 关闭连接、回收 goroutine。
 		conn.SetWriteDeadline(time.Now().Add(wsWriteDeadline))
+		if !authorized() {
+			return
+		}
 		message := string(data)
 		uuID, cost, valid := parsePublicClientsWSRequest(message)
 		if !valid {
@@ -286,6 +279,9 @@ func GetClients(c *gin.Context) {
 			}
 		}
 
+		if !authorized() {
+			return
+		}
 		if !writePublicClientsWSJSON(conn, quotaLease, c.ClientIP(), gin.H{"status": "success", "data": resp}) {
 			return
 		}
