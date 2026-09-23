@@ -258,7 +258,7 @@ func probe(ctx context.Context, check models.SyntheticCheck) models.SyntheticRes
 	var err error
 	switch check.Type {
 	case "http":
-		err = probeHTTP(ctx, check)
+		result.CertificateEnds, err = probeHTTP(ctx, check)
 	case "tcp":
 		err = probeTCP(ctx, check.Target)
 	case "dns":
@@ -280,7 +280,7 @@ func probe(ctx context.Context, check models.SyntheticCheck) models.SyntheticRes
 	}
 	result.Success = err == nil
 	if err != nil {
-		result.Status = "service_error"
+		result.Status = classifyProbeError(err)
 		result.Message = err.Error()
 	} else {
 		result.Status = "healthy"
@@ -289,33 +289,79 @@ func probe(ctx context.Context, check models.SyntheticCheck) models.SyntheticRes
 	return result
 }
 
-func probeHTTP(ctx context.Context, check models.SyntheticCheck) error {
+// classifyProbeError separates an expiring certificate from a real service outage.
+// Both stay Success=false so existing incident and notification behaviour is
+// unchanged, but operators can filter and colour the two apart.
+// review-2026-09-21 B2
+func classifyProbeError(err error) string {
+	var expiring certificateExpiringError
+	if errors.As(err, &expiring) {
+		return "cert_expiring"
+	}
+	return "service_error"
+}
+
+// certificateExpiringError marks a TLS handshake that succeeded while the leaf
+// certificate sits inside the check's warning window.
+type certificateExpiringError struct {
+	expires time.Time
+}
+
+func (e certificateExpiringError) Error() string {
+	return fmt.Sprintf("certificate expires at %s", e.expires.Format(time.RFC3339))
+}
+
+// certificateExpiryError applies the per-check warning window. now is injected so
+// the boundary is deterministic under test. review-2026-09-21 B1
+func certificateExpiryError(now, expires time.Time, warnDays int) error {
+	if expires.Sub(now) <= time.Duration(warnDays)*24*time.Hour {
+		return certificateExpiringError{expires: expires}
+	}
+	return nil
+}
+
+// probeHTTP returns the leaf certificate expiry when the target is HTTPS. The
+// expiry is informational only: tls_warn_days applies to tls checks alone, so
+// recording it here cannot turn an available service into a failure.
+// review-2026-09-21 B3
+func probeHTTP(ctx context.Context, check models.SyntheticCheck) (models.LocalTime, error) {
 	req, err := http.NewRequestWithContext(ctx, check.Method, check.Target, nil)
 	if err != nil {
-		return err
+		return models.LocalTime{}, err
 	}
 	req.Header.Set("User-Agent", "wait-synthetic-monitor/1.0")
 	response, err := newSyntheticHTTPClient(time.Duration(check.TimeoutSeconds) * time.Second).Do(req)
 	if err != nil {
-		return err
+		return models.LocalTime{}, err
 	}
 	defer response.Body.Close()
+	expires := peerCertificateExpiry(response)
 	if response.StatusCode != check.ExpectedStatus {
-		return fmt.Errorf("unexpected HTTP status %d, expected %d", response.StatusCode, check.ExpectedStatus)
+		return expires, fmt.Errorf("unexpected HTTP status %d, expected %d", response.StatusCode, check.ExpectedStatus)
 	}
 	if check.ExpectedValue != "" && check.Method != http.MethodHead {
 		body, err := io.ReadAll(io.LimitReader(response.Body, maxHTTPResponseBytes+1))
 		if err != nil {
-			return err
+			return expires, err
 		}
 		if len(body) > maxHTTPResponseBytes {
-			return fmt.Errorf("response body exceeds 1 MiB")
+			return expires, fmt.Errorf("response body exceeds 1 MiB")
 		}
 		if !strings.Contains(string(body), check.ExpectedValue) {
-			return fmt.Errorf("response does not contain expected value")
+			return expires, fmt.Errorf("response does not contain expected value")
 		}
 	}
-	return nil
+	return expires, nil
+}
+
+// peerCertificateExpiry reports the leaf certificate's NotAfter. Plain HTTP and
+// unverifiable TLS produce the zero LocalTime, which serializes to null so the UI
+// shows "unknown" rather than a fabricated date.
+func peerCertificateExpiry(response *http.Response) models.LocalTime {
+	if response.TLS == nil || len(response.TLS.PeerCertificates) == 0 {
+		return models.LocalTime{}
+	}
+	return models.FromTime(response.TLS.PeerCertificates[0].NotAfter)
 }
 
 type openAIRequest struct {
@@ -518,10 +564,7 @@ func probeTLS(ctx context.Context, check models.SyntheticCheck) (models.LocalTim
 		return models.LocalTime{}, fmt.Errorf("server returned no certificates")
 	}
 	expires := certificates[0].NotAfter
-	if time.Until(expires) <= time.Duration(check.TLSWarnDays)*24*time.Hour {
-		return models.FromTime(expires), fmt.Errorf("certificate expires at %s", expires.Format(time.RFC3339))
-	}
-	return models.FromTime(expires), nil
+	return models.FromTime(expires), certificateExpiryError(time.Now(), expires, check.TLSWarnDays)
 }
 
 func pruneResultsLoop(ctx context.Context) {

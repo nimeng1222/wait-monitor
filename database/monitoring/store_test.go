@@ -505,3 +505,80 @@ func TestIncidentSummaryExcludesSuppressed(t *testing.T) {
 		t.Fatalf("summary=%#v", summary)
 	}
 }
+
+// review-2026-09-21 B2: an expiring certificate is a distinct status but must keep
+// failure semantics, so incidents and notifications behave exactly as before.
+func TestRecordResultKeepsCertExpiringAsFailureAndStoresExpiry(t *testing.T) {
+	db := setupMonitoringTestDB(t)
+	check := testCheck()
+	check.Type = "tls"
+	check.Target = "example.com:443"
+	check.FailureThreshold = 1
+	check.RecoveryThreshold = 1
+	if err := CreateCheck(&check); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	expires := now.Add(5 * 24 * time.Hour)
+	notification, err := RecordResult(check.Id, models.SyntheticResult{
+		Success:         false,
+		Status:          "cert_expiring",
+		Message:         "certificate expires at " + expires.Format(time.RFC3339),
+		CertificateEnds: models.FromTime(expires),
+	}, now)
+	if err != nil {
+		t.Fatalf("RecordResult error = %v", err)
+	}
+
+	var stored models.SyntheticCheck
+	if err := db.First(&stored, check.Id).Error; err != nil {
+		t.Fatal(err)
+	}
+	if stored.LastStatus != "cert_expiring" {
+		t.Fatalf("last_status = %q, want cert_expiring", stored.LastStatus)
+	}
+	if stored.LastSuccess {
+		t.Fatalf("an expiring certificate must stay a failure: %#v", stored)
+	}
+
+	var result models.SyntheticResult
+	if err := db.Where("check_id = ?", check.Id).First(&result).Error; err != nil {
+		t.Fatal(err)
+	}
+	if !result.CertificateEnds.ToTime().Equal(expires) {
+		t.Fatalf("stored certificate expiry = %v, want %v", result.CertificateEnds.ToTime(), expires)
+	}
+
+	var incident models.Incident
+	if err := db.Where("fingerprint = ?", "synthetic:"+uintString(check.Id)).First(&incident).Error; err != nil {
+		t.Fatalf("an expiring certificate must still open an incident: %v", err)
+	}
+	if incident.Status != "open" {
+		t.Fatalf("incident status = %q, want open", incident.Status)
+	}
+	if notification == nil {
+		t.Fatal("the failure threshold must still produce a notification")
+	}
+}
+
+// A result row written before this feature has no certificate; reading it back must
+// stay explicitly absent rather than defaulting to a fabricated date.
+func TestRecordResultWithoutCertificateLeavesExpiryAbsent(t *testing.T) {
+	db := setupMonitoringTestDB(t)
+	check := testCheck()
+	if err := CreateCheck(&check); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	if _, err := RecordResult(check.Id, models.SyntheticResult{Success: true, Status: "healthy", Message: "Probe succeeded"}, now); err != nil {
+		t.Fatal(err)
+	}
+	var result models.SyntheticResult
+	if err := db.Where("check_id = ?", check.Id).First(&result).Error; err != nil {
+		t.Fatal(err)
+	}
+	if !result.CertificateEnds.ToTime().IsZero() {
+		t.Fatalf("expected no certificate, got %v", result.CertificateEnds.ToTime())
+	}
+}
