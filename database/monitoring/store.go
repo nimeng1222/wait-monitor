@@ -553,7 +553,7 @@ func RecordResult(checkID uint, result models.SyntheticResult, now time.Time) (*
 			check.ConsecutiveSuccesses = 0
 			// The first failed probe opens an incident immediately. FailureThreshold
 			// controls notification delivery only.
-			n, err := openIncident(tx, &check, result.Message, maintenance, now)
+			n, err := openIncident(tx, &check, result.Status, result.Message, maintenance, now)
 			if err != nil {
 				return err
 			}
@@ -591,8 +591,9 @@ func maintenanceActive(tx *gorm.DB, checkID uint, nodeUUID string, now time.Time
 	return false, nil
 }
 
-func openIncident(tx *gorm.DB, check *models.SyntheticCheck, message string, maintenance bool, now time.Time) (*Notification, error) {
+func openIncident(tx *gorm.DB, check *models.SyntheticCheck, status, message string, maintenance bool, now time.Time) (*Notification, error) {
 	fingerprint := fmt.Sprintf("synthetic:%d", check.Id)
+	title := syntheticIncidentTitle(check.Name, status)
 	var incident models.Incident
 	err := tx.Where("fingerprint = ? AND status = ?", fingerprint, "open").First(&incident).Error
 	isNew := errors.Is(err, gorm.ErrRecordNotFound)
@@ -609,7 +610,7 @@ func openIncident(tx *gorm.DB, check *models.SyntheticCheck, message string, mai
 		}
 		incident = models.Incident{Fingerprint: fingerprint, SourceType: "synthetic", SourceID: strconv.FormatUint(uint64(check.Id), 10),
 			RuleID: strconv.FormatUint(uint64(check.Id), 10), ResourceType: syntheticResourceType(check), ResourceID: syntheticResourceID(check),
-			Title: check.Name + " unavailable", Message: message, Severity: syntheticSeverity(check), Status: "open", Suppressed: maintenance,
+			Title: title, Message: message, Severity: syntheticSeverity(check), Status: "open", Suppressed: maintenance,
 			FirstSeenAt: models.FromTime(now), LastSeenAt: models.FromTime(now), OccurrenceCount: 1}
 		if err := tx.Create(&incident).Error; err != nil {
 			return nil, err
@@ -618,7 +619,7 @@ func openIncident(tx *gorm.DB, check *models.SyntheticCheck, message string, mai
 			return nil, err
 		}
 	} else {
-		incident.Title = check.Name + " unavailable"
+		incident.Title = title
 		incident.Message = message
 		incident.LastSeenAt = models.FromTime(now)
 		incident.OccurrenceCount++
@@ -725,6 +726,17 @@ func syntheticSeverity(check *models.SyntheticCheck) string {
 		return "critical"
 	}
 	return "critical"
+}
+
+// syntheticIncidentTitle names the fault cycle after the failure mode so a
+// certificate inside its warning window is not reported as a plain outage.
+// Every other status keeps the established "<name> unavailable" format.
+// review-2026-09-24 P3
+func syntheticIncidentTitle(name, status string) string {
+	if status == "cert_expiring" {
+		return name + " certificate expiring"
+	}
+	return name + " unavailable"
 }
 
 func incidentMuted(incident models.Incident, now time.Time) bool {

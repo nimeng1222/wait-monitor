@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -36,6 +37,10 @@ var (
 	getOpenAIRelay         = dmonitoring.GetOpenAIRelay
 	decryptOpenAIAPIKey    = secretstore.Decrypt
 	newSyntheticHTTPClient = httpguard.NewSafeClient
+	dialPublicContext      = httpguard.PublicOnlyDialContext
+	newTLSClientConfig     = func(serverName string) *tls.Config {
+		return &tls.Config{ServerName: serverName, MinVersion: tls.VersionTLS12}
+	}
 	// sendNotification 走 synthetic 专属 route source，并携带完整标识
 	// （checkID 作为 rule id、incident id、去重键），使探测通知可以绑定
 	// 独立于其它来源的渠道链，并让调用方能区分送达与抑制（R5）。
@@ -338,9 +343,10 @@ func certificateExpiryError(now, expires time.Time, warnDays int) error {
 	return nil
 }
 
-// probeHTTP returns the leaf certificate expiry when the target is HTTPS. The
-// expiry is informational only: tls_warn_days applies to tls checks alone, so
-// recording it here cannot turn an available service into a failure.
+// probeHTTP returns the leaf certificate expiry when the target is HTTPS — also
+// when the handshake fails verification (review-2026-09-24 P2). The expiry is
+// informational only: tls_warn_days applies to tls checks alone, so recording it
+// here cannot turn an available service into a failure.
 // review-2026-09-21 B3
 func probeHTTP(ctx context.Context, check models.SyntheticCheck) (models.LocalTime, error) {
 	req, err := http.NewRequestWithContext(ctx, check.Method, check.Target, nil)
@@ -350,7 +356,7 @@ func probeHTTP(ctx context.Context, check models.SyntheticCheck) (models.LocalTi
 	req.Header.Set("User-Agent", "wait-synthetic-monitor/1.0")
 	response, err := newSyntheticHTTPClient(time.Duration(check.TimeoutSeconds) * time.Second).Do(req)
 	if err != nil {
-		return models.LocalTime{}, err
+		return certificateEndsFromError(err), err
 	}
 	defer response.Body.Close()
 	expires := peerCertificateExpiry(response)
@@ -372,14 +378,36 @@ func probeHTTP(ctx context.Context, check models.SyntheticCheck) (models.LocalTi
 	return expires, nil
 }
 
-// peerCertificateExpiry reports the leaf certificate's NotAfter. Plain HTTP and
-// unverifiable TLS produce the zero LocalTime, which serializes to null so the UI
-// shows "unknown" rather than a fabricated date.
+// peerCertificateExpiry reports the leaf certificate's NotAfter. Plain HTTP
+// produces the zero LocalTime, which serializes to null so the UI shows
+// "unknown" rather than a fabricated date. Unverifiable TLS never reaches this
+// path: probeHTTP recovers the expiry from the handshake error instead.
 func peerCertificateExpiry(response *http.Response) models.LocalTime {
-	if response.TLS == nil || len(response.TLS.PeerCertificates) == 0 {
+	if response.TLS == nil {
 		return models.LocalTime{}
 	}
-	return models.FromTime(response.TLS.PeerCertificates[0].NotAfter)
+	return leafCertificateEnds(response.TLS.PeerCertificates)
+}
+
+func leafCertificateEnds(certificates []*x509.Certificate) models.LocalTime {
+	if len(certificates) == 0 {
+		return models.LocalTime{}
+	}
+	return models.FromTime(certificates[0].NotAfter)
+}
+
+// certificateEndsFromError recovers the leaf expiry after a failed TLS
+// handshake without weakening verification: default verification still rejects
+// the peer, and crypto/tls attaches the unverified chain to
+// *tls.CertificateVerificationError (e.g. for an already expired certificate),
+// so the probe can record the date and stay a failure at the same time.
+// review-2026-09-24 P2
+func certificateEndsFromError(err error) models.LocalTime {
+	var verifyErr *tls.CertificateVerificationError
+	if errors.As(err, &verifyErr) {
+		return leafCertificateEnds(verifyErr.UnverifiedCertificates)
+	}
+	return models.LocalTime{}
 }
 
 type openAIRequest struct {
@@ -511,7 +539,7 @@ func openAIFailure(status string, httpStatus int, message string) models.Synthet
 }
 
 func probeTCP(ctx context.Context, target string) error {
-	conn, err := httpguard.PublicOnlyDialContext(ctx, "tcp", target)
+	conn, err := dialPublicContext(ctx, "tcp", target)
 	if err != nil {
 		return err
 	}
@@ -568,14 +596,20 @@ func probeDNS(ctx context.Context, check models.SyntheticCheck) error {
 
 func probeTLS(ctx context.Context, check models.SyntheticCheck) (models.LocalTime, error) {
 	host, _, _ := net.SplitHostPort(check.Target)
-	conn, err := httpguard.PublicOnlyDialContext(ctx, "tcp", check.Target)
+	conn, err := dialPublicContext(ctx, "tcp", check.Target)
 	if err != nil {
 		return models.LocalTime{}, err
 	}
-	tlsConn := tls.Client(conn, &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12})
+	tlsConn := tls.Client(conn, newTLSClientConfig(host))
 	defer tlsConn.Close()
 	if err := tlsConn.HandshakeContext(ctx); err != nil {
-		return models.LocalTime{}, err
+		// Verification failures abort before ConnectionState is filled, so an
+		// expired or untrusted certificate's expiry comes from the error chain.
+		certificates := tlsConn.ConnectionState().PeerCertificates
+		if len(certificates) == 0 {
+			return certificateEndsFromError(err), err
+		}
+		return leafCertificateEnds(certificates), err
 	}
 	certificates := tlsConn.ConnectionState().PeerCertificates
 	if len(certificates) == 0 {
