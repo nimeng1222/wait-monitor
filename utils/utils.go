@@ -77,6 +77,10 @@ func AverageReport(uuid string, time time.Time, records []common.Report, topPerc
 		}
 	}
 
+	// Host temperature is averaged only over samples that actually contain a
+	// valid reading. Missing/unsupported/error samples never contribute 0°C.
+	tempValue, tempStatus := aggregateHostTemp(records, recordsToAverageCount, topPercentage)
+
 	newRecord := models.Record{
 		Client:         uuid,
 		Time:           models.FromTime(time),
@@ -87,7 +91,8 @@ func AverageReport(uuid string, time time.Time, records []common.Report, topPerc
 		Swap:           sumSWAP / int64(recordsToAverageCount),
 		SwapTotal:      records[0].Swap.Total,
 		Load:           sumLOAD / float32(recordsToAverageCount),
-		Temp:           0,
+		Temp:           tempValue,
+		TempStatus:     tempStatus,
 		Disk:           sumDISK / int64(recordsToAverageCount),
 		DiskTotal:      records[0].Disk.Total,
 		NetIn:          sumNETIn / int64(recordsToAverageCount),
@@ -99,6 +104,46 @@ func AverageReport(uuid string, time time.Time, records []common.Report, topPerc
 		ConnectionsUdp: sumConnectionsUDP / recordsToAverageCount,
 	}
 	return newRecord
+}
+
+// aggregateHostTemp averages valid host-temperature samples. Returns
+// (0, "missing") when no sample in the window is a real reading so callers can
+// tell "no data" apart from a legitimate 0°C.
+func aggregateHostTemp(records []common.Report, avgCount int, topPercentage float64) (float32, string) {
+	vals := make([]float64, 0, len(records))
+	for _, r := range records {
+		if c, ok := r.HostTemp.ValidHostTempCelsius(); ok {
+			vals = append(vals, c)
+		}
+	}
+	if len(vals) == 0 {
+		// Propagate the first non-ok status when every sample is explicitly
+		// unsupported/unavailable/error; otherwise report missing.
+		for _, r := range records {
+			if r.HostTemp != nil {
+				return 0, common.HostTempStatusOrMissing(r.HostTemp)
+			}
+		}
+		return 0, common.HostTempStatusMissing
+	}
+	use := len(vals)
+	if topPercentage > 0 && topPercentage <= 1 {
+		use = int(float64(len(vals)) * topPercentage)
+		if use == 0 {
+			use = 1
+		}
+	}
+	// Mirror the hot-metric top-k average (hottest samples).
+	sort.Slice(vals, func(i, j int) bool { return vals[i] > vals[j] })
+	if use > len(vals) {
+		use = len(vals)
+	}
+	var sum float64
+	for i := 0; i < use; i++ {
+		sum += vals[i]
+	}
+	_ = avgCount
+	return float32(sum / float64(use)), common.HostTempStatusOK
 }
 
 // extractFloat32Field extracts a float32 field from records into a new []float32 slice.

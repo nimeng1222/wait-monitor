@@ -338,9 +338,13 @@ func getLoadRecordsCombinedStreamContext(ctx context.Context, callerDB *gorm.DB,
 		}
 	}
 
+	// Explicit column list keeps Scan order stable after AutoMigrate appends
+	// temp_status at the end of existing tables. review-2026-09-23 T3A
+	const recordSelectColumns = "client, time, cpu, gpu, ram, ram_total, swap, swap_total, load, temp, temp_status, disk, disk_total, net_in, net_out, net_total_up, net_total_down, process, connections, connections_udp"
+
 	// Process recent records with 15-min bucket aggregation via streaming
 	if recentHasData && scanRemaining > 0 {
-		query := db.Table("records").Where("time >= ? AND time <= ?", recentStart, end).Order("time DESC").Limit(scanRemaining)
+		query := db.Table("records").Select(recordSelectColumns).Where("time >= ? AND time <= ?", recentStart, end).Order("time DESC").Limit(scanRemaining)
 		if uuid != "" {
 			query = query.Where("client = ?", uuid)
 		}
@@ -359,7 +363,7 @@ func getLoadRecordsCombinedStreamContext(ctx context.Context, callerDB *gorm.DB,
 			if err := rows.Scan(
 				&rec.Client, &rec.Time, &rec.Cpu, &rec.Gpu,
 				&rec.Ram, &rec.RamTotal, &rec.Swap, &rec.SwapTotal,
-				&rec.Load, &rec.Temp, &rec.Disk, &rec.DiskTotal,
+				&rec.Load, &rec.Temp, &rec.TempStatus, &rec.Disk, &rec.DiskTotal,
 				&rec.NetIn, &rec.NetOut, &rec.NetTotalUp, &rec.NetTotalDown,
 				&rec.Process, &rec.Connections, &rec.ConnectionsUdp,
 			); err != nil {
@@ -409,7 +413,7 @@ func getLoadRecordsCombinedStreamContext(ctx context.Context, callerDB *gorm.DB,
 	}
 
 	// Stream long-term records directly
-	query := db.Table("records_long_term").Where("time >= ? AND time <= ?", start, end).Order("time DESC").Limit(scanRemaining)
+	query := db.Table("records_long_term").Select(recordSelectColumns).Where("time >= ? AND time <= ?", start, end).Order("time DESC").Limit(scanRemaining)
 	if uuid != "" {
 		query = query.Where("client = ?", uuid)
 	}
@@ -423,7 +427,7 @@ func getLoadRecordsCombinedStreamContext(ctx context.Context, callerDB *gorm.DB,
 		if err := rows.Scan(
 			&rec.Client, &rec.Time, &rec.Cpu, &rec.Gpu,
 			&rec.Ram, &rec.RamTotal, &rec.Swap, &rec.SwapTotal,
-			&rec.Load, &rec.Temp, &rec.Disk, &rec.DiskTotal,
+			&rec.Load, &rec.Temp, &rec.TempStatus, &rec.Disk, &rec.DiskTotal,
 			&rec.NetIn, &rec.NetOut, &rec.NetTotalUp, &rec.NetTotalDown,
 			&rec.Process, &rec.Connections, &rec.ConnectionsUdp,
 		); err != nil {
@@ -523,7 +527,11 @@ func (g *recordGroupData) Add(record models.Record) {
 	g.Cpu = append(g.Cpu, record.Cpu)
 	g.Gpu = append(g.Gpu, record.Gpu)
 	g.Load = append(g.Load, record.Load)
-	g.Temp = append(g.Temp, record.Temp)
+	// Only valid host-temperature samples participate in compaction. Missing /
+	// legacy zeros must not drag the P70 down to 0. review-2026-09-23 T3A
+	if record.TempStatus == "ok" {
+		g.Temp = append(g.Temp, record.Temp)
+	}
 	g.Ram = append(g.Ram, record.Ram)
 	g.RamTotal = append(g.RamTotal, record.RamTotal)
 	g.Swap = append(g.Swap, record.Swap)
@@ -542,13 +550,21 @@ func (g *recordGroupData) Add(record models.Record) {
 func (g *recordGroupData) Build(clientUUID string, timeSlot time.Time) models.Record {
 	const highPercentile = 0.7
 
+	tempValue := float32(0)
+	tempStatus := "missing"
+	if len(g.Temp) > 0 {
+		tempValue = getFloat32Percentile(g.Temp, highPercentile)
+		tempStatus = "ok"
+	}
+
 	return models.Record{
 		Client:         clientUUID,
 		Time:           models.FromTime(timeSlot),
 		Cpu:            getFloat32Percentile(g.Cpu, highPercentile),
 		Gpu:            getFloat32Percentile(g.Gpu, highPercentile),
 		Load:           getFloat32Percentile(g.Load, highPercentile),
-		Temp:           getFloat32Percentile(g.Temp, highPercentile),
+		Temp:           tempValue,
+		TempStatus:     tempStatus,
 		Ram:            getInt64Percentile(g.Ram, highPercentile),
 		RamTotal:       getInt64Percentile(g.RamTotal, highPercentile),
 		Swap:           getInt64Percentile(g.Swap, highPercentile),
@@ -652,7 +668,7 @@ func flushRecordCompactionBatch(db *gorm.DB, batch []models.Record) error {
 	return db.Table("records_long_term").Clauses(clause.OnConflict{
 		Columns: []clause.Column{{Name: "client"}, {Name: "time"}},
 		DoUpdates: clause.AssignmentColumns([]string{
-			"cpu", "gpu", "load", "temp",
+			"cpu", "gpu", "load", "temp", "temp_status",
 			"ram", "ram_total", "swap", "swap_total",
 			"disk", "disk_total",
 			"net_in", "net_out", "net_total_up", "net_total_down",

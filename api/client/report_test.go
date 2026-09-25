@@ -191,3 +191,56 @@ func TestDecodeClientReportRejectsUnknownAndTrailingFields(t *testing.T) {
 		t.Fatalf("expected agent collection failure to be rejected explicitly, got %v", err)
 	}
 }
+
+// --- phase 3A protocol compatibility ---
+// Strict decode stays on. Old agents omit host_temp; new agents send it only
+// after negotiation. Unknown fields remain rejected.
+
+func TestDecodeClientReportHostTempCompatibility(t *testing.T) {
+	// Old agent payload: no host_temp key → still accepted, HostTemp == nil.
+	oldPayload := []byte(`{"cpu":{"usage":1},"ram":{"total":1,"used":0},"message":""}`)
+	rep, err := decodeClientReport(oldPayload)
+	if err != nil {
+		t.Fatalf("old-agent payload must decode: %v", err)
+	}
+	if rep.HostTemp != nil {
+		t.Fatalf("old agent must yield nil HostTemp, got %+v", rep.HostTemp)
+	}
+
+	// New agent payload with host_temp → accepted by this controller.
+	newPayload := []byte(`{"cpu":{"usage":1},"host_temp":{"value":42.5,"status":"ok","source":"hwmon:coretemp:Package id 0"}}`)
+	rep, err = decodeClientReport(newPayload)
+	if err != nil {
+		t.Fatalf("new-agent payload must decode after negotiation: %v", err)
+	}
+	if rep.HostTemp == nil || rep.HostTemp.Value == nil || *rep.HostTemp.Value != 42.5 {
+		t.Fatalf("host_temp not decoded: %+v", rep.HostTemp)
+	}
+
+	// Status-only sample (unsupported/missing path) with no value.
+	statusOnly := []byte(`{"cpu":{"usage":1},"host_temp":{"status":"unsupported","note":"darwin"}}`)
+	rep, err = decodeClientReport(statusOnly)
+	if err != nil {
+		t.Fatalf("status-only host_temp must decode: %v", err)
+	}
+	if v, ok := rep.HostTemp.ValidHostTempCelsius(); ok {
+		t.Fatalf("unsupported must not be valid, got %v", v)
+	}
+
+	// Strict decode is NOT relaxed: unknown fields still fail the whole frame.
+	if _, err := decodeClientReport([]byte(`{"cpu":{"usage":1},"host_temp":{"status":"ok"},"totally_new":1}`)); !errors.Is(err, common.ErrInvalidReport) {
+		t.Fatalf("unknown fields must stay rejected, got %v", err)
+	}
+}
+
+func TestIngestClientReportJSONHostTemp(t *testing.T) {
+	payload := []byte(`{"cpu":{"usage":10},"host_temp":{"value":0,"status":"ok"},"ram":{"total":10,"used":1},"load":{"load1":0,"load5":0,"load15":0}}`)
+	report, err := IngestClientReportJSON("test-host-temp-uuid", payload)
+	if err != nil {
+		t.Fatalf("ingest: %v", err)
+	}
+	v, ok := report.HostTemp.ValidHostTempCelsius()
+	if !ok || v != 0 {
+		t.Fatalf("valid 0C must survive ingest: %v %v", v, ok)
+	}
+}

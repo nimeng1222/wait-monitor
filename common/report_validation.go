@@ -110,6 +110,32 @@ func ValidateReport(report Report) error {
 		return invalid("report text field is too long")
 	}
 
+	// Host temperature is independent of GPU and must be validated even when
+	// GPU is absent. review-2026-09-23 T3A
+	if report.HostTemp != nil {
+		ht := report.HostTemp
+		switch ht.Status {
+		case HostTempStatusOK:
+			if ht.Value == nil {
+				return invalid("host_temp.value is required when status is ok")
+			}
+			if err := finiteRange("host_temp.value", *ht.Value, -50, 150); err != nil {
+				return err
+			}
+		case HostTempStatusUnsupported, HostTempStatusUnavailable, HostTempStatusError:
+			// Non-ok samples must not carry a value — missing must never look
+			// like a real 0°C reading to downstream aggregators.
+			if ht.Value != nil {
+				return invalid("host_temp.value must be absent when status is %s", ht.Status)
+			}
+		default:
+			return invalid("host_temp.status is not recognized")
+		}
+		if len(ht.Source) > maxReportDeviceID || len(ht.Note) > 256 {
+			return invalid("host_temp metadata is too long")
+		}
+	}
+
 	if report.GPU == nil {
 		return nil
 	}

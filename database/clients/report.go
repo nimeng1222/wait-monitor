@@ -190,6 +190,14 @@ func SaveClientReport(clientUUID string, report common.Report) (err error) {
 		averageGPUUsage = float32(report.GPU.AverageUsage)
 	}
 
+	// 主机温度：仅在 status=ok 时写入数值；否则写 missing/原因，绝不把缺失写成 0°C。
+	tempValue := float32(0)
+	tempStatus := common.HostTempStatusOrMissing(report.HostTemp)
+	if c, ok := report.HostTemp.ValidHostTempCelsius(); ok {
+		tempValue = float32(c)
+		tempStatus = common.HostTempStatusOK
+	}
+
 	Record := models.Record{
 		Client:         clientUUID,
 		Time:           models.FromTime(currentTime),
@@ -200,7 +208,8 @@ func SaveClientReport(clientUUID string, report common.Report) (err error) {
 		Swap:           report.Swap.Used,
 		SwapTotal:      report.Swap.Total,
 		Load:           float32(report.Load.Load1), // 使用 Load1 作为主要负载指标
-		Temp:           0,                          // Report 未提供 TEMP，设为 0（与原 nil 行为类似）
+		Temp:           tempValue,
+		TempStatus:     tempStatus,
 		Disk:           report.Disk.Used,
 		DiskTotal:      report.Disk.Total,
 		NetIn:          report.Network.Down,

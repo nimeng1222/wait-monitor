@@ -803,6 +803,7 @@ type flatRecord struct {
 	SwapTotal      *int64           `json:"swap_total,omitempty"`
 	Load           *float32         `json:"load,omitempty"`
 	Temp           *float32         `json:"temp,omitempty"`
+	TempStatus     string           `json:"temp_status,omitempty"`
 	Disk           *int64           `json:"disk,omitempty"`
 	DiskTotal      *int64           `json:"disk_total,omitempty"`
 	NetIn          *int64           `json:"net_in,omitempty"`
@@ -845,8 +846,15 @@ func filterRecordsByLoadType(recs []models.Record, loadType string) []flatRecord
 			v := r.Load
 			fr.Load = &v
 		case "temp":
-			v := r.Temp
-			fr.Temp = &v
+			// Only emit a point when the sample is a real reading. Missing /
+			// unsupported / error rows are omitted entirely so charts and
+			// aggregators never treat them as 0°C. ok points carry
+			// temp_status:"ok" alongside temp (design §6). review-2026-09-23 T3A
+			if r.TempStatus == "ok" {
+				v := r.Temp
+				fr.Temp = &v
+				fr.TempStatus = "ok"
+			}
 		case "disk":
 			v := r.Disk
 			fr.Disk = &v

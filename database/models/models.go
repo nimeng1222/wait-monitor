@@ -73,25 +73,29 @@ type Session struct {
 
 // Record logs client metrics over time
 type Record struct {
-	Client         string    `json:"client" gorm:"type:varchar(36);index;index:,composite:client_time,priority:1"`
-	Time           LocalTime `json:"time" gorm:"index;index:,composite:client_time,priority:2"`
-	Cpu            float32   `json:"cpu" gorm:"type:decimal(5,2)"` // e.g., 75.50%
-	Gpu            float32   `json:"gpu" gorm:"type:decimal(5,2)"`
-	Ram            int64     `json:"ram" gorm:"type:bigint"`
-	RamTotal       int64     `json:"ram_total" gorm:"type:bigint"`
-	Swap           int64     `json:"swap" gorm:"type:bigint"`
-	SwapTotal      int64     `json:"swap_total" gorm:"type:bigint"`
-	Load           float32   `json:"load" gorm:"type:decimal(5,2)"`
-	Temp           float32   `json:"temp" gorm:"type:decimal(5,2)"`
-	Disk           int64     `json:"disk" gorm:"type:bigint"`
-	DiskTotal      int64     `json:"disk_total" gorm:"type:bigint"`
-	NetIn          int64     `json:"net_in" gorm:"type:bigint"`
-	NetOut         int64     `json:"net_out" gorm:"type:bigint"`
-	NetTotalUp     int64     `json:"net_total_up" gorm:"type:bigint"`
-	NetTotalDown   int64     `json:"net_total_down" gorm:"type:bigint"`
-	Process        int       `json:"process"`
-	Connections    int       `json:"connections"`
-	ConnectionsUdp int       `json:"connections_udp"`
+	Client    string    `json:"client" gorm:"type:varchar(36);index;index:,composite:client_time,priority:1"`
+	Time      LocalTime `json:"time" gorm:"index;index:,composite:client_time,priority:2"`
+	Cpu       float32   `json:"cpu" gorm:"type:decimal(5,2)"` // e.g., 75.50%
+	Gpu       float32   `json:"gpu" gorm:"type:decimal(5,2)"`
+	Ram       int64     `json:"ram" gorm:"type:bigint"`
+	RamTotal  int64     `json:"ram_total" gorm:"type:bigint"`
+	Swap      int64     `json:"swap" gorm:"type:bigint"`
+	SwapTotal int64     `json:"swap_total" gorm:"type:bigint"`
+	Load      float32   `json:"load" gorm:"type:decimal(5,2)"`
+	Temp      float32   `json:"temp" gorm:"type:decimal(5,2)"`
+	// TempStatus distinguishes a valid 0°C sample from missing/unsupported/failed.
+	// Empty/legacy rows are treated as "missing" and must not feed alerts or charts.
+	// ok|unsupported|unavailable|error|missing. review-2026-09-23 T3A
+	TempStatus     string `json:"temp_status,omitempty" gorm:"type:varchar(16);default:'missing'"`
+	Disk           int64  `json:"disk" gorm:"type:bigint"`
+	DiskTotal      int64  `json:"disk_total" gorm:"type:bigint"`
+	NetIn          int64  `json:"net_in" gorm:"type:bigint"`
+	NetOut         int64  `json:"net_out" gorm:"type:bigint"`
+	NetTotalUp     int64  `json:"net_total_up" gorm:"type:bigint"`
+	NetTotalDown   int64  `json:"net_total_down" gorm:"type:bigint"`
+	Process        int    `json:"process"`
+	Connections    int    `json:"connections"`
+	ConnectionsUdp int    `json:"connections_udp"`
 	//Uptime         int64     `json:"uptime" gorm:"type:bigint"`
 }
 

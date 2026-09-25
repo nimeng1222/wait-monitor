@@ -146,15 +146,27 @@ func checkMetricThreshold(records []models.Record, task models.LoadNotification,
 		return false
 	}
 
-	// 计算需要达标的最小记录数
-	minRequiredRecords := int(float32(len(records)) * task.Ratio)
+	// 计算需要达标的最小记录数（只统计该指标有有效读数的记录；缺失温度不得
+	// 被当成 0°C 参与判定，否则会伪造“未超标”或在低阈值下误报）。
+	evaluable := make([]models.Record, 0, len(records))
+	for _, record := range records {
+		if metricSampleAvailable(record, task.Metric) {
+			evaluable = append(evaluable, record)
+		}
+	}
+	if len(evaluable) == 0 {
+		// 窗口内没有任何有效样本（全缺失/不支持/失败）→ 不告警。
+		return false
+	}
+
+	minRequiredRecords := int(float32(len(evaluable)) * task.Ratio)
 	if minRequiredRecords == 0 {
 		minRequiredRecords = 1
 	}
 
 	exceededCount := 0
 
-	for _, record := range records {
+	for _, record := range evaluable {
 		metricValue := getMetricValue(record, task.Metric, client)
 		if metricValue >= task.Threshold {
 			exceededCount++
@@ -162,6 +174,16 @@ func checkMetricThreshold(records []models.Record, task models.LoadNotification,
 	}
 
 	return exceededCount >= minRequiredRecords
+}
+
+// metricSampleAvailable reports whether a record carries a usable value for
+// the alert metric. Host temperature is only available when temp_status == ok
+// (a valid 0°C sample is available; missing/unsupported/error is not).
+func metricSampleAvailable(record models.Record, metric string) bool {
+	if metric == "temp" {
+		return record.TempStatus == "ok"
+	}
+	return true
 }
 
 // getMetricValue 根据指标名称获取记录中的对应值

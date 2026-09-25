@@ -554,18 +554,21 @@ func getNodesLatestStatus(ctx context.Context, req *rpc.JsonRpcRequest) (any, *r
 // RecordLike 是单个节点最新状态的结构，getNodesLatestStatus RPC 与仪表盘推送共用。
 // 提升为包级类型，便于广播器（broadcast.go）复用同一份序列化结构。
 type RecordLike struct {
-	Client         string              `json:"client"`
-	Time           models.LocalTime    `json:"time"`
-	Cpu            float32             `json:"cpu"`
-	Gpu            float32             `json:"gpu"`
-	Ram            int64               `json:"ram"`
-	RamTotal       int64               `json:"ram_total"`
-	Swap           int64               `json:"swap"`
-	SwapTotal      int64               `json:"swap_total"`
-	Load           float32             `json:"load"`
-	Load5          float32             `json:"load5"`
-	Load15         float32             `json:"load15"`
-	Temp           float32             `json:"temp"`
+	Client    string           `json:"client"`
+	Time      models.LocalTime `json:"time"`
+	Cpu       float32          `json:"cpu"`
+	Gpu       float32          `json:"gpu"`
+	Ram       int64            `json:"ram"`
+	RamTotal  int64            `json:"ram_total"`
+	Swap      int64            `json:"swap"`
+	SwapTotal int64            `json:"swap_total"`
+	Load      float32          `json:"load"`
+	Load5     float32          `json:"load5"`
+	Load15    float32          `json:"load15"`
+	// Temp is degrees Celsius and is omitted when the sample is missing or
+	// unsupported so clients never plot a fake 0°C. review-2026-09-23 T3A
+	Temp           *float32            `json:"temp,omitempty"`
+	TempStatus     string              `json:"temp_status,omitempty"`
 	Disk           int64               `json:"disk"`
 	DiskTotal      int64               `json:"disk_total"`
 	NetIn          int64               `json:"net_in"`
@@ -645,7 +648,8 @@ func buildLatestStatusSnapshot(permission string) (map[string]RecordLike, *rpc.J
 			Load:           float32(rep.Load.Load1),
 			Load5:          float32(rep.Load.Load5),
 			Load15:         float32(rep.Load.Load15),
-			Temp:           0,
+			Temp:           hostTempPtr(rep.HostTemp),
+			TempStatus:     common.HostTempStatusOrMissing(rep.HostTemp),
 			Disk:           rep.Disk.Used,
 			DiskTotal:      rep.Disk.Total,
 			NetIn:          rep.Network.Down,
@@ -729,6 +733,16 @@ func getVersion(_ context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.JsonRpcErro
 	}, nil
 }
 
+// hostTempPtr returns a pointer only for valid host-temperature readings so
+// JSON consumers see the field omitted (not 0) when data is missing.
+func hostTempPtr(h *common.HostTempReport) *float32 {
+	if c, ok := h.ValidHostTempCelsius(); ok {
+		v := float32(c)
+		return &v
+	}
+	return nil
+}
+
 func getNodeRecentStatus(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
 	var params struct {
 		UUID string `json:"uuid"`
@@ -771,7 +785,8 @@ func getNodeRecentStatus(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rp
 		Swap           int64            `json:"swap"`
 		SwapTotal      int64            `json:"swap_total"`
 		Load           float32          `json:"load"`
-		Temp           float32          `json:"temp"`
+		Temp           *float32         `json:"temp,omitempty"`
+		TempStatus     string           `json:"temp_status,omitempty"`
 		Disk           int64            `json:"disk"`
 		DiskTotal      int64            `json:"disk_total"`
 		NetIn          int64            `json:"net_in"`
@@ -807,7 +822,8 @@ func getNodeRecentStatus(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rp
 			Swap:           r.Swap.Used,
 			SwapTotal:      r.Swap.Total,
 			Load:           float32(r.Load.Load1),
-			Temp:           0,
+			Temp:           hostTempPtr(r.HostTemp),
+			TempStatus:     common.HostTempStatusOrMissing(r.HostTemp),
 			Disk:           r.Disk.Used,
 			DiskTotal:      r.Disk.Total,
 			NetIn:          r.Network.Down,

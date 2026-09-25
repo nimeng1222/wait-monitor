@@ -172,6 +172,55 @@ func TestGetMetricValue(t *testing.T) {
 	}
 }
 
+// --- host temperature alert behaviour (phase 3A) ---
+
+func TestCheckMetricThresholdTempSkipsMissing(t *testing.T) {
+	task := models.LoadNotification{Metric: "temp", Threshold: 80, Ratio: 1.0}
+
+	// 全部缺失 / 不支持 / 错误：不得告警，也不得把缺失当成 0°C 去“未超标”。
+	records := []models.Record{
+		{TempStatus: "missing", Temp: 0},
+		{TempStatus: "unsupported", Temp: 0},
+		{TempStatus: "error", Temp: 0},
+		{TempStatus: "", Temp: 0}, // legacy rows
+	}
+	if checkMetricThreshold(records, task, models.Client{}) {
+		t.Fatal("missing temperature samples must not trigger alerts")
+	}
+
+	// 混入未超标的 ok 样本：只统计 ok 行
+	records = []models.Record{
+		{TempStatus: "missing", Temp: 0},
+		{TempStatus: "ok", Temp: 40},
+		{TempStatus: "ok", Temp: 45},
+	}
+	if checkMetricThreshold(records, task, models.Client{}) {
+		t.Fatal("sub-threshold ok samples must not alert")
+	}
+
+	// ok 行超标则告警（缺失行不参与分母）
+	records = []models.Record{
+		{TempStatus: "missing", Temp: 0},
+		{TempStatus: "ok", Temp: 90},
+	}
+	if !checkMetricThreshold(records, models.LoadNotification{Metric: "temp", Threshold: 80, Ratio: 1.0}, models.Client{}) {
+		t.Fatal("over-threshold ok sample must alert")
+	}
+
+	// 合法 0°C 是有效样本，不会被跳过（低阈值 0 时可告警）
+	records = []models.Record{{TempStatus: "ok", Temp: 0}}
+	if !checkMetricThreshold(records, models.LoadNotification{Metric: "temp", Threshold: 0, Ratio: 1.0}, models.Client{}) {
+		t.Fatal("valid 0C sample must be evaluable")
+	}
+}
+
+func TestGetMetricValueTemp(t *testing.T) {
+	rec := models.Record{Temp: 36.5, TempStatus: "ok"}
+	if got := getMetricValue(rec, "temp", models.Client{}); got != 36.5 {
+		t.Fatalf("temp metric = %v", got)
+	}
+}
+
 // --- offline.go: getOrInitState 状态机 ---
 
 func TestGetOrInitStateIsIdempotentAndDefaultsFirstConnection(t *testing.T) {

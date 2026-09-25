@@ -167,7 +167,12 @@ func filterRecordsByLoadType(records []models.Record, loadType string) []gin.H {
 		case "load":
 			record["load"] = r.Load
 		case "temp":
-			record["temp"] = r.Temp
+			// Only surface real readings; omit missing/unsupported samples so
+			// consumers never chart them as 0°C. review-2026-09-23 T3A
+			if r.TempStatus == "ok" {
+				record["temp"] = r.Temp
+			}
+			record["temp_status"] = r.TempStatus
 		case "disk":
 			record["disk"] = r.Disk
 			record["disk_total"] = r.DiskTotal

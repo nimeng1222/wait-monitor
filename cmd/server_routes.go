@@ -73,6 +73,10 @@ func RegisterRoutes(r *gin.Engine) {
 		tokenAuthrized.POST("/task/result", api.LimitRequestBody(1<<20), client.TaskResult)
 		tokenAuthrized.GET("/ping/tasks", client.GetPingTasks)
 		tokenAuthrized.POST("/ping/result", api.LimitRequestBody(1<<20), client.UploadPingResult)
+		// 能力协商：agent 询问主控是否接受 host_temp 字段。旧主控无此路由 → 404，
+		// agent 保持关闭。新增公开/客户端路由须显式决定限流与 publicPaths（AGENTS.md）。
+		// review-2026-09-23 T3A
+		tokenAuthrized.GET("/report-features", client.ReportFeatures)
 	}
 
 	// Admin routes

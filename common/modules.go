@@ -69,13 +69,56 @@ type Report struct {
 	Disk              DiskReport        `json:"disk"`
 	Network           NetworkReport     `json:"network"`
 	Connections       ConnectionsReport `json:"connections"`
-	GPU               *GPUDetailReport  `json:"gpu,omitempty"` // 新增GPU详细信息
+	GPU               *GPUDetailReport  `json:"gpu,omitempty"`       // 新增GPU详细信息
+	HostTemp          *HostTempReport   `json:"host_temp,omitempty"` // 主机温度；nil=旧 agent 或未协商启用
 	Uptime            int64             `json:"uptime"`
 	Process           int               `json:"process"`
 	Message           string            `json:"message"`
 	Method            string            `json:"method,omitempty"`
 	HeartbeatInterval float64           `json:"heartbeat_interval,omitempty"`
 	UpdatedAt         time.Time         `json:"updated_at"`
+}
+
+// Host temperature status values. Distinguish a valid 0°C sample from
+// missing / unsupported / failed collection. review-2026-09-23 T3A
+const (
+	HostTempStatusOK          = "ok"
+	HostTempStatusUnsupported = "unsupported"
+	HostTempStatusUnavailable = "unavailable"
+	HostTempStatusError       = "error"
+	// HostTempStatusMissing is used for stored rows / live views when the agent
+	// did not send host_temp (old agent or reporting disabled).
+	HostTempStatusMissing = "missing"
+)
+
+// HostTempReport is the host (not GPU) temperature sample.
+type HostTempReport struct {
+	// Value is degrees Celsius. Present only when Status == ok (and 0°C is valid).
+	Value  *float64 `json:"value,omitempty"`
+	Status string   `json:"status"`
+	Source string   `json:"source,omitempty"` // sensor id for diagnostics
+	Note   string   `json:"note,omitempty"`   // e.g. Windows thermal-zone caveat
+}
+
+// ValidHostTempCelsius returns the sample only when it is a real reading.
+func (h *HostTempReport) ValidHostTempCelsius() (float64, bool) {
+	if h == nil || h.Status != HostTempStatusOK || h.Value == nil {
+		return 0, false
+	}
+	return *h.Value, true
+}
+
+// HostTempStatusOrMissing normalizes an optional report into a storage status.
+func HostTempStatusOrMissing(h *HostTempReport) string {
+	if h == nil {
+		return HostTempStatusMissing
+	}
+	switch h.Status {
+	case HostTempStatusOK, HostTempStatusUnsupported, HostTempStatusUnavailable, HostTempStatusError:
+		return h.Status
+	default:
+		return HostTempStatusError
+	}
 }
 
 type CPUReport struct {
