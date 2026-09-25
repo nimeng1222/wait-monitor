@@ -18,6 +18,11 @@ type Addition struct {
 }
 
 // 注册 Server酱 Turbo 推送通道到工厂
+// CredentialFields 声明凭据字段：api_url 内嵌 <sendkey>，名称启发式覆盖不到。
+func (s *ServerChanTurboSender) CredentialFields() []string {
+	return []string{"api_url"}
+}
+
 func init() {
     factory.RegisterMessageSender(func() factory.IMessageSender {
         return &ServerChanTurboSender{}

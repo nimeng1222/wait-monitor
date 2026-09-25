@@ -137,6 +137,7 @@ func runExpireCycle(ctx context.Context) (ctxCancelled bool) {
 				Time:    time.Now(),
 				Message: message,
 				Emoji:   "⏳",
+				Source:  models.NotificationRouteSourceExpire,
 			})
 		}
 	}

@@ -853,6 +853,7 @@ func initializeDatabase() (database *gorm.DB, returnErr error) {
 		&models.SyntheticCheck{},
 		&models.SyntheticResult{},
 		&models.MaintenanceWindow{},
+		&models.NotificationRoute{},
 	)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create tables: %w", err)
@@ -884,6 +885,11 @@ func initializeDatabase() (database *gorm.DB, returnErr error) {
 	db.Exec("CREATE INDEX IF NOT EXISTS idx_synthetic_results_check_status_time ON synthetic_results (check_id, status, checked_at)")
 	db.Exec("CREATE INDEX IF NOT EXISTS idx_synthetic_results_check_success_time ON synthetic_results (check_id, success, checked_at)")
 	db.Exec("CREATE INDEX IF NOT EXISTS idx_incidents_status_last_seen ON incidents (status, last_seen_at)")
+	// review-2026-09-23 phase2-rule-routes: notification_routes 从 source 单列唯一
+	// 改为 (source, rule_id) 复合唯一，支持具体 load/synthetic 规则覆盖来源链。
+	// AutoMigrate 不会 drop 旧索引，旧的单列唯一会让规则覆盖插入失败，必须显式清理。
+	db.Exec("DROP INDEX IF EXISTS idx_notification_routes_source")
+	db.Exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_notification_routes_source_rule ON notification_routes (source, rule_id)")
 	// review-2026-08-12 incident-cycle: fingerprints identify a fault source, but
 	// are unique only while the fault is active. A recovered source may create a
 	// new incident cycle without overwriting its history.

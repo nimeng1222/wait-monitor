@@ -13,6 +13,7 @@ import (
 	d_notification "github.com/wait/wait/database/notification"
 	"github.com/wait/wait/database/records"
 	"github.com/wait/wait/database/tasks"
+	"github.com/wait/wait/utils/messageSender"
 	"github.com/wait/wait/utils/notifier"
 	"github.com/wait/wait/utils/synthetic"
 )
@@ -26,6 +27,10 @@ func DoScheduledWork(ctx context.Context) {
 
 	// records.CompactRecord() // called on tick, not startup
 	go notifier.CheckExpireScheduledWork(ctx)
+
+	// 第二期：告警持续未恢复达到 route 配置时长后升级到第二渠道。
+	// 内联评估只覆盖有自然发送点的来源，巡检兜底 offline 这类一次性通知。
+	go messageSender.RunEscalationSweep(ctx)
 
 	// 30 分钟一次的重清理（DELETE 四张表 + 压缩 + auditlog）放在独立 goroutine，
 	// 不再阻塞每分钟的 SaveClientReportToDB（drain）。

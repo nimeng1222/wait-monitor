@@ -13,6 +13,11 @@ type Addition struct {
     Tags   string `json:"tags" help:"可选标签，使用 | 分割，例如 tag1|tag2|tag3"`
 }
 
+// CredentialFields 声明凭据字段：api_url 内嵌 <sendkey>，名称启发式覆盖不到。
+func (s *ServerChan3Sender) CredentialFields() []string {
+	return []string{"api_url"}
+}
+
 // 注册 Server酱³ 推送通道到工厂
 func init() {
     factory.RegisterMessageSender(func() factory.IMessageSender {

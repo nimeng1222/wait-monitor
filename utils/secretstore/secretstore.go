@@ -17,8 +17,10 @@ import (
 )
 
 const (
-	keySize        = 32
-	cipherPrefix   = "v1:"
+	keySize = 32
+	// CipherPrefix marks a value produced by Encrypt. Callers outside this
+	// package use it to distinguish ciphertext from legacy plaintext.
+	CipherPrefix   = "v1:"
 	keyFileEnv     = "WAIT_SECRET_KEY_FILE"
 	keyValueEnv    = "WAIT_SECRET_ENCRYPTION_KEY"
 	defaultKeyFile = ".wait-secrets.key"
@@ -114,14 +116,14 @@ func Encrypt(plaintext string) (string, error) {
 		return "", fmt.Errorf("generate encryption nonce: %w", err)
 	}
 	sealed := aead.Seal(nonce, nonce, []byte(plaintext), nil)
-	return cipherPrefix + base64.RawStdEncoding.EncodeToString(sealed), nil
+	return CipherPrefix + base64.RawStdEncoding.EncodeToString(sealed), nil
 }
 
 func Decrypt(ciphertext string) (string, error) {
-	if !strings.HasPrefix(ciphertext, cipherPrefix) {
+	if !strings.HasPrefix(ciphertext, CipherPrefix) {
 		return "", errors.New("unsupported encrypted secret format")
 	}
-	sealed, err := base64.RawStdEncoding.DecodeString(strings.TrimPrefix(ciphertext, cipherPrefix))
+	sealed, err := base64.RawStdEncoding.DecodeString(strings.TrimPrefix(ciphertext, CipherPrefix))
 	if err != nil {
 		return "", errors.New("invalid encrypted secret encoding")
 	}

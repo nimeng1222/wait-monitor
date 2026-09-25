@@ -6,6 +6,8 @@ import (
 	"time"
 
 	"github.com/wait/wait/database/models"
+	messageevent "github.com/wait/wait/database/models/messageEvent"
+	"github.com/wait/wait/utils/messageSender"
 )
 
 // 本测试文件针对 notifier 包内不依赖全局 DB/config 的纯逻辑函数，
@@ -17,10 +19,10 @@ import (
 
 func TestComputeUsedByType(t *testing.T) {
 	cases := []struct {
-		name       string
-		t          string
-		up, down   int64
-		want       int64
+		name     string
+		t        string
+		up, down int64
+		want     int64
 	}{
 		{"up", "up", 100, 200, 100},
 		{"down", "down", 100, 200, 200},
@@ -71,9 +73,9 @@ func TestBytesPerSecondToMbps(t *testing.T) {
 	}{
 		{0, 0},
 		{-100, 0},
-		{1_000_000, 8},        // 1 MB/s = 8 Mbps (decimal)
-		{125_000, 1},          // 125000 B/s = 1 Mbps
-		{12_500_000, 100},     // 100 Mbps
+		{1_000_000, 8},    // 1 MB/s = 8 Mbps (decimal)
+		{125_000, 1},      // 125000 B/s = 1 Mbps
+		{12_500_000, 100}, // 100 Mbps
 	}
 	const eps float32 = 0.01
 	for _, tc := range cases {
@@ -247,4 +249,36 @@ func absInt(v int) int {
 		return -v
 	}
 	return v
+}
+
+// TestMessageEventSourcesCoverEveryNotificationOrigin 锁定“所有通知来源都有
+// 路由规则可绑”这一约束（第二期硬性要求 5）：每个 messageevent 常量都必须映射到
+// 一个合法 route source，未知事件落 generic 而不是丢失。
+func TestMessageEventSourcesCoverEveryNotificationOrigin(t *testing.T) {
+	expected := map[string]string{
+		messageevent.Offline: models.NotificationRouteSourceOffline,
+		messageevent.Online:  models.NotificationRouteSourceOffline,
+		messageevent.Alert:   models.NotificationRouteSourceLoad,
+		messageevent.Traffic: models.NotificationRouteSourceTraffic,
+		messageevent.Expire:  models.NotificationRouteSourceExpire,
+		messageevent.Renew:   models.NotificationRouteSourceRenewal,
+		messageevent.Login:   models.NotificationRouteSourceSession,
+	}
+	for event, want := range expected {
+		got := messageSender.SourceForEvent(event, "")
+		if got != want {
+			t.Errorf("SourceForEvent(%q) = %q, want %q", event, got, want)
+		}
+		if !models.IsValidNotificationRouteSource(got) {
+			t.Errorf("event %q mapped to invalid route source %q", event, got)
+		}
+	}
+	// 未知事件落 generic，保证不会被路由层丢弃。
+	if got := messageSender.SourceForEvent("UnknownEvent", ""); got != models.NotificationRouteSourceGeneric {
+		t.Errorf("unknown event source = %q, want %q", got, models.NotificationRouteSourceGeneric)
+	}
+	// synthetic 由 SendTextMessageWithSource 显式标注，覆盖探测通知。
+	if got := messageSender.SourceForEvent("", models.NotificationRouteSourceSynthetic); got != models.NotificationRouteSourceSynthetic {
+		t.Errorf("explicit synthetic override = %q", got)
+	}
 }

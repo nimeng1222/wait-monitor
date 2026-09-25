@@ -51,6 +51,7 @@ func CheckAndAutoRenewSubscription(sub models.Subscription) {
 			sub.SubscriptionName,
 			newRenewal.Format("2006-01-02"),
 		),
+		Source: models.NotificationRouteSourceSubscription,
 	})
 }
 

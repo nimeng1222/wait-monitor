@@ -161,6 +161,7 @@ func CreateSession(uuid string, expires int, userAgent, ip, login_method string)
 				Time:    time.Now(),
 				Message: fmt.Sprintf("%s: %s (%s)\n%s", login_method, ip, loc, userAgent),
 				Emoji:   "🔑",
+				Source:  models.NotificationRouteSourceSession,
 			})
 		}
 	}()

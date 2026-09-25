@@ -90,6 +90,7 @@ func CheckAndAutoRenewal(client models.Client) {
 				Time:    time.Now(),
 				Emoji:   "🔄",
 				Message: fmt.Sprintf("• %s until %s\n", client.Name, newExpireTime.Format("2006-01-02")),
+				Source:  models.NotificationRouteSourceRenewal,
 			})
 		}
 	}

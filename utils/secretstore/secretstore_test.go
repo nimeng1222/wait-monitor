@@ -17,7 +17,7 @@ func TestEncryptDecryptRoundTripAndSecureKeyFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.HasPrefix(ciphertext, cipherPrefix) || strings.Contains(ciphertext, "sk-test-secret") {
+	if !strings.HasPrefix(ciphertext, CipherPrefix) || strings.Contains(ciphertext, "sk-test-secret") {
 		t.Fatalf("unexpected ciphertext %q", ciphertext)
 	}
 	plaintext, err := Decrypt(ciphertext)
@@ -43,12 +43,12 @@ func TestDecryptRejectsTamperedCiphertext(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sealed, err := base64.RawStdEncoding.DecodeString(strings.TrimPrefix(ciphertext, cipherPrefix))
+	sealed, err := base64.RawStdEncoding.DecodeString(strings.TrimPrefix(ciphertext, CipherPrefix))
 	if err != nil {
 		t.Fatal(err)
 	}
 	sealed[len(sealed)-1] ^= 1
-	tampered := cipherPrefix + base64.RawStdEncoding.EncodeToString(sealed)
+	tampered := CipherPrefix + base64.RawStdEncoding.EncodeToString(sealed)
 	if _, err := Decrypt(tampered); err == nil {
 		t.Fatal("tampered ciphertext was accepted")
 	}

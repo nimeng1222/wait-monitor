@@ -55,6 +55,21 @@ func GetAllMessageSenderNames() []string {
 	return names
 }
 
+// CredentialFieldsFor returns the credential field names a provider declares
+// through CredentialFieldReporter. Unknown providers and providers without the
+// interface return nil, leaving the name heuristic in charge.
+func CredentialFieldsFor(name string) []string {
+	constructor, exists := senderConstructor[name]
+	if !exists {
+		return nil
+	}
+	reporter, ok := constructor().(CredentialFieldReporter)
+	if !ok {
+		return nil
+	}
+	return reporter.CredentialFields()
+}
+
 func Initialize() {
 	for _, sender := range senders {
 		if err := sender.Init(); err != nil {

@@ -131,14 +131,21 @@ func OfflineNotification(clientID string, endedConnectionID int64) {
 			return
 		}
 		go func(msg string) {
-			if err := messageSender.SendEvent(models.EventMessage{
-				Event:   messageevent.Offline,
-				Clients: []models.Client{client},
-				Time:    time.Now(),
-				Message: msg,
-				Emoji:   "🔴",
-			}); err != nil {
+			// R5: 只有渠道真实送达才记录通知计数；被抑制的并发重复由持锁方确认。
+			status, err := messageSender.SendEventDetailed(models.EventMessage{
+				Event:      messageevent.Offline,
+				Clients:    []models.Client{client},
+				Time:       time.Now(),
+				Message:    msg,
+				Emoji:      "🔴",
+				IncidentID: transition.IncidentID,
+				DedupeKey:  "offline:" + clientID,
+			})
+			if err != nil {
 				log.Println("Failed to send offline notification:", err)
+				return
+			}
+			if status != messageSender.DeliveryDelivered {
 				return
 			}
 			if err := dmonitoring.RecordIncidentNotification(transition.IncidentID, msg, time.Now()); err != nil {
@@ -212,14 +219,20 @@ func OnlineNotification(clientID string, connectionID int64) {
 		return
 	}
 	go func(msg string) {
-		if err := messageSender.SendEvent(models.EventMessage{
-			Event:   messageevent.Online,
-			Clients: []models.Client{client},
-			Time:    time.Now(),
-			Message: msg,
-			Emoji:   "🟢",
-		}); err != nil {
+		status, err := messageSender.SendEventDetailed(models.EventMessage{
+			Event:      messageevent.Online,
+			Clients:    []models.Client{client},
+			Time:       time.Now(),
+			Message:    msg,
+			Emoji:      "🟢",
+			IncidentID: transition.IncidentID,
+			DedupeKey:  "online:" + clientID,
+		})
+		if err != nil {
 			log.Println("Failed to send online notification:", err)
+			return
+		}
+		if status != messageSender.DeliveryDelivered {
 			return
 		}
 		if err := dmonitoring.RecordIncidentNotification(transition.IncidentID, msg, time.Now()); err != nil {

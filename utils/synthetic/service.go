@@ -36,8 +36,20 @@ var (
 	getOpenAIRelay         = dmonitoring.GetOpenAIRelay
 	decryptOpenAIAPIKey    = secretstore.Decrypt
 	newSyntheticHTTPClient = httpguard.NewSafeClient
-	sendNotification       = messageSender.SendTextMessage
-	confirmNotification    = dmonitoring.ConfirmSyntheticNotification
+	// sendNotification 走 synthetic 专属 route source，并携带完整标识
+	// （checkID 作为 rule id、incident id、去重键），使探测通知可以绑定
+	// 独立于其它来源的渠道链，并让调用方能区分送达与抑制（R5）。
+	sendNotification = func(notification dmonitoring.Notification) (messageSender.DeliveryStatus, error) {
+		return messageSender.SendTextMessageRouted(messageSender.TextDelivery{
+			Source:     models.NotificationRouteSourceSynthetic,
+			RuleID:     strconv.FormatUint(uint64(notification.CheckID), 10),
+			Title:      notification.Title,
+			Message:    notification.Message,
+			IncidentID: notification.IncidentID,
+			DedupeKey:  notification.DedupeKey,
+		})
+	}
+	confirmNotification = dmonitoring.ConfirmSyntheticNotification
 )
 
 // NormalizeAndValidate applies stable defaults and rejects configurations that
@@ -240,8 +252,14 @@ func deliverNotification(notification dmonitoring.Notification) error {
 	if pending, sent := deliveredUnconfirmed.Load(notification.DedupeKey); sent {
 		delivered = pending.(dmonitoring.Notification)
 	} else {
-		if err := sendNotification(notification.Message, notification.Title); err != nil {
+		// R5: 只有真实送达才确认。被抑制（并发重复/冷却）时由持有 in-flight
+		// 守卫的那次调用负责确认，本次不能提前上报成功。
+		status, err := sendNotification(notification)
+		if err != nil {
 			return err
+		}
+		if status != messageSender.DeliveryDelivered {
+			return nil
 		}
 		deliveredUnconfirmed.Store(notification.DedupeKey, notification)
 	}

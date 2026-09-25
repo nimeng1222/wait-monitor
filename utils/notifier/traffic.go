@@ -96,11 +96,13 @@ func CheckTraffic() {
 			msg := fmt.Sprintf("used %d%% (%s / %s), type=%s", curStep, humanBytes(used), humanBytes(c.TrafficLimit), strings.ToLower(c.TrafficLimitType))
 			// 发送通知（内部会检查 NotificationEnabled）
 			_ = messageSender.SendEvent(models.EventMessage{
-				Event:   "Traffic",
-				Clients: []models.Client{c},
-				Time:    time.Now(),
-				Emoji:   "⚠️",
-				Message: msg,
+				Event:     "Traffic",
+				Clients:   []models.Client{c},
+				Time:      time.Now(),
+				Emoji:     "⚠️",
+				Message:   msg,
+				Source:    models.NotificationRouteSourceTraffic,
+				DedupeKey: "traffic:" + c.UUID,
 			})
 		}
 	}

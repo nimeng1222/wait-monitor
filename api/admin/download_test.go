@@ -134,3 +134,41 @@ func TestSanitizedExportRemovesAgentTokenHash(t *testing.T) {
 		t.Fatalf("sanitized secrets remain: passwd=%q sso=%q 2fa=%q api=%q oidc=%q sender=%q", passwd, ssoID, twoFactor, apiKeyHash, oidcConfig, senderConfig)
 	}
 }
+
+// TestBackupsNeverCarryMessageSenderCredentials 覆盖第二期凭据加密后的备份
+// 行为：message_sender_providers.addition 装的是 secretstore 密文，两种导出
+// 一律清空，与 open_ai_relays.api_key_ciphertext 的先例一致。
+func TestBackupsNeverCarryMessageSenderCredentials(t *testing.T) {
+	for _, sanitizedExport := range []bool{false, true} {
+		path := createBackupSanitizerFixture(t)
+		// 模拟加密后的存量数据：provider addition 带 secretstore 密文。
+		seed, err := sql.Open("sqlite3", path)
+		if err != nil {
+			t.Fatalf("open fixture: %v", err)
+		}
+		if _, err := seed.Exec(`UPDATE message_sender_providers SET addition = '{"bot_token":"v1:c2VjcmV0"}' WHERE name = 'webhook'`); err != nil {
+			seed.Close()
+			t.Fatalf("seed ciphertext: %v", err)
+		}
+		if err := seed.Close(); err != nil {
+			t.Fatalf("close fixture: %v", err)
+		}
+
+		if err := sanitizeBackupDatabase(path, sanitizedExport); err != nil {
+			t.Fatalf("sanitize (sanitizedExport=%v): %v", sanitizedExport, err)
+		}
+		db, err := sql.Open("sqlite3", path)
+		if err != nil {
+			t.Fatalf("open sanitized fixture: %v", err)
+		}
+		var addition string
+		if err := db.QueryRow(`SELECT addition FROM message_sender_providers WHERE name = 'webhook'`).Scan(&addition); err != nil {
+			db.Close()
+			t.Fatalf("read sender addition: %v", err)
+		}
+		db.Close()
+		if addition != "{}" {
+			t.Fatalf("sanitizedExport=%v: sender credentials survived the export: %q", sanitizedExport, addition)
+		}
+	}
+}

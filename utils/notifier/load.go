@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"reflect"
+	"strconv"
 	"sync"
 	"time"
 
@@ -264,14 +265,23 @@ func sendLoadNotification(clientUUIDs []string, task models.LoadNotification, cl
 		return
 	}
 	go func() {
-		if err := messageSender.SendEvent(models.EventMessage{
-			Event:   messageevent.Alert,
-			Clients: ex_clients,
-			Time:    time.Now(),
-			Emoji:   "⚠️",
-			Message: task.Name,
-		}); err != nil {
+		// RuleID = load 任务 id：具体规则可以覆盖来源默认渠道链。
+		// R5: 只有真实送达才记录通知计数与冷却。
+		status, err := messageSender.SendEventDetailed(models.EventMessage{
+			Event:      messageevent.Alert,
+			Clients:    ex_clients,
+			Time:       time.Now(),
+			Emoji:      "⚠️",
+			Message:    task.Name,
+			RuleID:     strconv.FormatUint(uint64(task.Id), 10),
+			IncidentID: firstIncidentID(incidentIDs),
+			DedupeKey:  fmt.Sprintf("load:%d", task.Id),
+		})
+		if err != nil {
 			log.Printf("Failed to send load notification %d: %v", task.Id, err)
+			return
+		}
+		if status != messageSender.DeliveryDelivered {
 			return
 		}
 		for _, incidentID := range incidentIDs {
@@ -289,6 +299,15 @@ func updateLastNotified(taskId uint, notifyTime time.Time) {
 	if err := db.Model(&models.LoadNotification{}).Where("id = ?", taskId).Update("last_notified", notifyTime).Error; err != nil {
 		log.Printf("Failed to update last_notified for task %d: %v", taskId, err)
 	}
+}
+
+// firstIncidentID picks the incident to attach to a multi-client alert so the
+// escalation chain has an incident to age against. Zero when none is available.
+func firstIncidentID(ids []uint) uint {
+	if len(ids) == 0 {
+		return 0
+	}
+	return ids[0]
 }
 
 // ReloadLoadNotificationSchedule 加载或重载时间表

@@ -207,6 +207,14 @@ func RegisterRoutes(r *gin.Engine) {
 				loadAlertGroup.POST("/delete", notification.DeleteLoadNotification)
 				loadAlertGroup.POST("/edit", notification.EditLoadNotification)
 			}
+			// 第二期：通知渠道规则（多 provider 路由 / 回退 / 升级）。
+			// 只搬运 provider 名称与顺序，不触碰任何凭据。
+			channelGroup := notificationGroup.Group("/channels")
+			{
+				channelGroup.GET("/", notification.GetNotificationChannels)
+				channelGroup.PUT("/:source", notification.SetNotificationChannel)
+				channelGroup.DELETE("/:source", notification.DeleteNotificationChannel)
+			}
 		}
 
 		pingTaskGroup := adminJSON.Group("/ping")

@@ -15,6 +15,7 @@ import (
 
 	"github.com/wait/wait/database/models"
 	dmonitoring "github.com/wait/wait/database/monitoring"
+	"github.com/wait/wait/utils/messageSender"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -59,12 +60,15 @@ func TestDeliverNotificationConfirmsOnlyAfterSenderSuccess(t *testing.T) {
 	}
 	sendCalls := 0
 	confirmCalls := 0
-	sendNotification = func(_, _ string) error {
+	sendNotification = func(got dmonitoring.Notification) (messageSender.DeliveryStatus, error) {
 		sendCalls++
-		if sendCalls == 1 {
-			return errors.New("provider unavailable")
+		if got.DedupeKey != notification.DedupeKey || got.IncidentID != notification.IncidentID || got.CheckID != notification.CheckID {
+			t.Fatalf("notification identity lost: %#v", got)
 		}
-		return nil
+		if sendCalls == 1 {
+			return messageSender.DeliverySuppressed, errors.New("provider unavailable")
+		}
+		return messageSender.DeliveryDelivered, nil
 	}
 	confirmNotification = func(got dmonitoring.Notification, _ time.Time) error {
 		confirmCalls++
@@ -412,5 +416,82 @@ func stubHTTPClient(t *testing.T, roundTrip func(*http.Request) (*http.Response,
 	t.Helper()
 	newSyntheticHTTPClient = func(time.Duration) *http.Client {
 		return &http.Client{Transport: roundTripFunc(roundTrip)}
+	}
+}
+
+// R5 回归：路由层报告"被抑制"（并发重复/冷却）时，synthetic 绝不能确认通知，
+// 否则并发重复调用会提前上报成功、污染 incident 的通知计数。
+func TestDeliverNotificationSkipsConfirmationWhenSuppressed(t *testing.T) {
+	originalSend := sendNotification
+	originalConfirm := confirmNotification
+	t.Cleanup(func() {
+		sendNotification = originalSend
+		confirmNotification = originalConfirm
+		notificationDeliveries.Delete("synthetic:test:alert:9")
+		deliveredUnconfirmed.Delete("synthetic:test:alert:9")
+	})
+
+	notification := dmonitoring.Notification{
+		IncidentID: 5, CheckID: 6, Kind: dmonitoring.NotificationKindAlert, Sequence: 1,
+		DedupeKey: "synthetic:test:alert:9", Title: "check unavailable", Message: "timeout",
+	}
+	sendCalls := 0
+	confirmCalls := 0
+	sendNotification = func(got dmonitoring.Notification) (messageSender.DeliveryStatus, error) {
+		sendCalls++
+		// checkID 必须作为 rule id 传出，否则具体 synthetic 规则无法覆盖来源链。
+		if got.CheckID != notification.CheckID {
+			t.Fatalf("rule id (CheckID) lost: %#v", got)
+		}
+		if got.IncidentID != notification.IncidentID {
+			t.Fatalf("incident id lost: %#v", got)
+		}
+		return messageSender.DeliverySuppressed, nil
+	}
+	confirmNotification = func(dmonitoring.Notification, time.Time) error {
+		confirmCalls++
+		return nil
+	}
+
+	if err := deliverNotification(notification); err != nil {
+		t.Fatalf("deliverNotification: %v", err)
+	}
+	if sendCalls != 1 {
+		t.Fatalf("send calls = %d, want 1", sendCalls)
+	}
+	if confirmCalls != 0 {
+		t.Fatalf("suppressed delivery confirmed the notification: %d confirm calls", confirmCalls)
+	}
+}
+
+// R5 回归：真实送达才确认，且确认携带送达时的消息内容。
+func TestDeliverNotificationConfirmsOnlyOnDeliveredStatus(t *testing.T) {
+	originalSend := sendNotification
+	originalConfirm := confirmNotification
+	t.Cleanup(func() {
+		sendNotification = originalSend
+		confirmNotification = originalConfirm
+		notificationDeliveries.Delete("synthetic:test:alert:10")
+		deliveredUnconfirmed.Delete("synthetic:test:alert:10")
+	})
+
+	notification := dmonitoring.Notification{
+		IncidentID: 7, CheckID: 8, Kind: dmonitoring.NotificationKindRecovery, Sequence: 2,
+		DedupeKey: "synthetic:test:alert:10", Title: "check recovered", Message: "probe recovered",
+	}
+	sendNotification = func(dmonitoring.Notification) (messageSender.DeliveryStatus, error) {
+		return messageSender.DeliveryDelivered, nil
+	}
+	var confirmed dmonitoring.Notification
+	confirmNotification = func(got dmonitoring.Notification, _ time.Time) error {
+		confirmed = got
+		return nil
+	}
+
+	if err := deliverNotification(notification); err != nil {
+		t.Fatalf("deliverNotification: %v", err)
+	}
+	if confirmed.DedupeKey != notification.DedupeKey || confirmed.Message != notification.Message {
+		t.Fatalf("confirmed notification = %#v, want identity %#v", confirmed, notification)
 	}
 }

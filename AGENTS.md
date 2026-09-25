@@ -27,6 +27,9 @@ wait-main/
 | CLI commands | `cmd/root.go`, `cmd/server.go`, `cmd/chpasswd.go` |
 | Config | `config/config.go` (ServerConfig struct) |
 | Utilities | `utils/rpc/` (gRPC to agent), `utils/geoip/`, `utils/notifier/` |
+| Notification routing (phase 2) | `utils/messageSender/router.go` (provider registry + fallback), `utils/messageSender/escalation.go` (sweep), `utils/messageSender/secrets.go` (credential encryption/masking) |
+| Channel rules API | `api/admin/notification/channels.go`; route model `database/models/notificationRoute.go`, store `database/notificationRoute.go` |
+| Escalation state | `database/monitoring/escalation.go` (reuses `incidents` + `incident_events`) |
 
 ## CONVENTIONS
 - Handler pattern: `api/{group}/{feature}.go` + `_test.go` colocated
@@ -39,6 +42,7 @@ wait-main/
 ## ANTI-PATTERNS
 - `compat/nezha/` — protobuf generated, DO NOT EDIT
 - Register HTTP routes through `cmd/server_routes.go`; protected writes use `api.RequireRole()` and `api.RequireCSRF()`
+- 新增通知来源必须在 `utils/messageSender/router.go` 的 `SourceForEvent`（或调用方显式 `EventMessage.Source`）里落到合法 source，否则路由表覆盖不到它；provider 凭据必须走 `secretstore`，API 响应必须过 `MaskSensitiveFields`
 
 ## COMMANDS
 ```bash

@@ -14,6 +14,12 @@ type Addition struct {
 	Password    string `json:"password"`
 }
 
+// CredentialFields 声明名称启发式覆盖不到的凭据字段：webhook URL 常内嵌
+// token（.../send?key=xxx），headers 可含 Authorization。
+func (w *WebhookSender) CredentialFields() []string {
+	return []string{"url", "headers", "username", "password"}
+}
+
 func init() {
 	factory.RegisterMessageSender(func() factory.IMessageSender {
 		return &WebhookSender{}

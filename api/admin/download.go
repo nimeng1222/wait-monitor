@@ -142,7 +142,13 @@ func sanitizeBackupDatabase(destDBPath string, sanitizedExport bool) error {
 		return err
 	}
 	type redaction struct{ table, column, expression string }
-	rules := []redaction{{"open_ai_relays", "api_key_ciphertext", "''"}}
+	// message_sender_providers.addition 与 open_ai_relays.api_key_ciphertext
+	// 一样，两种导出一律清空：这里装的是 secretstore 密文（历史上甚至是明文
+	// 凭据），都不该离开服务器。恢复备份后需在后台重新填写 provider 凭据。
+	rules := []redaction{
+		{"open_ai_relays", "api_key_ciphertext", "''"},
+		{"message_sender_providers", "addition", "'{}'"},
+	}
 	if sanitizedExport {
 		rules = append(rules,
 			redaction{"clients", "token", "'sha256:redacted-' || uuid"},
@@ -151,7 +157,6 @@ func sanitizeBackupDatabase(destDBPath string, sanitizedExport bool) error {
 			redaction{"users", "sso_type", "''"},
 			redaction{"users", "two_factor", "''"},
 			redaction{"oidc_providers", "addition", "'{}'"},
-			redaction{"message_sender_providers", "addition", "'{}'"},
 		)
 	}
 	if err := sanitizerDB.Transaction(func(tx *gorm.DB) error {

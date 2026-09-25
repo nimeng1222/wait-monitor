@@ -42,6 +42,13 @@ var (
 		return nil
 	}
 
+	// Initialized reports whether a database handle has been installed. Callers
+	// that run before startup (unit tests, early goroutines) use it to avoid
+	// dereferencing the nil handle.
+	Initialized = func() bool {
+		return db != nil
+	}
+
 	configCacheMu sync.RWMutex
 	configCache   = make(map[string]cachedConfigValue)
 
