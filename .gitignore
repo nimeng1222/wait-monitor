@@ -39,3 +39,5 @@ wait
 
 # macOS
 .DS_Store
+# local tooling state
+.mimosa/
