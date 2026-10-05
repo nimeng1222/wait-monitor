@@ -40,8 +40,9 @@ type presenceState struct {
 }
 
 var (
-	// presenceOnly stores online state for non-WebSocket agents (e.g., Nezha gRPC)
-	// value keeps connectionID and an elapsed-time TTL to avoid wall-clock skew.
+	// presenceOnly stores online state for non-WebSocket agents (HTTP POST
+	// report transport). value keeps connectionID and an elapsed-time TTL to
+	// avoid wall-clock skew.
 	presenceOnly = make(map[string]presenceState)
 	mu           = sync.RWMutex{}
 )
@@ -123,7 +124,7 @@ func SetPresence(uuid string, connectionID int64, present bool) {
 }
 
 // ClearPresence 无条件移除一个 uuid 的非 WS 在线状态（presenceOnly）。
-// 用于 admin 删除 agent 时清理残留 —— 否则 gRPC/HTTP POST 类 agent 删除后
+// 用于 admin 删除 agent 时清理残留 —— 否则 HTTP POST 类 agent 删除后
 // 其 presence 条目会残留到 TTL 过期（默认 20s），期间仪表盘仍把它显示为在线。
 // 与 SetPresence(uuid, id, false) 的区别：后者需匹配 connectionID，删除场景下
 // 调用方并不知道该 agent 当前的 connectionID，需要无条件清除。

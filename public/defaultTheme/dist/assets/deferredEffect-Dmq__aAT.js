@@ -1,0 +1,1 @@
+function e(e){let t,n=window.setTimeout(()=>{t=e()},0);return()=>{window.clearTimeout(n),t?.()}}export{e as t};

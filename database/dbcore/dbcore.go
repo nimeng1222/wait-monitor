@@ -694,6 +694,16 @@ func GetDBInstance() *gorm.DB {
 	return instance
 }
 
+// OverrideDBForTest 把单例临时替换为测试数据库（典型用法：内存 SQLite），
+// 返回还原函数供 defer 调用。仅供测试使用，生产代码不得调用。
+// review-2026-10-05
+func OverrideDBForTest(db *gorm.DB) (restore func()) {
+	once.Do(func() {}) // 标记 once 已完成，防止还原后 GetDBInstance 重新初始化覆盖注入
+	old := instance
+	instance = db
+	return func() { instance = old }
+}
+
 // RunIncrementalVacuum 触发一次 SQLite incremental_vacuum，回收 DELETE 留下的空闲页。
 // 仅对 auto_vacuum=INCREMENTAL 的库生效；对老库（NONE）是 no-op，无副作用。
 // 每次最多回收 1000 页（约 4MB），避免一次性 vacuum 长时间阻塞写。
@@ -844,6 +854,7 @@ func initializeDatabase() (database *gorm.DB, returnErr error) {
 		&models.OfflineNotification{},
 		&models.PingRecord{},
 		&models.PingTask{},
+		&models.TrafficState{},
 		&models.OidcProvider{},
 		&models.MessageSenderProvider{},
 		&models.ThemeConfiguration{},

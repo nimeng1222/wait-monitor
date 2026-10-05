@@ -42,15 +42,6 @@ When any of these switches is enabled, the server logs a `[DANGER]` warning at s
 | Risk    | This is the switch that disables SSRF protection. An admin-configurable webhook URL becomes a way to make the server issue requests into its own private network — including the cloud metadata endpoint, which on many providers hands out instance credentials. |
 | When to use | Only when the notification receiver genuinely lives on the same private network as the server, and the panel's admin surface is trusted. Prefer putting the receiver on a routable address instead. |
 
-### WAIT_NEZHA_COMPAT_ALLOW_INSECURE_BIND
-
-| Default | `false` |
-|---------|---------|
-| Source  | `cmd/nezha_compat.go` |
-| Effect  | When `true`, the Nezha gRPC compatibility listener may bind to a non-loopback address in plaintext. Without it, a non-loopback bind is refused. |
-| Risk    | The compatibility listener carries agent credentials without TLS; exposing it beyond loopback puts those credentials on the wire in the clear. |
-| When to use | Only when the listener is confined to a trusted network segment, or fronted by a TLS terminator. |
-
 ### WAIT_FORCE_SECURE_COOKIES
 
 | Default | auto-detected |

@@ -4,13 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"testing"
 	"time"
 
 	"github.com/wait/wait/api"
 	"github.com/wait/wait/common"
 	"github.com/wait/wait/database/models"
+	"github.com/wait/wait/database/trafficstate"
 	"github.com/wait/wait/utils/rpc"
 )
 
@@ -91,7 +91,7 @@ func TestTrafficResetWindowUsesMonthlyPurchaseDay(t *testing.T) {
 	purchaseDate := time.Date(2026, time.January, 16, 0, 0, 0, 0, loc)
 	now := time.Date(2026, time.April, 27, 12, 0, 0, 0, loc)
 
-	start, end, ok := trafficResetWindow(models.Client{
+	start, end, ok := trafficstate.ResetWindow(models.Client{
 		TrafficResetType: "purchase_day",
 		PurchaseDate:     models.FromTime(purchaseDate),
 		BillingCycle:     90,
@@ -163,20 +163,10 @@ func TestCycleTrafficCacheSetsWhenTTLGreaterThanOneSecond(t *testing.T) {
 	}
 
 	// First call: no baseline found → returns current values, cache not set
+	//（基线缓存行为本身由 database/trafficstate 的包内测试覆盖）。
 	cycleUp, cycleDown := cycleTrafficTotals("cache-ttl-uuid", client, rep)
 	if cycleUp != 1000 || cycleDown != 2000 {
 		t.Errorf("expected 1000/2000, got %d/%d", cycleUp, cycleDown)
-	}
-
-	// Cache entry should NOT be set (no baseline record in DB).
-	// Verify by checking the cache directly.
-	start, _, ok := trafficResetWindow(client, rep.UpdatedAt)
-	if !ok {
-		t.Fatal("expected valid window")
-	}
-	cacheKey := fmt.Sprintf("cache-ttl-uuid:%d", start.Unix())
-	if _, found := cycleTrafficCache.Get(cacheKey); found {
-		t.Error("expected no cache entry (no baseline in DB)")
 	}
 }
 
@@ -216,7 +206,7 @@ func TestCycleTrafficTTLNeverNegativeOrZero(t *testing.T) {
 		BillingCycle:     90,
 	}
 	now := time.Date(2026, time.June, 20, 12, 0, 0, 0, loc)
-	_, end, ok := trafficResetWindow(client, now)
+	_, end, ok := trafficstate.ResetWindow(client, now)
 	if !ok {
 		t.Fatal("expected valid window")
 	}

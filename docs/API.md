@@ -83,8 +83,7 @@ Authentication: `Authorization: Token <client_token>` header on all routes.
 | GET | `/api/clients/report` | WebSocket: submit live performance report |
 | POST | `/api/clients/uploadBasicInfo` | Upload basic node info |
 | POST | `/api/clients/report` | HTTP: submit performance report |
-| GET | `/api/clients/terminal` | WebSocket: establish terminal session |
-| POST | `/api/clients/task/result` | Upload task execution result |
+| POST | `/api/clients/task/result` | Upload task execution result (legacy: remote exec was removed; the endpoint is kept for older agents and answers 404 when no matching row exists) |
 | GET | `/api/clients/ping/tasks` | Get assigned ping monitoring tasks |
 | POST | `/api/clients/ping/result` | Upload ping result |
 
@@ -104,30 +103,8 @@ Authentication: Admin role required. CSRF required on all mutations.
 | GET | `/client/:uuid` | Get client detail |
 | POST | `/client/:uuid/edit` | Edit client fields |
 | POST | `/client/:uuid/remove` | Soft-remove a client |
-| POST | `/client/:uuid/force-remove` | Hard-remove a client (requires `allow_remote_exec` and high-risk confirmation) |
 | POST | `/client/:uuid/token/reset` | **Rotates** the agent token and returns the new plaintext once. The stored value is a SHA-256 hash, so the existing token cannot be read back — "showing" a token necessarily means replacing it, and the running agent goes offline until reinstalled with the new value. Was `GET /client/:uuid/token` before 2026-07-26; GET was CSRF-exempt and any idempotent replay silently rotated credentials. |
 | POST | `/client/order` | Reorder client weight |
-
-### Terminal
-
-| Method | Path | Description |
-|--------|------|-------------|
-| GET | `/client/:uuid/terminal` | Admin side: request a terminal session for a node (returns a session id; the browser then opens the WebSocket) |
-| GET | `/api/clients/terminal` | Agent side: the agent attaches to a pending session. Requires `RoleClient` **and** the session's UUID must equal the authenticated client's UUID, so one agent cannot attach to another node's session. |
-
-Both legs are bounded: 1 MB read limit, 30 s write deadlines, a 5 min idle / 30 min
-maximum-duration watchdog, and structured audit records on accept, reject and disconnect.
-
-### Tasks
-
-| Method | Path | Description |
-|--------|------|-------------|
-| GET | `/task/all` | List all tasks with filters and pagination |
-| GET | `/task/:task_id` | Get task detail |
-| GET | `/task/:task_id/result` | Get all results for a task |
-| GET | `/task/:task_id/result/:uuid` | Get specific result for a task+node |
-| GET | `/task/client/:uuid` | Get all tasks for a specific client |
-| POST | `/task/exec` | Dispatch a command execution task |
 
 ### Settings
 
@@ -271,7 +248,6 @@ maximum-duration watchdog, and structured audit records on accept, reject and di
   | POST | `/api/oauth/2fa` | Verify the TOTP code and issue the session (IP+account exponential backoff) |
   | POST | `/api/oauth/2fa/cancel` | Abandon the pending OAuth login |
 - Agent registration (`/api/clients/register`) is **not** unauthenticated: it requires the panel's auto-discovery key in the `Authorization` header (`api/client/autoDiscovery.go`), and returns 403 without it. The key is configured as the `auto_discovery_key` setting.
-- `/api/clients/:uuid/force-remove` requires `allow_remote_exec` to be enabled and a high-risk confirmation.
 - Theme import from HTTP URLs is blocked unless `WAIT_THEME_ALLOW_INSECURE_HTTP=true` or debug mode is enabled.
 - JSON-RPC query parameter `Authorization` is only accepted when `WAIT_ALLOW_LEGACY_JSONRPC_QUERY_TOKEN=true` (not default).
 

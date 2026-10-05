@@ -173,6 +173,10 @@ type NetworkReport struct {
 	Down      int64 `json:"down"`
 	TotalUp   int64 `json:"totalUp"`
 	TotalDown int64 `json:"totalDown"`
+	// BootID 标识 agent 本次开机（每次重启变化）。带上它时 TotalUp/TotalDown
+	// 是"原始累计计数"（内核自开机以来，重启清零），周期归属与月结由 hub 侧
+	// 续算；老 agent 不带此字段，hub 走 records 基线兼容路径。review-2026-10-05
+	BootID string `json:"bootId,omitempty"`
 }
 
 type ConnectionsReport struct {

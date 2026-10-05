@@ -1,7 +1,6 @@
 package public
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -188,7 +187,7 @@ func clearFrameCacheLocked() {
 	}
 }
 
-// TestMJPEGFrameCacheMissDoesNotPanic verifies that sendFrame does not panic on
+// TestMJPEGFrameCacheMissDoesNotPanic verifies that renderFrameBytes does not panic on
 // cache miss (cache empty). It exercises the render path without holding stale locks.
 func TestMJPEGFrameCacheMissDoesNotPanic(t *testing.T) {
 	gin.SetMode(gin.TestMode)
@@ -205,7 +204,7 @@ func TestMJPEGFrameCacheMissDoesNotPanic(t *testing.T) {
 		c.Header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
 		// Empty context — fetchNodeData will fail and renderFrame falls back to
 		// error image, which is fine. We just verify no panic.
-		sendFrame(c.Writer, context.Background(), "en", nil)
+		renderFrameBytes(c.Request.Context(), "en", nil)
 	})
 
 	req, _ := http.NewRequest(http.MethodGet, "/test", nil)
@@ -239,7 +238,7 @@ func TestMJPEGFrameCacheHitAfterMiss(t *testing.T) {
 		c.Header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
 		// Use a short TTL so this doesn't expire mid-test
 		hitCount++
-		sendFrame(c.Writer, context.Background(), "en", &tz)
+		renderFrameBytes(c.Request.Context(), "en", &tz)
 	})
 
 	// First request: cache hit

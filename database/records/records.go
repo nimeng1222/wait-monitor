@@ -99,7 +99,12 @@ func GetLatestRecord(uuid string) (Record []models.Record, err error) {
 }
 
 func GetFirstRecordAtOrAfter(uuid string, start, end time.Time) (models.Record, bool, error) {
-	db := dbcore.GetDBInstance()
+	return getFirstRecordAtOrAfterDB(dbcore.GetDBInstance(), uuid, start, end)
+}
+
+// getFirstRecordAtOrAfterDB 是 GetFirstRecordAtOrAfter 的核心实现，db 显式
+// 传入：生产路径走单例，测试可注入内存库播真实数据。review-2026-10-05
+func getFirstRecordAtOrAfterDB(db *gorm.DB, uuid string, start, end time.Time) (models.Record, bool, error) {
 	var candidates []models.Record
 
 	queryFirst := func(table string) error {

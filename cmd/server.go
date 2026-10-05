@@ -82,15 +82,6 @@ func RunServer() error {
 	go messageSender.Initialize()
 	go oauth.Initialize()
 
-	if conf.NezhaCompatEnabled {
-		go func() {
-			if err := StartNezhaCompat(conf.NezhaCompatListen); err != nil {
-				log.Printf("Nezha compat server error: %v", err)
-				auditlog.EventLog("error", fmt.Sprintf("Nezha compat server error: %v", err))
-			}
-		}()
-	}
-
 	subscribeConfigChanges()
 
 	cloudflaredEnabled := strings.ToLower(GetEnv("WAIT_ENABLE_CLOUDFLARED", "false")) == "true"
@@ -147,21 +138,6 @@ func subscribeConfigChanges() {
 			}
 			if err := oauth.LoadProvider(oidcProvider.Name, oidcProvider.Addition); err != nil {
 				auditlog.EventLog("error", fmt.Sprintf("Failed to load OIDC provider: %v", err))
-			}
-		}
-
-		if ok, t := config.IsChangedT[bool](event, config.NezhaCompatEnabledKey); ok {
-			if t {
-				l, _ := config.GetAs[string](config.NezhaCompatListenKey)
-				if err := StartNezhaCompat(l); err != nil {
-					log.Printf("start Nezha compat server error: %v", err)
-					auditlog.EventLog("error", fmt.Sprintf("Nezha compat server error: %v", err))
-				}
-			} else {
-				if err := StopNezhaCompat(); err != nil {
-					log.Printf("stop Nezha compat server error: %v", err)
-					auditlog.EventLog("error", fmt.Sprintf("stop Nezha compat server error: %v", err))
-				}
 			}
 		}
 

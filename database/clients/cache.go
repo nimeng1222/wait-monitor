@@ -9,8 +9,8 @@ import (
 
 // client 表 TTL 缓存（review-P1 #9 / #13）。
 //
-// 历史上 dashboard 广播、 nezha ingestState、traffic/expire 检查、节点列表等
-// 多处会调用 GetAllClientBasicInfo()，每次都 SELECT * FROM clients 全表扫描。
+// 历史上 dashboard 广播、traffic/expire 检查、节点列表等多处会调用
+// GetAllClientBasicInfo()，每次都 SELECT * FROM clients 全表扫描。
 // 1000 节点 × 每秒合并 ~4 帧 = 每秒 4000 行全表扫描，是 SQLite 单写连接的
 // 主要压力来源之一。client 静态字段（name、cpu、mem_total 等）变化频率是
 // 「分钟级」（agent 每 InfoReportInterval=5min 才上报一次 basicInfo），用 30s
@@ -23,10 +23,9 @@ import (
 // 失效策略：管理面写路径（CreateClient/CreateClientWithName/DeleteClient/
 // SaveClient/EditClientName/EditClientToken/ResetClientToken、admin OrderWeight）
 // 在写成功后主动调用 InvalidateClientCache，admin 的新增/编辑/删除/hidden 切换
-// 立即生效。agent 自上报路径（SaveClientInfo、nezha_compat 的
-// upsertClientFromHost/ReportGeoIP）有意不失效：它们只改 cpu/mem_total 等
-// 分钟级静态字段，且调用频率高，逐条失效会让缓存形同虚设——30s staleness
-// 正是本缓存的设计取舍。
+// 立即生效。agent 自上报路径（SaveClientInfo 等）有意不失效：它们只改
+// cpu/mem_total 等分钟级静态字段，且调用频率高，逐条失效会让缓存形同虚设——
+// 30s staleness 正是本缓存的设计取舍。
 
 const clientCacheTTL = 30 * time.Second
 

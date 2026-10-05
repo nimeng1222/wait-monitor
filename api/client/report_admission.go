@@ -12,6 +12,9 @@ import (
 	"github.com/patrickmn/go-cache"
 	"github.com/wait/wait/api"
 	"github.com/wait/wait/common"
+	"github.com/wait/wait/database/clients"
+	"github.com/wait/wait/database/models"
+	"github.com/wait/wait/database/trafficstate"
 )
 
 var ErrReportQuotaExceeded = errors.New("client report quota exceeded")
@@ -163,6 +166,27 @@ func prepareClientReport(uuid string, report common.Report, now time.Time) (comm
 	return report, nil
 }
 
+// feedTrafficState 把一条已准入的上报同步给 hub 侧流量状态机（流量月结上收
+// hub，review-2026-10-05）。客户端元数据（TrafficResetType 等）走带 TTL 缓存
+// 的批量查询；查不到时以零值 Client 同步（等价无结算窗口，生命周期累计），
+// 之后窗口信息恢复时由窗口滚动逻辑自动纠正。状态机故障不阻断上报接收。
+// 老 agent（无 bootId）不参与状态机，直接跳过，避免无谓的客户端查询。
+func feedTrafficState(uuid string, report common.Report) {
+	if report.Network.BootID == "" {
+		return
+	}
+	client := models.Client{}
+	if clientList, err := clients.GetAllClientBasicInfoCached(); err == nil {
+		for i := range clientList {
+			if clientList[i].UUID == uuid {
+				client = clientList[i]
+				break
+			}
+		}
+	}
+	trafficstate.SyncReport(uuid, client, &report)
+}
+
 // IngestClientReportJSON is the shared REST/WebSocket admission path. Bytes
 // are charged before decoding so malformed authenticated traffic cannot bypass
 // the cumulative quota. review-2026-08-16 P1-9
@@ -181,11 +205,13 @@ func IngestClientReportJSON(uuid string, payload []byte) (common.Report, error) 
 	if err := appendClientReport(uuid, report); err != nil {
 		return common.Report{}, err
 	}
+	feedTrafficState(uuid, report)
 	return report, nil
 }
 
-// SaveClientReportWithSize is used by structured transports such as Nezha
-// gRPC, where decoding has already happened but the wire size is still known.
+// SaveClientReportWithSize is the size-aware core of the admission path: the
+// wire size is charged before prepare/append so callers that already know the
+// payload size skip a redundant encode.
 func SaveClientReportWithSize(uuid string, report common.Report, payloadBytes int64) error {
 	if err := reportAdmission.allow(uuid, payloadBytes); err != nil {
 		return err
@@ -198,7 +224,11 @@ func SaveClientReportWithSize(uuid string, report common.Report, payloadBytes in
 	if err != nil {
 		return err
 	}
-	return appendClientReport(uuid, prepared)
+	if err := appendClientReport(uuid, prepared); err != nil {
+		return err
+	}
+	feedTrafficState(uuid, prepared)
+	return nil
 }
 
 func SaveClientReport(uuid string, report common.Report) error {

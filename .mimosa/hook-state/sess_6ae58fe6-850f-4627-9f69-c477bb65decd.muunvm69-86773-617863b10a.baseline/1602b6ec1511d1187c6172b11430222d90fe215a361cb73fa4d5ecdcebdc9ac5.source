@@ -1,0 +1,43 @@
+package client
+
+import (
+	"errors"
+	"net/http"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/wait/wait/api"
+	"github.com/wait/wait/database/models"
+	"github.com/wait/wait/database/tasks"
+)
+
+func TaskResult(c *gin.Context) {
+	clientId := api.ClientUUIDFromContext(c)
+	if clientId == "" {
+		c.JSON(http.StatusUnauthorized, gin.H{"status": "error", "message": "Unauthorized: invalid client identity"})
+		return
+	}
+
+	var req struct {
+		TaskId     string    `json:"task_id" binding:"required"`
+		Result     string    `json:"result" binding:"required"`
+		ExitCode   int       `json:"exit_code"`
+		FinishedAt time.Time `json:"finished_at" binding:"required"`
+	}
+	api.ApplyRequestBodyLimit(c, 1<<20)
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(400, gin.H{"status": "error", "message": "Invalid request"})
+		return
+	}
+
+	if err := tasks.SaveTaskResult(req.TaskId, clientId, req.Result, req.ExitCode, models.FromTime(req.FinishedAt)); err != nil {
+		if errors.Is(err, tasks.ErrTaskResultNotFound) {
+			c.JSON(http.StatusNotFound, gin.H{"status": "error", "message": "Task result record not found"})
+			return
+		}
+		api.RespondErrorInternal(c, http.StatusInternalServerError, "Failed to update task result", err)
+		return
+	}
+
+	c.JSON(200, gin.H{"status": "success", "message": "Task result updated successfully"})
+}

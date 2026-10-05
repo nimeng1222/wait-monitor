@@ -44,21 +44,15 @@ type Legacy struct {
 	ApiKey            string `json:"api_key" default:""`                                  // API 密钥，默认空字符串
 	AutoDiscoveryKey  string `json:"auto_discovery_key" default:""`                       // 自动发现密钥
 	ScriptDomain      string `json:"script_domain" default:""`                            // 自定义脚本域名
-	SendIpAddrToGuest bool   `json:"send_ip_addr_to_guest" default:"false"`               // 是否向访客页面发送 IP 地址，默认 false
 	EulaAccepted      bool   `json:"eula_accepted" default:"false"`
 	BaseScriptsURLKey string `json:"base_scripts_url" default:""`
 	// GeoIP 配置
 	GeoIpEnabled  bool   `json:"geo_ip_enabled" default:"true"`
 	GeoIpProvider string `json:"geo_ip_provider" default:"ipinfo"` // empty, mmdb, ip-api, geojs
-	// Nezha 兼容（Agent gRPC）
-	NezhaCompatEnabled bool   `json:"nezha_compat_enabled" default:"false"`
-	NezhaCompatListen  string `json:"nezha_compat_listen" default:""` // 例如 0.0.0.0:5555
 	// OAuth 配置
 	OAuthEnabled         bool   `json:"o_auth_enabled" default:"false"`
 	OAuthProvider        string `json:"o_auth_provider" default:"github"`
 	DisablePasswordLogin bool   `json:"disable_password_login" default:"false"`
-	AllowRemoteExec      bool   `json:"allow_remote_exec" default:"false"`
-	AllowTerminalAccess  bool   `json:"allow_terminal_access" default:"false"`
 	// 自定义美化
 	CustomHead string `json:"custom_head" default:""`
 	CustomBody string `json:"custom_body" default:""`
@@ -87,18 +81,13 @@ const (
 	ApiKeyHashKey                 = "api_key_hash"
 	AutoDiscoveryKeyKey           = "auto_discovery_key"
 	ScriptDomainKey               = "script_domain"
-	SendIpAddrToGuestKey          = "send_ip_addr_to_guest"
 	EulaAcceptedKey               = "eula_accepted"
 	BaseScriptsURLKey             = "base_scripts_url"
 	GeoIpEnabledKey               = "geo_ip_enabled"
 	GeoIpProviderKey              = "geo_ip_provider"
-	NezhaCompatEnabledKey         = "nezha_compat_enabled"
-	NezhaCompatListenKey          = "nezha_compat_listen"
 	OAuthEnabledKey               = "o_auth_enabled"
 	OAuthProviderKey              = "o_auth_provider"
 	DisablePasswordLoginKey       = "disable_password_login"
-	AllowRemoteExecKey            = "allow_remote_exec"
-	AllowTerminalAccessKey        = "allow_terminal_access"
 	CustomHeadKey                 = "custom_head"
 	CustomBodyKey                 = "custom_body"
 	NotificationEnabledKey        = "notification_enabled"

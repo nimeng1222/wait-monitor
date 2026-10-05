@@ -1,0 +1,43 @@
+package client
+
+import (
+	"crypto/subtle"
+
+	"github.com/gin-gonic/gin"
+	"github.com/wait/wait/api"
+	"github.com/wait/wait/config"
+	"github.com/wait/wait/database/clients"
+	"github.com/wait/wait/utils"
+)
+
+func RegisterClient(c *gin.Context) {
+	auth := c.GetHeader("Authorization")
+	if auth == "" {
+		api.RespondError(c, 403, "Invalid AutoDiscovery Key")
+		return
+	}
+	AutoDiscoveryKey, err := config.GetAs[string](config.AutoDiscoveryKeyKey, "")
+	if err != nil {
+		api.RespondErrorInternal(c, 500, "Failed to get AutoDiscovery Key", err)
+		return
+	}
+	expectedAuth := "Bearer " + AutoDiscoveryKey
+	if AutoDiscoveryKey == "" ||
+		len(AutoDiscoveryKey) < 12 ||
+		subtle.ConstantTimeCompare([]byte(expectedAuth), []byte(auth)) != 1 {
+
+		api.RespondError(c, 403, "Invalid AutoDiscovery Key")
+		return
+	}
+	name := c.Query("name")
+	if name == "" {
+		name = utils.GenerateRandomString(8)
+	}
+	name = "Auto-" + name
+	uuid, token, err := clients.CreateClientWithName(name)
+	if err != nil {
+		api.RespondErrorInternal(c, 500, "Failed to create client", err)
+		return
+	}
+	api.RespondSuccess(c, gin.H{"uuid": uuid, "token": token})
+}

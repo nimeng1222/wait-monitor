@@ -3,6 +3,7 @@ package public
 import (
 	"github.com/gin-gonic/gin"
 	"github.com/wait/wait/api"
+	"github.com/wait/wait/api/publicnode"
 	"github.com/wait/wait/database/clients"
 )
 
@@ -14,21 +15,16 @@ func GetNodesInformation(c *gin.Context) {
 	}
 	canViewHiddenClients := requesterCanViewHiddenClients(c)
 
-	// 过滤掉 Hidden 的客户端，并清理需要隐藏的字段
-	j := 0
-	for i := 0; i < len(clientList); i++ {
-		if clientList[i].Hidden && !canViewHiddenClients { // 不返回 Hidden 客户端
+	// 过滤掉 Hidden 的客户端，并通过白名单 DTO 决定公开字段。
+	// 敏感字段（name/ipv4/ipv6/remark/token/version）不在 DTO 上，
+	// models.Client 新增字段默认不会进入公开响应。
+	nodes := make([]publicnode.Node, 0, len(clientList))
+	for _, client := range clientList {
+		if client.Hidden && !canViewHiddenClients { // 不返回 Hidden 客户端
 			continue
 		}
-		clientList[i].IPv4 = ""
-		clientList[i].IPv6 = ""
-		clientList[i].Remark = "" // 私有备注不展示
-		clientList[i].Version = ""
-		clientList[i].Token = ""
-		clientList[j] = clientList[i]
-		j++
+		nodes = append(nodes, publicnode.FromClient(client))
 	}
-	clientList = clientList[:j]
 
-	api.RespondSuccess(c, clientList)
+	api.RespondSuccess(c, nodes)
 }

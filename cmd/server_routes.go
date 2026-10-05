@@ -15,7 +15,6 @@ import (
 	"github.com/wait/wait/api/client"
 	"github.com/wait/wait/api/jsonRpc"
 	public_api "github.com/wait/wait/api/public"
-	"github.com/wait/wait/api/terminal"
 	"github.com/wait/wait/public"
 	"github.com/wait/wait/utils/ratelimit"
 )
@@ -69,7 +68,7 @@ func RegisterRoutes(r *gin.Engine) {
 		tokenAuthrized.GET("/report", client.WebSocketReport)
 		tokenAuthrized.POST("/uploadBasicInfo", api.LimitRequestBody(1<<20), client.UploadBasicInfo)
 		tokenAuthrized.POST("/report", api.LimitRequestBody(1<<20), client.UploadReport)
-		tokenAuthrized.GET("/terminal", terminal.EstablishConnection)
+		// 任务结果上报入口保留：老版本 agent 仍会 POST 结果（review-2026-10-05）。
 		tokenAuthrized.POST("/task/result", api.LimitRequestBody(1<<20), client.TaskResult)
 		tokenAuthrized.GET("/ping/tasks", client.GetPingTasks)
 		tokenAuthrized.POST("/ping/result", api.LimitRequestBody(1<<20), client.UploadPingResult)
@@ -102,17 +101,6 @@ func RegisterRoutes(r *gin.Engine) {
 			updateGroup.POST("/favicon", update.DeleteFavicon)
 		}
 		adminAuthrized.PUT("/update/favicon", api.LimitRequestBodyWithDeadline(5<<20, time.Minute), update.UploadFavicon)
-
-		// tasks
-		taskGroup := adminJSON.Group("/task")
-		{
-			taskGroup.GET("/all", admin.GetTasks)
-			taskGroup.POST("/exec", admin.Exec)
-			taskGroup.GET("/:task_id", admin.GetTaskById)
-			taskGroup.GET("/:task_id/result", admin.GetTaskResultsByTaskId)
-			taskGroup.GET("/:task_id/result/:uuid", admin.GetSpecificTaskResult)
-			taskGroup.GET("/client/:uuid", admin.GetTasksByClientId)
-		}
 
 		// settings
 		settingsGroup := adminJSON.Group("/settings")
@@ -147,14 +135,12 @@ func RegisterRoutes(r *gin.Engine) {
 			clientGroup.GET("/:uuid", admin.GetClient)
 			clientGroup.POST("/:uuid/edit", admin.EditClient)
 			clientGroup.POST("/:uuid/remove", admin.RemoveClient)
-			clientGroup.POST("/:uuid/force-remove", admin.ForceRemoveClient)
 			// 这个接口会**轮换** agent token（处理器内部调的是 clients.ResetClientToken），
 			// 所以必须是 POST：GET 被 RequireCSRF 豁免，而且浏览器预取、爬虫、任何
 			// 幂等重放都会静默换掉线上 agent 的凭证让节点掉线。
 			// review-2026-07-26 P1-1
 			clientGroup.POST("/:uuid/token/reset", admin.ResetClientToken)
 			clientGroup.POST("/order", admin.OrderWeight)
-			clientGroup.GET("/:uuid/terminal", terminal.RequestTerminal)
 		}
 
 		// records

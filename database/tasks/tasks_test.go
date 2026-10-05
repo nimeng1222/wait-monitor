@@ -11,6 +11,8 @@ import (
 	"github.com/wait/wait/database/models"
 )
 
+// createTaskResultRowForTest 直接插入 Task/TaskResult 行。
+// 远程 exec 移除后 CreateTask 一并删除，测试改为手工造行（review-2026-10-05）。
 func createTaskResultRowForTest(t *testing.T, taskID, clientID string) {
 	t.Helper()
 
@@ -26,8 +28,23 @@ func createTaskResultRowForTest(t *testing.T, taskID, clientID string) {
 	if err := db.Create(&client).Error; err != nil {
 		t.Fatalf("failed to create test client: %v", err)
 	}
-	if err := CreateTask(taskID, []string{clientID}, "echo test", CreateTaskOptions{CreatedAt: now}); err != nil {
+	task := models.Task{
+		TaskId:    taskID,
+		Clients:   models.StringArray([]string{clientID}),
+		Command:   "echo test",
+		CreatedAt: now,
+	}
+	if err := db.Create(&task).Error; err != nil {
 		t.Fatalf("failed to create test task: %v", err)
+	}
+	result := models.TaskResult{
+		TaskId:    taskID,
+		Client:    clientID,
+		Result:    "",
+		CreatedAt: now,
+	}
+	if err := db.Create(&result).Error; err != nil {
+		t.Fatalf("failed to create test task result: %v", err)
 	}
 	t.Cleanup(func() {
 		_ = db.Where("task_id = ?", taskID).Delete(&models.TaskResult{}).Error
@@ -40,82 +57,6 @@ func TestSaveTaskResultReturnsNotFoundWhenNoRowsMatched(t *testing.T) {
 	err := SaveTaskResult("missing-task", "missing-client", "output", 0, models.FromTime(time.Now()))
 	if !errors.Is(err, ErrTaskResultNotFound) {
 		t.Fatalf("expected ErrTaskResultNotFound, got %v", err)
-	}
-}
-
-func TestGetTasksByClientIdMatchesExactClientFromTaskResults(t *testing.T) {
-	now := models.FromTime(time.Now())
-	db := dbcore.GetDBInstance()
-
-	targetClient := "client-target-" + uuid.NewString()
-	otherClient := "client-other-" + uuid.NewString()
-	for _, clientID := range []string{targetClient, otherClient} {
-		client := models.Client{UUID: clientID, Token: "token-" + clientID, Name: "node", CreatedAt: now, UpdatedAt: now}
-		if err := db.Create(&client).Error; err != nil {
-			t.Fatalf("failed to create client fixture: %v", err)
-		}
-	}
-
-	taskA := "task-a-" + uuid.NewString()
-	taskB := "task-b-" + uuid.NewString()
-	if err := CreateTask(taskA, []string{targetClient}, "echo a", CreateTaskOptions{CreatedAt: now}); err != nil {
-		t.Fatalf("failed to create task A: %v", err)
-	}
-	if err := CreateTask(taskB, []string{otherClient}, "echo b", CreateTaskOptions{CreatedAt: now}); err != nil {
-		t.Fatalf("failed to create task B: %v", err)
-	}
-	defer func() {
-		_ = db.Where("task_id IN ?", []string{taskA, taskB}).Delete(&models.TaskResult{}).Error
-		_ = db.Where("task_id IN ?", []string{taskA, taskB}).Delete(&models.Task{}).Error
-		_ = db.Where("uuid IN ?", []string{targetClient, otherClient}).Delete(&models.Client{}).Error
-	}()
-
-	tasks, err := GetTasksByClientId(targetClient)
-	if err != nil {
-		t.Fatalf("expected query success, got %v", err)
-	}
-	if len(tasks) != 1 || tasks[0].TaskId != taskA {
-		t.Fatalf("expected only task A for target client, got %#v", tasks)
-	}
-}
-
-func TestGetTasksByClientIdDoesNotMatchSubstringUUID(t *testing.T) {
-	now := models.FromTime(time.Now())
-	db := dbcore.GetDBInstance()
-
-	shortUUID := "abc123"
-	longUUID := "abc123-extended-" + uuid.NewString()
-	for _, clientID := range []string{shortUUID, longUUID} {
-		client := models.Client{UUID: clientID, Token: "token-" + clientID, Name: "node", CreatedAt: now, UpdatedAt: now}
-		if err := db.Create(&client).Error; err != nil {
-			t.Fatalf("failed to create client fixture: %v", err)
-		}
-	}
-
-	taskShort := "task-short-" + uuid.NewString()
-	taskLong := "task-long-" + uuid.NewString()
-	if err := CreateTask(taskShort, []string{shortUUID}, "echo short", CreateTaskOptions{CreatedAt: now}); err != nil {
-		t.Fatalf("failed to create short task: %v", err)
-	}
-	if err := CreateTask(taskLong, []string{longUUID}, "echo long", CreateTaskOptions{CreatedAt: now}); err != nil {
-		t.Fatalf("failed to create long task: %v", err)
-	}
-	defer func() {
-		_ = db.Where("task_id IN ?", []string{taskShort, taskLong}).Delete(&models.TaskResult{}).Error
-		_ = db.Where("task_id IN ?", []string{taskShort, taskLong}).Delete(&models.Task{}).Error
-		_ = db.Where("uuid IN ?", []string{shortUUID, longUUID}).Delete(&models.Client{}).Error
-	}()
-
-	tasks, err := GetTasksByClientId(shortUUID)
-	if err != nil {
-		t.Fatalf("expected query success, got %v", err)
-	}
-	if len(tasks) != 1 || tasks[0].TaskId != taskShort {
-		ids := make([]string, len(tasks))
-		for i, tsk := range tasks {
-			ids[i] = tsk.TaskId
-		}
-		t.Fatalf("expected only taskShort for shortUUID, got %v", ids)
 	}
 }
 
@@ -147,8 +88,8 @@ func TestSaveTaskResultUpdatesExistingRow(t *testing.T) {
 		t.Fatalf("expected successful update, got %v", err)
 	}
 
-	row, err := GetSpecificTaskResult(taskID, clientID)
-	if err != nil {
+	var row models.TaskResult
+	if err := dbcore.GetDBInstance().Where("task_id = ? AND client = ?", taskID, clientID).First(&row).Error; err != nil {
 		t.Fatalf("failed to load updated row: %v", err)
 	}
 	if row.Result != "updated output" {

@@ -1,0 +1,14 @@
+{
+  "schemaVersion": "mimosa-hook-status/v1",
+  "recordedAt": "2026-10-05T02:56:35.650Z",
+  "sessionId": "sess_6ae58fe6-850f-4627-9f69-c477bb65decd",
+  "event": "PostToolUse",
+  "toolName": "Edit",
+  "file": "/Users/ningmeng/.zcode/cli/memories/projects/test-41e95851b777a058/memory/wait-security-hardening-state.md",
+  "outcome": "clear",
+  "coverage": "complete",
+  "findingCount": 0,
+  "durationMs": 2,
+  "hostState": "hook_complete",
+  "reportHint": ".mimosa/reports/"
+}

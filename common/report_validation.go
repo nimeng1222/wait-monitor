@@ -106,6 +106,11 @@ func ValidateReport(report Report) error {
 			return invalid("%s is outside the supported range", name)
 		}
 	}
+	// network.bootId 可选（老 agent 不带）；出现时必须是安全字符集内的短标识，
+	// 避免任意字节进入 traffic_states 存储。review-2026-10-05
+	if err := validateBootID(report.Network.BootID); err != nil {
+		return err
+	}
 	if len(report.Message) > maxReportMessageBytes || len(report.Method) > 64 {
 		return invalid("report text field is too long")
 	}
@@ -175,6 +180,32 @@ func ValidateReport(report Report) error {
 		}
 		if device.Temperature < -273 || device.Temperature > 2000 {
 			return invalid("%s.temperature is outside the supported range", prefix)
+		}
+	}
+	return nil
+}
+
+// validateBootID 校验可选的 network.bootId：空表示老 agent（走兼容路径）；
+// 非空时限制长度与字符集（字母/数字/连字符），与 agent 侧 "boot-<unix秒>"
+// 及 /proc boot_id（UUID 形态）兼容，同时阻断任意字节入库。review-2026-10-05
+func validateBootID(bootID string) error {
+	invalidBootID := func(format string, args ...interface{}) error {
+		return fmt.Errorf("%w: %s", ErrInvalidReport, fmt.Sprintf(format, args...))
+	}
+	if bootID == "" {
+		return nil
+	}
+	if len(bootID) > 64 {
+		return invalidBootID("network.boot_id is too long")
+	}
+	for _, r := range bootID {
+		switch {
+		case r >= '0' && r <= '9':
+		case r >= 'a' && r <= 'z':
+		case r >= 'A' && r <= 'Z':
+		case r == '-':
+		default:
+			return invalidBootID("network.boot_id contains unsupported characters")
 		}
 	}
 	return nil

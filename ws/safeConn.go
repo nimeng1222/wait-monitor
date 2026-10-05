@@ -36,9 +36,8 @@ func NewSafeConn(conn *websocket.Conn) *SafeConn {
 //
 // 没有它的话：任一被监控主机 wedge（VM 挂起、网络黑洞，或持有合法 token 的对端
 // 故意不读并缩小 TCP 接收窗口）后，服务端对该连接的写会永久阻塞在 net.Conn.Write，
-// 而 writeMu 一直被持有 —— ping 调度、exec 下发、终端建连全部串在同一把锁上，
-// goroutine 永久泄漏且连接无法回收。api/terminal 那两条链路早已有写超时，
-// 唯独 Agent 主连接用的 SafeConn 没有。review-2026-07-26 P0-4
+// 而 writeMu 一直被持有 —— ping 调度等所有下发全部串在同一把锁上，
+// goroutine 永久泄漏且连接无法回收。review-2026-07-26 P0-4
 const WriteDeadline = 10 * time.Second
 
 func (sc *SafeConn) WriteMessage(messageType int, data []byte) error {

@@ -10,7 +10,8 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/wait/wait/database/tasks"
+	"github.com/wait/wait/database/dbcore"
+	"github.com/wait/wait/database/models"
 )
 
 func TestTaskResultRequiresAuthenticatedClientUUID(t *testing.T) {
@@ -71,12 +72,32 @@ func TestTaskResultWritesResultForAuthenticatedClient(t *testing.T) {
 	const clientUUID = "task-result-test-client"
 	const taskID = "task-001"
 
-	// Clean up any pre-existing result
-	_ = tasks.DeleteTaskByTaskId(taskID)
-	defer func() { _ = tasks.DeleteTaskByTaskId(taskID) }()
+	db := dbcore.GetDBInstance()
+	cleanup := func() {
+		_ = db.Where("task_id = ?", taskID).Delete(&models.TaskResult{}).Error
+		_ = db.Where("task_id = ?", taskID).Delete(&models.Task{}).Error
+	}
+	cleanup()
+	defer cleanup()
 
-	// Pre-create the task and result record (SaveTaskResult uses Updates, needs existing row)
-	_ = tasks.CreateTask(taskID, []string{clientUUID}, "echo test", tasks.CreateTaskOptions{})
+	// Pre-create the task and result record (SaveTaskResult uses Updates, needs existing row).
+	// 远程 exec 移除后 CreateTask 一并删除，改为手工造行（review-2026-10-05）。
+	now := models.FromTime(time.Now())
+	if err := db.Create(&models.Task{
+		TaskId:    taskID,
+		Clients:   models.StringArray([]string{clientUUID}),
+		Command:   "echo test",
+		CreatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("failed to create task fixture: %v", err)
+	}
+	if err := db.Create(&models.TaskResult{
+		TaskId:    taskID,
+		Client:    clientUUID,
+		CreatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("failed to create task result fixture: %v", err)
+	}
 
 	router := gin.New()
 	router.Use(func(c *gin.Context) {
@@ -101,8 +122,8 @@ func TestTaskResultWritesResultForAuthenticatedClient(t *testing.T) {
 		t.Fatalf("expected 200 for valid authenticated request, got %d: %s", w.Code, w.Body.String())
 	}
 
-	taskResult, err := tasks.GetSpecificTaskResult(taskID, clientUUID)
-	if err != nil {
+	var taskResult models.TaskResult
+	if err := db.Where("task_id = ? AND client = ?", taskID, clientUUID).First(&taskResult).Error; err != nil {
 		t.Fatalf("failed to read task result: %v", err)
 	}
 	if taskResult.Result != "hello from client" {

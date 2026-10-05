@@ -3,6 +3,8 @@
 > Last updated: 2026-05-11
 > Status: T9-T15 DONE
 > Bug fix: P1 (SQLite deadlock in rolling batch), P2 (flaky cross-boundary test), P3 (GPU keyset WHERE 参数顺序错误)
+> 注（2026-10-05）：本文为历史进度记录；文中出现的 `api/terminal` 包已随终端功能下线被整体删除
+> （核对：`ls wait-main/api/terminal` 应报不存在），对应测试路径不再可运行。
 
 ---
 

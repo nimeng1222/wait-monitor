@@ -6,18 +6,17 @@ import (
 	"log"
 	"math"
 	"sort"
-	"strings"
 	"sync"
 	"time"
 
 	"github.com/wait/wait/api"
+	"github.com/wait/wait/api/publicnode"
 	"github.com/wait/wait/common"
-	"github.com/wait/wait/config"
 	"github.com/wait/wait/database"
 	"github.com/wait/wait/database/clients"
 	"github.com/wait/wait/database/models"
-	recordsdb "github.com/wait/wait/database/records"
 	"github.com/wait/wait/database/tasks"
+	"github.com/wait/wait/database/trafficstate"
 	"github.com/wait/wait/utils"
 	"github.com/wait/wait/utils/rpc"
 	"github.com/wait/wait/ws"
@@ -27,10 +26,6 @@ import (
 
 // pingstats:<uuid>
 var pingStatsCache = cache.New(1*time.Minute, 2*time.Minute)
-
-// cycleTraffic:<uuid>:<resetWindowStartUnix>
-// value = (cycleUp, cycleDown) as comma-separated string
-var cycleTrafficCache = cache.New(1*time.Minute, 2*time.Minute)
 
 // snapshot 辅助缓存：仪表盘推送（broadcast）与 RPC 都会高频构建全量快照，
 // 这三类慢变化数据每帧都查 DB 是主要开销。短 TTL 缓存把每帧的 DB 查询压到接近 0。
@@ -114,89 +109,12 @@ type pingStat struct {
 	Max    int     `json:"max"`
 }
 
-func daysInMonth(year int, month time.Month) int {
-	return time.Date(year, month+1, 0, 0, 0, 0, 0, models.GetAppLocation()).Day()
-}
-
-func monthlyAnchor(year int, month time.Month, day int) time.Time {
-	if day < 1 {
-		day = 1
-	}
-	maxDay := daysInMonth(year, month)
-	if day > maxDay {
-		day = maxDay
-	}
-	return time.Date(year, month, day, 0, 0, 0, 0, models.GetAppLocation())
-}
-
-func trafficResetWindow(client models.Client, now time.Time) (time.Time, time.Time, bool) {
-	now = now.In(models.GetAppLocation())
-	switch client.TrafficResetType {
-	case "month_start":
-		start := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, models.GetAppLocation())
-		return start, start.AddDate(0, 1, 0), true
-	case "purchase_day":
-		purchaseDate := client.PurchaseDate.ToTime()
-		if purchaseDate.IsZero() {
-			return time.Time{}, time.Time{}, false
-		}
-		day := purchaseDate.In(models.GetAppLocation()).Day()
-		start := monthlyAnchor(now.Year(), now.Month(), day)
-		if start.After(now) {
-			start = monthlyAnchor(now.AddDate(0, -1, 0).Year(), now.AddDate(0, -1, 0).Month(), day)
-		}
-		end := monthlyAnchor(start.AddDate(0, 1, 0).Year(), start.AddDate(0, 1, 0).Month(), day)
-		return start, end, true
-	default:
-		return time.Time{}, time.Time{}, false
-	}
-}
-
-func subtractCounter(current, baseline int64) int64 {
-	if current < 0 {
-		return 0
-	}
-	if baseline < 0 || current < baseline {
-		return current
-	}
-	return current - baseline
-}
-
+// cycleTrafficTotals 返回节点"当前周期已用流量"。流量月结状态上收 hub 后，
+// 窗口归属、重启续算与老 agent 兼容全部由 database/trafficstate 的状态机
+// 统一实现；广播快照与流量告警共用同一入口，保证口径一致。
+// review-2026-10-05
 func cycleTrafficTotals(uuid string, client models.Client, rep *common.Report) (int64, int64) {
-	if rep == nil {
-		return 0, 0
-	}
-	currentUp := rep.Network.TotalUp
-	currentDown := rep.Network.TotalDown
-	start, end, ok := trafficResetWindow(client, rep.UpdatedAt)
-	if !ok {
-		return currentUp, currentDown
-	}
-	// Check micro-cache: key = uuid:resetWindowStartUnix
-	cacheKey := fmt.Sprintf("%s:%d", uuid, start.Unix())
-	if v, ok := cycleTrafficCache.Get(cacheKey); ok {
-		if s, ok := v.(string); ok {
-			var cachedUp, cachedDown int64
-			n, _ := fmt.Sscanf(s, "%d,%d", &cachedUp, &cachedDown)
-			if n == 2 {
-				return subtractCounter(currentUp, cachedUp), subtractCounter(currentDown, cachedDown)
-			}
-		}
-	}
-	baseline, found, err := recordsdb.GetFirstRecordAtOrAfter(uuid, start, rep.UpdatedAt)
-	if err != nil || !found {
-		return currentUp, currentDown
-	}
-	cycleUp := subtractCounter(currentUp, baseline.NetTotalUp)
-	cycleDown := subtractCounter(currentDown, baseline.NetTotalDown)
-	// Cache up to end of reset window. Skip caching if window already passed or TTL would be negligible.
-	ttl := time.Until(end)
-	if ttl <= time.Second {
-		// Window already expired or too close: don't cache to avoid stale entries.
-		return cycleUp, cycleDown
-	}
-	cycleTrafficCache.Set(cacheKey, fmt.Sprintf("%d,%d", baseline.NetTotalUp, baseline.NetTotalDown), ttl)
-	return cycleUp, cycleDown
+	return trafficstate.CycleUsage(uuid, client, rep)
 }
 
 func mapKeys[T any](input map[string]T) []string {
@@ -459,35 +377,35 @@ func getNodes(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcEr
 	}
 	meta := rpc.MetaFromContext(ctx)
 
-	SendIpAddrToGuest, _ := config.GetAs[bool](config.SendIpAddrToGuestKey)
-	if meta.Permission != "admin" {
-		// 过滤 Hidden 节点并隐藏敏感字段
-		filtered := make([]models.Client, 0, len(cinfo))
-		for _, node := range cinfo {
-			if node.Hidden { // 非 admin 不显示隐藏节点
-				continue
-			}
-			if SendIpAddrToGuest {
-				if node.IPv4 != "" {
-					node.IPv4 = strings.Split(node.IPv4, ".")[0] + ".*.*.*"
+	if meta.Permission == "admin" {
+		// admin 保持完整模型，行为不变。
+		if params.UUID != "" {
+			for _, node := range cinfo {
+				if node.UUID == params.UUID {
+					return node, nil
 				}
-				if node.IPv6 != "" {
-					node.IPv6 = strings.Split(node.IPv6, ":")[0] + ":*:*:*:*:*:*:*"
-				}
-			} else {
-				node.IPv4 = ""
-				node.IPv6 = ""
 			}
-
-			node.Remark = ""
-			node.Version = ""
-			node.Token = ""
-			filtered = append(filtered, node)
+			return nil, rpc.MakeError(rpc.InvalidParams, "Node not found", params.UUID)
 		}
-		cinfo = filtered
+		nodesMap := make(map[string]models.Client, len(cinfo))
+		for _, node := range cinfo {
+			nodesMap[node.UUID] = node
+		}
+		return nodesMap, nil
+	}
+
+	// 非 admin：过滤 Hidden 节点，并转为公开白名单 DTO。
+	// 敏感字段（name/ipv4/ipv6/remark/token/version）不在 DTO 上，IP 无需再打码
+	// （原 IP 打码配置的分支已随黑名单方案一起删除）。
+	filtered := make([]publicnode.Node, 0, len(cinfo))
+	for _, node := range cinfo {
+		if node.Hidden { // 非 admin 不显示隐藏节点
+			continue
+		}
+		filtered = append(filtered, publicnode.FromClient(node))
 	}
 	if params.UUID != "" {
-		for _, node := range cinfo {
+		for _, node := range filtered {
 			if node.UUID == params.UUID {
 				return node, nil
 			}
@@ -495,8 +413,8 @@ func getNodes(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcEr
 		return nil, rpc.MakeError(rpc.InvalidParams, "Node not found", params.UUID)
 	}
 
-	nodesMap := make(map[string]models.Client, len(cinfo))
-	for _, node := range cinfo {
+	nodesMap := make(map[string]publicnode.Node, len(filtered))
+	for _, node := range filtered {
 		nodesMap[node.UUID] = node
 	}
 	return nodesMap, nil

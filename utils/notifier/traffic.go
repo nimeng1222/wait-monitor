@@ -7,27 +7,44 @@ import (
 	"strings"
 	"time"
 
+	cache "github.com/patrickmn/go-cache"
 	"github.com/wait/wait/config"
 	"github.com/wait/wait/database/clients"
 	"github.com/wait/wait/database/models"
+	"github.com/wait/wait/database/trafficstate"
 	"github.com/wait/wait/utils/messageSender"
 	"github.com/wait/wait/ws"
-	cache "github.com/patrickmn/go-cache"
 )
 
 // trafficCache 用于记录每个客户端已触发的阈值步进，避免重复提醒
 // key: "traffic:"+clientUUID, value: int 步进百分比（例如 80, 85, 90 ... 100）
 var trafficCache = cache.New(30*24*time.Hour, time.Hour) // 30天缓存，1小时清理
 
+// 可测试接缝（项目约定：包级函数变量 + 测试替换后 t.Cleanup 还原）。
+// review-2026-10-05
+var (
+	// trafficLimitPctFn 读取"流量告警起始百分比"配置。
+	trafficLimitPctFn = func() (float64, error) {
+		return config.GetAs[float64](config.TrafficLimitPercentageKey, 80.0)
+	}
+	// sendEventFn 发送事件通知。
+	sendEventFn = messageSender.SendEvent
+)
+
 // CheckTraffic 检查各客户端流量使用情况，并在达到阈值和每+5%时提醒一次；100%时额外提醒一次
 // 由外部协程每分钟调用一次
+//
+// 使用口径：流量月结状态上收 hub 后（review-2026-10-05），这里与仪表盘共用
+// database/trafficstate 的同一套周期计算 —— 老版本直接用原始累计计数（未扣
+// 基线、重启后清零重报），与 dashboard 显示的"当周期已用"不一致，属既有缺
+// 陷，本次一并修正。
 func CheckTraffic() {
 	// 获取最新上报与客户端配置
 	reports := ws.GetLatestReport()
 	if len(reports) == 0 {
 		return
 	}
-	cfg, err := config.GetAs[float64](config.TrafficLimitPercentageKey, 80.0)
+	cfg, err := trafficLimitPctFn()
 	if err != nil {
 		slog.Error("failed to get traffic limit percentage", "error", err)
 	}
@@ -61,8 +78,9 @@ func CheckTraffic() {
 			continue
 		}
 
-		// 计算不同类型的使用值
-		used := computeUsedByType(strings.ToLower(c.TrafficLimitType), r.Network.TotalUp, r.Network.TotalDown)
+		// 计算不同类型的使用值：与 dashboard 一致的"当周期已用"口径。
+		cycleUp, cycleDown := trafficstate.CycleUsage(c.UUID, c, r)
+		used := computeUsedByType(strings.ToLower(c.TrafficLimitType), cycleUp, cycleDown)
 		if used <= 0 {
 			continue
 		}
@@ -92,10 +110,10 @@ func CheckTraffic() {
 
 		if curStep > lastStep { // 只在进入新步进时提醒一次
 			trafficCache.SetDefault(key, curStep)
-		
+
 			msg := fmt.Sprintf("used %d%% (%s / %s), type=%s", curStep, humanBytes(used), humanBytes(c.TrafficLimit), strings.ToLower(c.TrafficLimitType))
 			// 发送通知（内部会检查 NotificationEnabled）
-			_ = messageSender.SendEvent(models.EventMessage{
+			_ = sendEventFn(models.EventMessage{
 				Event:     "Traffic",
 				Clients:   []models.Client{c},
 				Time:      time.Now(),

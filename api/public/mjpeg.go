@@ -1,19 +1,15 @@
 package public
 
 import (
-	"archive/zip"
 	"bytes"
 	"context"
+	_ "embed"
 	"fmt"
 	"github.com/wait/wait/api"
 	"image"
 	"image/color"
 	"image/jpeg"
-	"io"
 	"net/http"
-	"os"
-	"path/filepath"
-	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -23,18 +19,37 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/wait/wait/api/jsonRpc"
+	"github.com/wait/wait/api/publicnode"
 	conf "github.com/wait/wait/config"
-	"github.com/wait/wait/database/models"
 	"golang.org/x/image/font"
 	"golang.org/x/image/font/basicfont"
 	"golang.org/x/image/font/opentype"
 	"golang.org/x/image/math/fixed"
 )
 
-const (
-	fontURL      = "https://hyperos.mi.com/font-download/MiSans.zip"
-	fontZipEntry = "MiSans/ttf/MiSans-Normal.ttf"
+// 字体方案（review-2026-10-05）：构建期内嵌，运行时零网络、零落盘。
+//
+// 旧实现在首次访问 /api/mjpeg_live 时从外部域名运行时下载字体 ZIP、解压并写入
+// ./data/font.ttf——一个未认证端点在运行时引入了任意外部取件点（目标内容可变、无
+// 哈希校验，属于供应链问题）和一处隐性磁盘写入，在 systemd ProtectSystem=strict 等
+// 只读文件系统部署下还会直接失败。
+//
+// 改为 go:embed 内嵌全量 MiSans-Normal.ttf（8.2MB，低于 ~15MB 阈值）：
+//   - 不子集化的原因：位置列渲染的是用户内容（任意汉字），子集化必然产生缺字豆腐块；
+//     8.2MB 的一次性二进制增量是可接受的代价。
+//   - 字形与旧方案完全一致（同一份字体文件），渲染布局不受影响。
+//   - 字体来源、哈希与升级流程见同目录 fonts/README.md。
+//
+// 回退行为：内嵌字体解析失败（只在二进制本身损坏时才可能发生）时，fontReady 保持
+// false，renderFrame 回退到 basicfont（仅 ASCII）渲染完整状态表并在页脚显示警告，
+// 端点继续可用、不返回 503——字体构建损坏属于构建期缺陷，由
+// TestEmbeddedFontInitializes 在 CI 拦截，运行期 503 没有额外收益。
+// 该回退路径由 mjpeg_font_test.go 覆盖。
+//
+//go:embed fonts/MiSans-Normal.ttf
+var embeddedFont []byte
 
+const (
 	// 渲染参数
 	imageWidth      = 1280
 	headerHeight    = 60
@@ -49,130 +64,98 @@ const (
 	refreshInterval = 2 * time.Second
 )
 
-// fontPath 是包级变量而非常量（可测试接缝）：没有 ./data/font.ttf 的环境里 initFont
-// 会去 fontURL 真实下载，测试因此带上外部网络依赖。测试把它指向本地生成的字体文件，
-// 还原由测试方负责（见 mjpeg_font_test.go）。
-var fontPath = "./data/font.ttf"
-
 // 语言包
 type langPack struct {
-	Server          string
-	Network         string
-	Online          string
-	Location        string
-	Virtualization  string
-	Load            string
-	Traffic         string
-	Speed           string
-	CPU             string
-	Memory          string
-	Disk            string
-	Price           string
-	Remaining       string
-	Offline         string
-	DualStack       string
-	Day             string
-	Days            string
-	Hour            string
-	Hours           string
-	Minute          string
-	Minutes         string
-	Year            string
-	YearPlus        string
-	Month           string
-	Quarter         string
-	HalfYear        string
-	Free            string
-	FreeOneTime     string
-	LongTerm        string
-	Expired         string
-	LastUpdate      string
-	PoweredBy       string
-	PreparingMJPEG  string
-	DownloadingFont string
-	SpeedRemaining  string
-	FontLoadFailed  string
-	SaveFontTo      string
+	Server         string
+	Network        string
+	Online         string
+	Location       string
+	Virtualization string
+	Load           string
+	Traffic        string
+	Speed          string
+	CPU            string
+	Memory         string
+	Disk           string
+	Price          string
+	Remaining      string
+	Offline        string
+	Days           string
+	Hours          string
+	Minutes        string
+	Year           string
+	YearPlus       string
+	Month          string
+	Quarter        string
+	HalfYear       string
+	Free           string
+	FreeOneTime    string
+	LongTerm       string
+	Expired        string
+	LastUpdate     string
+	PoweredBy      string
 }
 
 var langEN = langPack{
-	Server:          "Server",
-	Network:         "Network",
-	Online:          "Uptime",
-	Location:        "Loc",
-	Virtualization:  "Virt",
-	Load:            "Load",
-	Traffic:         "Traffic",
-	Speed:           "Speed",
-	CPU:             "CPU",
-	Memory:          "Mem",
-	Disk:            "Disk",
-	Price:           "Price",
-	Remaining:       "Expire",
-	Offline:         "Offline",
-	DualStack:       "Dual",
-	Day:             "d",
-	Days:            "d",
-	Hour:            "h",
-	Hours:           "h",
-	Minute:          "m",
-	Minutes:         "m",
-	Year:            "y",
-	YearPlus:        "y+",
-	Month:           "mo",
-	Quarter:         "q",
-	HalfYear:        "6mo",
-	Free:            "Free",
-	FreeOneTime:     "Free/Once",
-	LongTerm:        "Long-term",
-	Expired:         "Expired",
-	LastUpdate:      "Last Update: ",
-	PoweredBy:       "Powered by wait",
-	PreparingMJPEG:  "Preparing MJPEG Stream",
-	DownloadingFont: "Downloading font %s / %s",
-	SpeedRemaining:  "Speed %s, %ds remaining",
-	FontLoadFailed:  "Failed to load font. Please manually download TTF file",
-	SaveFontTo:      "and save to ./data/font.ttf",
+	Server:         "Server",
+	Network:        "Network",
+	Online:         "Uptime",
+	Location:       "Loc",
+	Virtualization: "Virt",
+	Load:           "Load",
+	Traffic:        "Traffic",
+	Speed:          "Speed",
+	CPU:            "CPU",
+	Memory:         "Mem",
+	Disk:           "Disk",
+	Price:          "Price",
+	Remaining:      "Expire",
+	Offline:        "Offline",
+	Days:           "d",
+	Hours:          "h",
+	Minutes:        "m",
+	Year:           "y",
+	YearPlus:       "y+",
+	Month:          "mo",
+	Quarter:        "q",
+	HalfYear:       "6mo",
+	Free:           "Free",
+	FreeOneTime:    "Free/Once",
+	LongTerm:       "Long-term",
+	Expired:        "Expired",
+	LastUpdate:     "Last Update: ",
+	PoweredBy:      "Powered by wait",
 }
 
 var langZH = langPack{
-	Server:          "服务器",
-	Network:         "网络",
-	Online:          "在线",
-	Location:        "位置",
-	Virtualization:  "虚拟化",
-	Load:            "负载",
-	Traffic:         "流量",
-	Speed:           "网速",
-	CPU:             "CPU",
-	Memory:          "内存",
-	Disk:            "磁盘",
-	Price:           "价格",
-	Remaining:       "剩余",
-	Offline:         "离线",
-	DualStack:       "双栈",
-	Day:             "天",
-	Days:            "天",
-	Hour:            "时",
-	Hours:           "时",
-	Minute:          "分",
-	Minutes:         "分",
-	Year:            "年",
-	YearPlus:        "年+",
-	Month:           "月",
-	Quarter:         "季",
-	HalfYear:        "半年",
-	Free:            "免费",
-	FreeOneTime:     "免费/一次性",
-	LongTerm:        "长期",
-	Expired:         "已过期",
-	LastUpdate:      "最后更新：",
-	PoweredBy:       "Powered by wait",
-	PreparingMJPEG:  "Preparing MJPEG Stream",
-	DownloadingFont: "Downloading font %s / %s",
-	SpeedRemaining:  "Speed %s, %ds remaining",
-	FontLoadFailed:  "Failed to load font. Please manually download TTF file",
-	SaveFontTo:      "and save to ./data/font.ttf",
+	Server:         "服务器",
+	Network:        "网络",
+	Online:         "在线",
+	Location:       "位置",
+	Virtualization: "虚拟化",
+	Load:           "负载",
+	Traffic:        "流量",
+	Speed:          "网速",
+	CPU:            "CPU",
+	Memory:         "内存",
+	Disk:           "磁盘",
+	Price:          "价格",
+	Remaining:      "剩余",
+	Offline:        "离线",
+	Days:           "天",
+	Hours:          "时",
+	Minutes:        "分",
+	Year:           "年",
+	YearPlus:       "年+",
+	Month:          "月",
+	Quarter:        "季",
+	HalfYear:       "半年",
+	Free:           "免费",
+	FreeOneTime:    "免费/一次性",
+	LongTerm:       "长期",
+	Expired:        "已过期",
+	LastUpdate:     "最后更新：",
+	PoweredBy:      "Powered by wait",
 }
 
 func getLangPack(lang string) langPack {
@@ -244,13 +227,8 @@ var (
 	fontMutex    sync.RWMutex
 	fontOnce     sync.Once
 
-	// 基础字体（用于下载时显示）
+	// 基础字体（内嵌字体解析失败时的回退渲染，仅 ASCII）
 	basicFace = basicfont.Face7x13
-
-	// 字体下载状态
-	downloadMutex    sync.Mutex
-	downloadProgress *DownloadProgress
-	downloading      bool
 
 	// MJPEG frame cache to avoid redundant rendering for concurrent viewers.
 	// Key: lang:tzOffset:fontReady
@@ -277,255 +255,66 @@ var (
 	cacheKeysMu   sync.RWMutex
 )
 
-type DownloadProgress struct {
-	Total      int64
-	Downloaded int64
-	Speed      float64 // bytes/s
-	StartTime  time.Time
-}
-
-func (p *DownloadProgress) Percentage() float64 {
-	if p.Total == 0 {
-		return 0
-	}
-	return float64(p.Downloaded) / float64(p.Total) * 100
-}
-
-func (p *DownloadProgress) RemainingSeconds() int {
-	if p.Speed <= 0 {
-		return 0
-	}
-	remaining := float64(p.Total-p.Downloaded) / p.Speed
-	return int(remaining)
-}
-
-// initFont 初始化字体（只执行一次）
+// initFont 初始化字体（只执行一次，同步解析内嵌字体）
 func initFont() {
-	fontOnce.Do(func() {
-		loadFont()
-	})
+	fontOnce.Do(loadEmbeddedFont)
 }
 
-// loadFont 加载字体文件
-func loadFont() {
+// loadEmbeddedFont 解析内嵌字体并构建渲染用的 face。只被 fontOnce 调用一次。
+func loadEmbeddedFont() {
 	fontMutex.Lock()
 	defer fontMutex.Unlock()
 
-	// 检查字体文件是否存在
-	if _, err := os.Stat(fontPath); err == nil {
-		if err := loadFontFromFile(); err != nil {
-			fontError = err
-			return
-		}
-		fontReady = true
+	if err := loadFontFromBytes(embeddedFont); err != nil {
+		fontError = err
+		fmt.Printf("[MJPEG] %v\n", err)
 		return
 	}
-
-	// 尝试下载字体
-	go downloadFont()
+	fontReady = true
+	fontError = nil
+	fmt.Printf("[MJPEG] Embedded font loaded successfully\n")
 }
 
-// loadFontFromFile 从文件加载字体
-func loadFontFromFile() error {
-	fontData, err := os.ReadFile(fontPath)
+// loadFontFromBytes 从内存解析 TTF 并构建两种字号的 face（14px 正文 / 24px 标题）。
+// 独立的包级函数是可测试接缝：mjpeg_font_test.go 用畸形字节验证「解析失败 →
+// 明确错误、不 panic、全局字体状态不被污染」。
+//
+// recover 防护（review-2026-10-05）：x/image/sfnt 对部分畸形输入在返回 error 之外
+// 仍存在 panic 路径；这是未认证端点，字体解析绝不能把 panic 漏成进程崩溃。
+// 解析全部成功后才写入包级 face 变量，失败路径不产生半初始化状态。
+func loadFontFromBytes(data []byte) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("panic while parsing embedded font (corrupted build?): %v", r)
+		}
+	}()
+
+	parsedFont, err := opentype.Parse(data)
 	if err != nil {
-		fmt.Printf("[MJPEG] Failed to read font file: %v\n", err)
-		return fmt.Errorf("failed to read font file: %w", err)
+		return fmt.Errorf("failed to parse embedded font: %w", err)
 	}
 
-	parsedFont, err := opentype.Parse(fontData)
-	if err != nil {
-		fmt.Printf("[MJPEG] Failed to parse font file (corrupted?): %v\n", err)
-		return fmt.Errorf("failed to parse font: %w", err)
-	}
-
-	fontFace, err = opentype.NewFace(parsedFont, &opentype.FaceOptions{
+	face, err := opentype.NewFace(parsedFont, &opentype.FaceOptions{
 		Size:    fontSize,
 		DPI:     72,
 		Hinting: font.HintingFull,
 	})
 	if err != nil {
-		fmt.Printf("[MJPEG] Failed to create font face: %v\n", err)
 		return fmt.Errorf("failed to create font face: %w", err)
 	}
 
-	fontFaceBold, err = opentype.NewFace(parsedFont, &opentype.FaceOptions{
+	boldFace, err := opentype.NewFace(parsedFont, &opentype.FaceOptions{
 		Size:    titleFontSize,
 		DPI:     72,
 		Hinting: font.HintingFull,
 	})
 	if err != nil {
-		fmt.Printf("[MJPEG] Failed to create bold font face: %v\n", err)
-		return fmt.Errorf("failed to create bold font face: %w", err)
+		return fmt.Errorf("failed to create title font face: %w", err)
 	}
 
+	fontFace = face
+	fontFaceBold = boldFace
 	return nil
-}
-
-// downloadFont 下载字体文件
-func downloadFont() {
-	downloadMutex.Lock()
-	if downloading {
-		downloadMutex.Unlock()
-		for {
-			time.Sleep(100 * time.Millisecond)
-			downloadMutex.Lock()
-			if !downloading {
-				downloadMutex.Unlock()
-				break
-			}
-			downloadMutex.Unlock()
-		}
-		return
-	}
-	downloading = true
-	downloadProgress = &DownloadProgress{StartTime: time.Now()}
-	downloadMutex.Unlock()
-
-	defer func() {
-		downloadMutex.Lock()
-		downloading = false
-		downloadProgress = nil
-		downloadMutex.Unlock()
-	}()
-
-	// 创建目录
-	if err := os.MkdirAll(filepath.Dir(fontPath), 0755); err != nil {
-		fontMutex.Lock()
-		fontError = fmt.Errorf("failed to create directory: %w", err)
-		fontMutex.Unlock()
-		return
-	}
-
-	// 下载 ZIP
-	httpClient := &http.Client{Timeout: 60 * time.Second}
-	resp, err := httpClient.Get(fontURL)
-	if err != nil {
-		fontMutex.Lock()
-		fontError = fmt.Errorf("failed to download font: %w", err)
-		fontMutex.Unlock()
-		fmt.Printf("[MJPEG] Font download error: %v\n", err)
-		return
-	}
-	defer resp.Body.Close()
-
-	// 检查 HTTP 状态
-	if resp.StatusCode != 200 {
-		fontMutex.Lock()
-		fontError = fmt.Errorf("font download failed with status %d", resp.StatusCode)
-		fontMutex.Unlock()
-		fmt.Printf("[MJPEG] Font download HTTP error: %d\n", resp.StatusCode)
-		return
-	}
-
-	downloadMutex.Lock()
-	downloadProgress.Total = resp.ContentLength
-	downloadMutex.Unlock()
-
-	// 读取并跟踪进度
-	var buf bytes.Buffer
-	lastUpdate := time.Now()
-	lastBytes := int64(0)
-
-	reader := &progressReader{
-		reader: resp.Body,
-		onProgress: func(n int64) {
-			downloadMutex.Lock()
-			defer downloadMutex.Unlock()
-			downloadProgress.Downloaded += n
-
-			// 计算速度（每秒更新一次）
-			now := time.Now()
-			if now.Sub(lastUpdate) >= time.Second {
-				downloadProgress.Speed = float64(downloadProgress.Downloaded-lastBytes) / now.Sub(lastUpdate).Seconds()
-				lastUpdate = now
-				lastBytes = downloadProgress.Downloaded
-			}
-		},
-	}
-
-	if _, err := io.Copy(&buf, reader); err != nil {
-		fontMutex.Lock()
-		fontError = fmt.Errorf("failed to download font data: %w", err)
-		fontMutex.Unlock()
-		return
-	}
-
-	// 解压 ZIP 并提取 TTF
-	zipReader, err := zip.NewReader(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
-	if err != nil {
-		fontMutex.Lock()
-		fontError = fmt.Errorf("failed to open zip: %w", err)
-		fontMutex.Unlock()
-		fmt.Printf("[MJPEG] ZIP parsing error: %v\n", err)
-		return
-	}
-
-	var fontFile *zip.File
-	for _, f := range zipReader.File {
-		if f.Name == fontZipEntry || strings.HasSuffix(f.Name, "MiSans-Normal.ttf") {
-			fontFile = f
-			break
-		}
-	}
-
-	if fontFile == nil {
-		fontMutex.Lock()
-		fontError = fmt.Errorf("font file not found in zip")
-		fontMutex.Unlock()
-		fmt.Printf("[MJPEG] Font file not found in ZIP archive\n")
-		return
-	}
-
-	rc, err := fontFile.Open()
-	if err != nil {
-		fontMutex.Lock()
-		fontError = fmt.Errorf("failed to open font in zip: %w", err)
-		fontMutex.Unlock()
-		return
-	}
-	defer rc.Close()
-
-	fontData, err := io.ReadAll(rc)
-	if err != nil {
-		fontMutex.Lock()
-		fontError = fmt.Errorf("failed to read font from zip: %w", err)
-		fontMutex.Unlock()
-		return
-	}
-
-	// 保存字体文件
-	if err := os.WriteFile(fontPath, fontData, 0644); err != nil {
-		fontMutex.Lock()
-		fontError = fmt.Errorf("failed to save font file: %w", err)
-		fontMutex.Unlock()
-		return
-	}
-
-	// 加载字体
-	fontMutex.Lock()
-	defer fontMutex.Unlock()
-	if err := loadFontFromFile(); err != nil {
-		fontError = err
-		fmt.Printf("[MJPEG] Failed to load font from file: %v\n", err)
-		return
-	}
-	fontReady = true
-	fontError = nil
-	fmt.Printf("[MJPEG] Font loaded successfully\n")
-}
-
-type progressReader struct {
-	reader     io.Reader
-	onProgress func(int64)
-}
-
-func (r *progressReader) Read(p []byte) (int, error) {
-	n, err := r.reader.Read(p)
-	if n > 0 && r.onProgress != nil {
-		r.onProgress(int64(n))
-	}
-	return n, err
 }
 
 // MjpegLiveHandler 处理 MJPEG 流请求
@@ -552,7 +341,7 @@ func MjpegLiveHandler(c *gin.Context) {
 
 	// 每条流都必须有硬性的生命周期上限。
 	//
-	// 光有并发数上限不够：这是未认证端点，一个不读 socket 的客户端会让 sendFrame
+	// 光有并发数上限不够：这是未认证端点，一个不读 socket 的客户端会让帧写入
 	// 阻塞在 ResponseWriter 上，占着的名额永远不释放 —— 16 个 slow-loris 连接就能
 	// 让所有人永久拿到 503。写超时负责单帧不卡死，最大时长负责名额一定会回收。
 	// review-2026-07-26 复审
@@ -592,9 +381,9 @@ func MjpegLiveHandler(c *gin.Context) {
 
 // writeFrameWithDeadline 写一帧，写失败即结束这条流（返回 false），从而释放并发名额。
 //
-// 帧内容**先备好再设截止时间**。原实现在 sendFrame 之前就开始计时，而 sendFrame 里
-// 包含渲染以及等待共享渲染锁 —— 于是这个"写超时"实际计的是"渲染 + 排队 + 写"，
-// 一次慢渲染就能把一个连接正常的观看者判死。review-2026-07-27 low
+// 帧内容**先备好再设截止时间**。原实现在写出之前就开始计时，而渲染包含等待共享
+// 渲染锁 —— 于是这个"写超时"实际计的是"渲染 + 排队 + 写"，一次慢渲染就能把一个
+// 连接正常的观看者判死。review-2026-07-27 low
 func writeFrameWithDeadline(rc *http.ResponseController, w http.ResponseWriter, ctx context.Context, lang string, tzOffset *int) bool {
 	data, ok := renderFrameBytes(ctx, lang, tzOffset)
 	if !ok {
@@ -608,13 +397,6 @@ func writeFrameWithDeadline(rc *http.ResponseController, w http.ResponseWriter, 
 		return false
 	}
 	return ctx.Err() == nil
-}
-
-// sendFrame 渲染并直接写出一帧（供不需要写超时控制的调用方使用）。
-func sendFrame(w http.ResponseWriter, ctx context.Context, lang string, tzOffset *int) {
-	if data, ok := renderFrameBytes(ctx, lang, tzOffset); ok {
-		writeMJPEGFrame(w, data)
-	}
 }
 
 // renderFrameBytes 返回可以直接写出的一帧 JPEG。
@@ -741,73 +523,16 @@ func renderFrame(ctx context.Context, lang string, tzOffset *int) *image.RGBA {
 	ferr := fontError
 	fontMutex.RUnlock()
 
-	// 检查是否正在下载。
-	//
-	// 这里必须在锁内拷贝**值**而不是指针：downloadFont 的进度回调会持续修改
-	// Total/Downloaded/Speed，而 renderDownloadProgress 在锁外读这些字段 ——
-	// 只拷指针等于把并发读写原样带出临界区（-race 可复现，条件是 ./data/font.ttf
-	// 不存在因而真的走下载分支）。review-2026-07-26 复审
-	downloadMutex.Lock()
-	isDownloading := downloading
-	var progress *DownloadProgress
-	if downloadProgress != nil {
-		snapshot := *downloadProgress
-		progress = &snapshot
-	}
-	downloadMutex.Unlock()
-
 	if !ready {
-		if isDownloading && progress != nil {
-			return renderDownloadProgress(progress)
-		}
-		// 如果下载失败且不在下载中，尝试使用基础字体渲染
-		if ferr != nil {
-			return renderStatusTableWithBasicFont(ctx, lang, tzOffset, ferr)
-		}
-		return renderError(ferr)
+		// 内嵌字体解析失败的回退路径（见 embeddedFont 处的方案说明）：
+		// 用 basicfont 渲染完整状态表，端点保持可用。
+		return renderStatusTableWithBasicFont(ctx, lang, tzOffset, ferr)
 	}
 
 	return renderStatusTable(ctx, lang, tzOffset, ferr)
 }
 
-// renderDownloadProgress 渲染下载进度（使用基础字体）
-func renderDownloadProgress(p *DownloadProgress) *image.RGBA {
-	width := 600
-	height := 200
-	img := image.NewRGBA(image.Rect(0, 0, width, height))
-
-	// 白色背景
-	fillRect(img, 0, 0, width, height, color.White)
-
-	// 使用基础字体渲染
-	y := 60
-	drawCenteredStringBasic(img, "Preparing MJPEG Stream", width/2, y, color.Black)
-
-	y += 40
-	downloaded := formatBytes(p.Downloaded)
-	total := formatBytes(p.Total)
-	drawCenteredStringBasic(img, fmt.Sprintf("Downloading font %s / %s", downloaded, total), width/2, y, color.Gray{128})
-
-	y += 30
-	speed := formatBytes(int64(p.Speed)) + "/s"
-	remaining := p.RemainingSeconds()
-	drawCenteredStringBasic(img, fmt.Sprintf("Speed %s, %ds remaining", speed, remaining), width/2, y, color.Gray{128})
-
-	// 进度条
-	barW := 400
-	barH := 20
-	barX := (width - barW) / 2
-	barY := y + 20
-	drawRect(img, barX, barY, barW, barH, color.Gray{200})
-	fillW := int(float64(barW) * p.Percentage() / 100)
-	if fillW > 0 {
-		fillRect(img, barX, barY, fillW, barH, color.RGBA{66, 133, 244, 255})
-	}
-
-	return img
-}
-
-// renderError 渲染错误信息（使用基础字体）
+// renderError 渲染节点数据获取失败时的错误信息（使用基础字体）
 func renderError(err error) *image.RGBA {
 	width := 800
 	height := 250
@@ -829,7 +554,7 @@ func renderError(err error) *image.RGBA {
 		}
 		drawCenteredStringBasic(img, errMsg, width/2, y, color.RGBA{150, 0, 0, 255})
 		y += 35
-		drawCenteredStringBasic(img, "Please check ./data/font.ttf or server logs", width/2, y, color.Gray{100})
+		drawCenteredStringBasic(img, "Please check server logs", width/2, y, color.Gray{100})
 	}
 
 	return img
@@ -838,9 +563,6 @@ func renderError(err error) *image.RGBA {
 // NodeInfo 节点信息结构
 type NodeInfo struct {
 	UUID           string
-	Name           string
-	IPv4           string
-	IPv6           string
 	Region         string
 	Virtualization string
 	Price          float64
@@ -891,7 +613,7 @@ func renderStatusTable(ctx context.Context, lang string, tzOffset *int, fontErr 
 		if visibleNodes[i].Weight != visibleNodes[j].Weight {
 			return visibleNodes[i].Weight < visibleNodes[j].Weight
 		}
-		return visibleNodes[i].Name < visibleNodes[j].Name
+		return visibleNodes[i].UUID < visibleNodes[j].UUID
 	})
 
 	// 计算图像高度
@@ -942,12 +664,13 @@ func renderStatusTable(ctx context.Context, lang string, tzOffset *int, fontErr 
 		textY := y + rowHeight/2 + fontSize/3
 
 		// 服务器名
-		drawString(img, truncateString(node.Name, 14), x, textY, color.Black, normalFace)
+		// 公开 DTO 不再携带 name，节点名兜底为 uuid 短形式（review-2026-10-05）。
+		drawString(img, truncateString(nodeDisplayName(node.UUID), 14), x, textY, color.Black, normalFace)
 		x += colWidths[0]
 
 		// 网络
-		network := getNetworkTypeL(node.IPv4, node.IPv6, lp)
-		drawString(img, network, x, textY, color.Black, normalFace)
+		// 公开 DTO 不再携带 IP，网络类型无法判定，画中性占位（review-2026-10-05）。
+		drawString(img, "-", x, textY, color.Black, normalFace)
 		x += colWidths[1]
 
 		// 在线时间
@@ -1038,7 +761,9 @@ func renderStatusTable(ctx context.Context, lang string, tzOffset *int, fontErr 
 	return img
 }
 
-// renderStatusTableWithBasicFont 使用基础字体渲染状态表格（当自定义字体下载失败时）
+// renderStatusTableWithBasicFont 使用基础字体渲染状态表格。
+// 这是内嵌字体解析失败时的回退路径（仅 ASCII；见 embeddedFont 处的方案说明）。
+// 布局与字段与 renderStatusTable 一致，仅在页脚追加字体警告。
 func renderStatusTableWithBasicFont(ctx context.Context, lang string, tzOffset *int, fontErr error) *image.RGBA {
 	lp := getLangPack("en") // 基础字体只支持英文
 
@@ -1059,7 +784,7 @@ func renderStatusTableWithBasicFont(ctx context.Context, lang string, tzOffset *
 		if visibleNodes[i].Weight != visibleNodes[j].Weight {
 			return visibleNodes[i].Weight < visibleNodes[j].Weight
 		}
-		return visibleNodes[i].Name < visibleNodes[j].Name
+		return visibleNodes[i].UUID < visibleNodes[j].UUID
 	})
 
 	// 计算图像高度
@@ -1106,12 +831,13 @@ func renderStatusTableWithBasicFont(ctx context.Context, lang string, tzOffset *
 		textY := y + rowHeight/2 + fontSize/3
 
 		// 服务器名
-		drawStringBasic(img, truncateString(node.Name, 14), x, textY, color.Black)
+		// 公开 DTO 不再携带 name，节点名兜底为 uuid 短形式（review-2026-10-05）。
+		drawStringBasic(img, truncateString(nodeDisplayName(node.UUID), 14), x, textY, color.Black)
 		x += colWidths[0]
 
 		// 网络
-		network := getNetworkTypeL(node.IPv4, node.IPv6, lp)
-		drawStringBasic(img, network, x, textY, color.Black)
+		// 公开 DTO 不再携带 IP，网络类型无法判定，画中性占位（review-2026-10-05）。
+		drawStringBasic(img, "-", x, textY, color.Black)
 		x += colWidths[1]
 
 		// 在线时间
@@ -1195,12 +921,21 @@ func renderStatusTableWithBasicFont(ctx context.Context, lang string, tzOffset *
 
 	// 显示字体加载失败警告
 	y += 20
-	drawCenteredStringBasic(img, "Warning: Failed to load custom font. Save TTF to ./data/font.ttf", imageWidth/2, y+footerFontSize, color.RGBA{200, 100, 0, 255})
+	drawCenteredStringBasic(img, "Warning: font unavailable, rendering with built-in ASCII font", imageWidth/2, y+footerFontSize, color.RGBA{200, 100, 0, 255})
 
 	return img
 }
 
-// fetchNodeData 获取节点数据
+// fetchNodeData 获取节点数据（guest 权限，走 jsonRpc 同进程直调）。
+//
+// OnInternalRequest 最终由 utils/rpc/invoke.go 的 CallWithContext 在进程内直接执行
+// 已注册 handler，不经 JSON 序列化，Result 的 Go 类型由 handler 返回值固定：
+//   - common:getNodes (guest)     → map[string]publicnode.Node（白名单 DTO）
+//   - common:getNodesLatestStatus → map[string]jsonRpc.RecordLike
+//
+// 旧实现里面向 map[string]interface{} 与 reflect 的兼容分支是 DTO 化之前残留的
+// 死路径（同进程直调永远拿不到 JSON 反序列化的结果），已删除（review-2026-10-05）。
+// 若未来 handler 返回类型变化，类型断言会安全地得到空集合（渲染空表），不会 panic。
 func fetchNodeData(ctx context.Context) ([]NodeInfo, map[string]NodeStatus, error) {
 	nodes := make([]NodeInfo, 0)
 	statuses := make(map[string]NodeStatus)
@@ -1212,31 +947,23 @@ func fetchNodeData(ctx context.Context) ([]NodeInfo, map[string]NodeStatus, erro
 		return nodes, statuses, fmt.Errorf("%v", nodesResp.Error.Message)
 	}
 	if nodesResp != nil && nodesResp.Result != nil {
-		if nodesMap, ok := nodesResp.Result.(map[string]interface{}); ok {
-			for _, v := range nodesMap {
-				if nodeData, ok := v.(map[string]interface{}); ok {
-					node := parseNodeInfo(nodeData)
-					nodes = append(nodes, node)
-				}
-			}
-		} else if nodesMap, ok := nodesResp.Result.(map[string]models.Client); ok {
-			for _, client := range nodesMap {
+		// guest 路径固定返回 map[string]publicnode.Node（白名单 DTO，
+		// 无 name/ipv4/ipv6，review-2026-10-05）。
+		if nodesMap, ok := nodesResp.Result.(map[string]publicnode.Node); ok {
+			for _, n := range nodesMap {
 				nodes = append(nodes, NodeInfo{
-					UUID:           client.UUID,
-					Name:           client.Name,
-					IPv4:           client.IPv4,
-					IPv6:           client.IPv6,
-					Region:         client.Region,
-					Virtualization: client.Virtualization,
-					Price:          client.Price,
-					BillingCycle:   client.BillingCycle,
-					Currency:       client.Currency,
-					ExpiredAt:      client.ExpiredAt.ToTime(),
-					AutoRenewal:    client.AutoRenewal,
-					Hidden:         client.Hidden,
-					Weight:         client.Weight,
-					MemTotal:       client.MemTotal,
-					DiskTotal:      client.DiskTotal,
+					UUID:           n.UUID,
+					Region:         n.Region,
+					Virtualization: n.Virtualization,
+					Price:          n.Price,
+					BillingCycle:   n.BillingCycle,
+					Currency:       n.Currency,
+					ExpiredAt:      n.ExpiredAt.ToTime(),
+					AutoRenewal:    n.AutoRenewal,
+					Hidden:         n.Hidden,
+					Weight:         n.Weight,
+					MemTotal:       n.MemTotal,
+					DiskTotal:      n.DiskTotal,
 				})
 			}
 		}
@@ -1249,161 +976,26 @@ func fetchNodeData(ctx context.Context) ([]NodeInfo, map[string]NodeStatus, erro
 		return nodes, statuses, fmt.Errorf("%v", statusResp.Error.Message)
 	}
 	if statusResp != nil && statusResp.Result != nil {
-		parseErr := func() (err error) {
-			defer func() {
-				if r := recover(); r != nil {
-					err = fmt.Errorf("panic in status parsing: %v", r)
-				}
-			}()
-
-			statusMap := statusResp.Result
-			if m, ok := statusMap.(map[string]interface{}); ok {
-				for uuid, v := range m {
-					if statusData, ok := v.(map[string]interface{}); ok {
-						statuses[uuid] = parseNodeStatus(statusData)
-					}
-				}
-			} else {
-				// 用反射处理其他 map 类型
-				resultVal := reflect.ValueOf(statusMap)
-				if resultVal.Kind() == reflect.Map {
-					for _, key := range resultVal.MapKeys() {
-						uuid := fmt.Sprint(key.Interface())
-						value := resultVal.MapIndex(key)
-
-						// 将值转换为 map[string]interface{}
-						statusData := make(map[string]interface{})
-						if value.Kind() == reflect.Struct {
-							// 如果是结构体，使用反射获取字段
-							valueType := value.Type()
-							for i := 0; i < value.NumField(); i++ {
-								field := valueType.Field(i)
-								fieldVal := value.Field(i)
-								jsonTag := field.Tag.Get("json")
-								if jsonTag == "" {
-									jsonTag = strings.ToLower(field.Name)
-								}
-								// 移除 json tag 中的选项（如 ,omitempty）
-								jsonTag = strings.Split(jsonTag, ",")[0]
-
-								// 处理类型转换
-								switch v := fieldVal.Interface().(type) {
-								case float32:
-									statusData[jsonTag] = float64(v)
-								case float64:
-									statusData[jsonTag] = v
-								default:
-									statusData[jsonTag] = v
-								}
-							}
-							statuses[uuid] = parseNodeStatus(statusData)
-						} else if valueMap, ok := value.Interface().(map[string]interface{}); ok {
-							statuses[uuid] = parseNodeStatus(valueMap)
-						}
-					}
+		if statusMap, ok := statusResp.Result.(map[string]jsonRpc.RecordLike); ok {
+			for uuid, rl := range statusMap {
+				statuses[uuid] = NodeStatus{
+					Online:       rl.Online,
+					Uptime:       rl.Uptime,
+					Load:         rl.Load,
+					CPU:          rl.Cpu,
+					Ram:          rl.Ram,
+					RamTotal:     rl.RamTotal,
+					Disk:         rl.Disk,
+					DiskTotal:    rl.DiskTotal,
+					NetTotalUp:   rl.NetTotalUp,
+					NetTotalDown: rl.NetTotalDown,
+					NetIn:        rl.NetIn,
+					NetOut:       rl.NetOut,
 				}
 			}
-			return nil
-		}()
-		if parseErr != nil {
-			return nodes, statuses, parseErr
 		}
 	}
 	return nodes, statuses, nil
-}
-
-func parseNodeInfo(data map[string]interface{}) NodeInfo {
-	node := NodeInfo{}
-	if v, ok := data["uuid"].(string); ok {
-		node.UUID = v
-	}
-	if v, ok := data["name"].(string); ok {
-		node.Name = v
-	}
-	if v, ok := data["ipv4"].(string); ok {
-		node.IPv4 = v
-	}
-	if v, ok := data["ipv6"].(string); ok {
-		node.IPv6 = v
-	}
-	if v, ok := data["region"].(string); ok {
-		node.Region = v
-	}
-	if v, ok := data["virtualization"].(string); ok {
-		node.Virtualization = v
-	}
-	if v, ok := data["price"].(float64); ok {
-		node.Price = v
-	}
-	if v, ok := data["billing_cycle"].(float64); ok {
-		node.BillingCycle = int(v)
-	}
-	if v, ok := data["currency"].(string); ok {
-		node.Currency = v
-	}
-	if v, ok := data["auto_renewal"].(bool); ok {
-		node.AutoRenewal = v
-	}
-	if v, ok := data["hidden"].(bool); ok {
-		node.Hidden = v
-	}
-	if v, ok := data["weight"].(float64); ok {
-		node.Weight = int(v)
-	}
-	if v, ok := data["mem_total"].(float64); ok {
-		node.MemTotal = int64(v)
-	}
-	if v, ok := data["disk_total"].(float64); ok {
-		node.DiskTotal = int64(v)
-	}
-	// 解析 expired_at
-	if v, ok := data["expired_at"].(string); ok {
-		if t, err := time.Parse(time.RFC3339, v); err == nil {
-			node.ExpiredAt = t
-		}
-	}
-	return node
-}
-
-func parseNodeStatus(data map[string]interface{}) NodeStatus {
-	status := NodeStatus{}
-	if v, ok := data["online"].(bool); ok {
-		status.Online = v
-	}
-	if v, ok := data["uptime"].(int64); ok {
-		status.Uptime = int64(v)
-	}
-	if v, ok := data["load"].(float64); ok {
-		status.Load = float32(v)
-	}
-	if v, ok := data["cpu"].(float64); ok {
-		status.CPU = float32(v)
-	}
-	if v, ok := data["ram"].(int64); ok {
-		status.Ram = int64(v)
-	}
-	if v, ok := data["ram_total"].(int64); ok {
-		status.RamTotal = int64(v)
-	}
-	if v, ok := data["disk"].(int64); ok {
-		status.Disk = int64(v)
-	}
-	if v, ok := data["disk_total"].(int64); ok {
-		status.DiskTotal = int64(v)
-	}
-	if v, ok := data["net_total_up"].(int64); ok {
-		status.NetTotalUp = int64(v)
-	}
-	if v, ok := data["net_total_down"].(int64); ok {
-		status.NetTotalDown = int64(v)
-	}
-	if v, ok := data["net_in"].(int64); ok {
-		status.NetIn = int64(v)
-	}
-	if v, ok := data["net_out"].(int64); ok {
-		status.NetOut = int64(v)
-	}
-	return status
 }
 
 // 绘图辅助函数
@@ -1413,17 +1005,6 @@ func fillRect(img *image.RGBA, x, y, w, h int, c color.Color) {
 		for dx := 0; dx < w; dx++ {
 			img.Set(x+dx, y+dy, c)
 		}
-	}
-}
-
-func drawRect(img *image.RGBA, x, y, w, h int, c color.Color) {
-	for dx := 0; dx < w; dx++ {
-		img.Set(x+dx, y, c)
-		img.Set(x+dx, y+h-1, c)
-	}
-	for dy := 0; dy < h; dy++ {
-		img.Set(x, y+dy, c)
-		img.Set(x+w-1, y+dy, c)
 	}
 }
 
@@ -1656,18 +1237,14 @@ func formatRemainingL(expiredAt time.Time, autoRenewal bool, lp langPack) string
 	return fmt.Sprintf("%d%s", days, lp.Days)
 }
 
-func getNetworkTypeL(ipv4, ipv6 string, lp langPack) string {
-	hasV4 := ipv4 != ""
-	hasV6 := ipv6 != ""
-
-	if hasV4 && hasV6 {
-		return lp.DualStack
-	} else if hasV4 {
-		return "IPv4"
-	} else if hasV6 {
-		return "IPv6"
+// nodeDisplayName 返回公开图里可展示的节点标识：公开 DTO 不再携带 name，
+// 用 uuid 前 8 位短形式兜底，与前端 HomeNodeCard/HomeNodeTable 的兜底语义一致
+// （review-2026-10-05）。
+func nodeDisplayName(uuid string) string {
+	if len(uuid) > 8 {
+		return uuid[:8]
 	}
-	return "-"
+	return uuid
 }
 
 // formatTimeWithOffset 根据时区偏移格式化时间

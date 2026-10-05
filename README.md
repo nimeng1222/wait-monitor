@@ -21,7 +21,6 @@ wait-monitor 是一个轻量级、自托管的服务器监控系统，由服务�
 ### 功能特性
 
 - **实时监控**：CPU、内存、磁盘、网络流量、在线状态，服务端主动推送，秒级刷新
-- **远程终端**：浏览器直连节点终端，支持断线重连与剪贴板
 - **告警通知**：离线、负载、到期续费提醒，可配置通知渠道
 - **账单管理**：节点价格、计费周期、剩余价值与续费提醒
 - **Ping 拨测**：ICMP / TCP / HTTP 任务与网络质量图表
@@ -114,7 +113,6 @@ wait-monitor is a lightweight, self-hosted server monitoring system composed of 
 ### Features
 
 - **Real-time monitoring** — CPU, memory, disk, network traffic and online status, pushed by the server with sub-second refresh
-- **Remote terminal** — browser-based terminal to your nodes, with reconnection and clipboard support
 - **Alerting** — offline, load and renewal-due notifications with configurable channels
 - **Billing** — node pricing, billing cycles, remaining value and renewal reminders
 - **Ping probes** — ICMP / TCP / HTTP tasks with network-quality charts
