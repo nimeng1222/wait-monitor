@@ -2,13 +2,34 @@ package client
 
 import (
 	"crypto/subtle"
+	"net/http"
+	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 	"github.com/wait/wait/api"
 	"github.com/wait/wait/config"
+	"github.com/wait/wait/database/auditlog"
 	"github.com/wait/wait/database/clients"
 	"github.com/wait/wait/utils"
 )
+
+const maxAutoDiscoveryNameLen = 64
+
+func validateAutoDiscoveryName(raw string) (string, bool) {
+	// review-2026-11-30 N19: reject control characters and bound length <= 64.
+	for _, r := range raw {
+		if unicode.IsControl(r) {
+			return "", false
+		}
+	}
+	trimmed := strings.TrimSpace(raw)
+	if utf8.RuneCountInString(trimmed) > maxAutoDiscoveryNameLen || len(trimmed) > 95 {
+		return "", false
+	}
+	return trimmed, true
+}
 
 func RegisterClient(c *gin.Context) {
 	auth := c.GetHeader("Authorization")
@@ -29,7 +50,11 @@ func RegisterClient(c *gin.Context) {
 		api.RespondError(c, 403, "Invalid AutoDiscovery Key")
 		return
 	}
-	name := c.Query("name")
+	name, valid := validateAutoDiscoveryName(c.Query("name"))
+	if !valid {
+		api.RespondError(c, http.StatusBadRequest, "Invalid client name")
+		return
+	}
 	if name == "" {
 		name = utils.GenerateRandomString(8)
 	}
@@ -39,5 +64,7 @@ func RegisterClient(c *gin.Context) {
 		api.RespondErrorInternal(c, 500, "Failed to create client", err)
 		return
 	}
+	// review-2026-11-30 N19: record audit entry for auto-registered clients.
+	auditlog.Log(c.ClientIP(), uuid, "auto-register client:"+name, "info")
 	api.RespondSuccess(c, gin.H{"uuid": uuid, "token": token})
 }

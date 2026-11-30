@@ -13,9 +13,16 @@ import (
 	"github.com/wait/wait/utils"
 	"github.com/wait/wait/utils/oauth"
 	"github.com/wait/wait/utils/oauth/factory"
+	"gorm.io/gorm"
 )
 
 func BindingExternalAccount(c *gin.Context) {
+	// review-2026-11-30 P2-7: QQ aggregation login omits state in callbacks, making
+	// account-binding CSRF impossible to prevent at the protocol layer.
+	if oauth.CurrentProvider() != nil && oauth.CurrentProvider().GetName() == "qq" {
+		api.RespondError(c, http.StatusForbidden, "External account binding is not supported for QQ OAuth")
+		return
+	}
 	session, _ := c.Cookie("session_token")
 	user, err := accounts.GetUserBySession(session)
 	if err != nil {
@@ -69,6 +76,9 @@ func GetOidcProvider(c *gin.Context) {
 			api.RespondErrorInternal(c, 404, "Provider not found", err)
 			return
 		}
+		// IdP 凭据不回显到浏览器：敏感字段以 __masked__ 返回，
+		// 保存时由 SetOidcProvider 合并回旧值。review-2026-10-25 N06
+		config.Addition = database.MaskOidcAddition(config.Addition)
 		api.RespondSuccess(c, config)
 		return
 	}
@@ -96,6 +106,21 @@ func SetOidcProvider(c *gin.Context) {
 		api.RespondError(c, 404, "Provider not found: "+oidcConfig.Name)
 		return
 	}
+
+	// GET 返回的是掩码后的配置；这里把 __masked__ 占位与库中旧值合并，
+	// 避免"打开设置页→不改凭据直接保存"把 client_secret 清空。
+	// review-2026-10-25 N06 / review-2026-11-30 P1-7: fail closed on decrypt/DB errors
+	// so existing credentials cannot be overwritten, and still strip "__masked__"
+	// when creating a brand-new provider row.
+	existingAddition := "{}"
+	existing, err := database.GetOidcConfigByName(oidcConfig.Name)
+	if err == nil {
+		existingAddition = existing.Addition
+	} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+		api.RespondErrorInternal(c, http.StatusInternalServerError, "Failed to load existing OIDC provider configuration", err)
+		return
+	}
+	oidcConfig.Addition = database.MergeMaskedOidcAddition(oidcConfig.Addition, existingAddition)
 
 	if err := database.SaveOidcConfig(&oidcConfig); err != nil {
 		api.RespondErrorInternal(c, 500, "Failed to save OIDC provider configuration", err)

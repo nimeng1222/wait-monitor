@@ -4,7 +4,11 @@ import (
 	"crypto/subtle"
 	"fmt"
 	"net/http"
+	"os"
 	"slices"
+	"strings"
+	"sync"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/wait/wait/api"
@@ -15,15 +19,78 @@ import (
 	"github.com/wait/wait/utils/oauth"
 )
 
+const initialAdminCredentialsPath = "./data/initial-admin-credentials.json"
+
+type bindingStateLink struct {
+	oauthState string
+	expiresAt  time.Time
+}
+
+var (
+	bindingStateMu    sync.Mutex
+	bindingStateLinks = map[string]bindingStateLink{}
+)
+
+const bindingStateTTL = 10 * time.Minute
+
+func linkBindingTokenToOAuthState(bindingToken, oauthState string) {
+	if bindingToken == "" || oauthState == "" {
+		return
+	}
+	now := time.Now()
+	bindingStateMu.Lock()
+	defer bindingStateMu.Unlock()
+	for k, v := range bindingStateLinks {
+		if now.After(v.expiresAt) {
+			delete(bindingStateLinks, k)
+		}
+	}
+	bindingStateLinks[bindingToken] = bindingStateLink{
+		oauthState: oauthState,
+		expiresAt:  now.Add(bindingStateTTL),
+	}
+}
+
+func consumeAndVerifyBindingState(bindingToken, oauthState string) bool {
+	if bindingToken == "" || oauthState == "" {
+		return false
+	}
+	now := time.Now()
+	bindingStateMu.Lock()
+	defer bindingStateMu.Unlock()
+	for k, v := range bindingStateLinks {
+		if now.After(v.expiresAt) {
+			delete(bindingStateLinks, k)
+		}
+	}
+	link, ok := bindingStateLinks[bindingToken]
+	delete(bindingStateLinks, bindingToken)
+	if !ok || now.After(link.expiresAt) {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(link.oauthState), []byte(oauthState)) == 1
+}
+
 // /api/oauth
 func OAuth(c *gin.Context) {
-	OAuthEnabled, _ := config.GetAs[bool](config.OAuthEnabledKey, false)
+	// review-2026-11-30 P1-5: fail closed on config read errors.
+	OAuthEnabled, err := config.GetAs[bool](config.OAuthEnabledKey, false)
+	if err != nil {
+		api.RespondErrorInternal(c, http.StatusInternalServerError, "Failed to read OAuth configuration", err)
+		return
+	}
 	if !OAuthEnabled {
 		api.RespondError(c, http.StatusForbidden, "OAuth is not enabled")
 		return
 	}
 
 	authURL, state := oauth.CurrentProvider().GetAuthorizationURL(utils.GetCallbackURL(c))
+
+	// review-2026-11-30 P2-7: bind any active external-account binding token to the
+	// exact oauth_state issued here so another flow's callback cannot hijack binding.
+	if bindingToken, err := c.Cookie("binding_external_account"); err == nil && bindingToken != "" {
+		linkBindingTokenToOAuthState(bindingToken, state)
+	}
 
 	utils.SetCookieSameSite(c, "oauth_state", state, 3600, "/", "", true, http.SameSiteLaxMode)
 
@@ -32,6 +99,16 @@ func OAuth(c *gin.Context) {
 
 // /api/oauth_callback
 func OAuthCallback(c *gin.Context) {
+	// review-2026-11-30 P1-5: fail-closed check on OAuthEnabledKey before touching state or provider.
+	oauthEnabled, err := config.GetAs[bool](config.OAuthEnabledKey, false)
+	if err != nil {
+		api.RespondErrorInternal(c, http.StatusInternalServerError, "Failed to read OAuth configuration", err)
+		return
+	}
+	if !oauthEnabled {
+		api.RespondError(c, http.StatusForbidden, "OAuth is not enabled")
+		return
+	}
 
 	// 验证state防止CSRF攻击
 	state, _ := c.Cookie("oauth_state")
@@ -59,6 +136,24 @@ func OAuthCallback(c *gin.Context) {
 		}
 	}
 
+	// Read and clear binding cookie before provider callback so failures never leave
+	// a lingering binding token behind. review-2026-11-30 P2-7
+	bindingToken, _ := c.Cookie("binding_external_account")
+	if bindingToken != "" {
+		utils.SetCookieSameSite(c, "binding_external_account", "", -1, "/", "", true, http.SameSiteStrictMode)
+		if providerName == "qq" {
+			_ = accounts.ConsumePendingBinding(bindingToken)
+			consumeAndVerifyBindingState(bindingToken, state)
+			api.RespondError(c, http.StatusForbidden, "External account binding is not supported for QQ OAuth")
+			return
+		}
+		if !consumeAndVerifyBindingState(bindingToken, state) {
+			_ = accounts.ConsumePendingBinding(bindingToken)
+			api.RespondError(c, http.StatusBadRequest, "Invalid OAuth binding state")
+			return
+		}
+	}
+
 	queries := make(map[string]string)
 	for key, values := range c.Request.URL.Query() {
 		if len(values) > 0 {
@@ -67,18 +162,29 @@ func OAuthCallback(c *gin.Context) {
 	}
 	oidcUser, err := oauth.CurrentProvider().OnCallback(c, state, queries, utils.GetCallbackURL(c))
 	if err != nil {
+		if bindingToken != "" {
+			_ = accounts.ConsumePendingBinding(bindingToken)
+		}
 		api.RespondErrorInternal(c, http.StatusInternalServerError, "Failed to get user info", err)
 		return
 	}
 
+	// review-2026-11-30 P1-5: defensively reject empty/whitespace provider user IDs.
+	trimmedUserID := strings.TrimSpace(oidcUser.UserId)
+	if trimmedUserID == "" {
+		if bindingToken != "" {
+			_ = accounts.ConsumePendingBinding(bindingToken)
+		}
+		api.RespondError(c, http.StatusBadRequest, "Invalid user info from OAuth provider")
+		return
+	}
+
 	// ID作为SSO ID
-	sso_id := fmt.Sprintf("%s_%s", oauth.CurrentProvider().GetName(), oidcUser.UserId)
+	sso_id := fmt.Sprintf("%s_%s", providerName, trimmedUserID)
 
 	// 如果cookie中有binding_external_account，说明是绑定外部账号
 	// 否则是登录
 	// Cookie 存的是服务端引用 token，需取出对应 user.UUID（review-2026-07-21 N7）
-	bindingToken, _ := c.Cookie("binding_external_account")
-	utils.SetCookieSameSite(c, "binding_external_account", "", -1, "/", "", true, http.SameSiteStrictMode)
 	uuid := accounts.ConsumePendingBinding(bindingToken)
 	if uuid != "" {
 		// 绑定外部账号
@@ -141,6 +247,8 @@ func OAuthCallback(c *gin.Context) {
 		api.RespondError(c, http.StatusInternalServerError, "failed to initialize csrf token")
 		return
 	}
+	// review-2026-11-30 P2-7: remove plaintext bootstrap credentials after successful OAuth login.
+	_ = os.Remove(initialAdminCredentialsPath)
 	auditlog.Log(c.ClientIP(), user.UUID, "logged in (OAuth)", "login")
 	c.Redirect(302, "/admin")
 }

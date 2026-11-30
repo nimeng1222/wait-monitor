@@ -26,8 +26,9 @@ type tokenCacheEntry struct {
 }
 
 var (
-	tokenCacheMu sync.RWMutex
-	tokenCache   = make(map[string]tokenCacheEntry)
+	tokenCacheMu         sync.RWMutex
+	tokenCache           = make(map[string]tokenCacheEntry)
+	tokenCacheGeneration uint64
 )
 
 func getCachedClientUUIDByToken(token string) (string, bool) {
@@ -48,9 +49,14 @@ func getCachedClientUUIDByToken(token string) (string, bool) {
 	return entry.clientUUID, true
 }
 
-func setCachedClientUUIDByToken(token, clientUUID string) {
+func setCachedClientUUIDByToken(token, clientUUID string, generation uint64) bool {
 	tokenCacheMu.Lock()
 	defer tokenCacheMu.Unlock()
+	// A lookup begun before revocation cannot repopulate the positive cache
+	// afterwards, including HTTP-only Agent requests. review-2026-10-24 S02
+	if generation != tokenCacheGeneration {
+		return false
+	}
 	// 容量保护：超过上限时先清过期条目（audit-P1）。
 	if len(tokenCache) >= tokenCacheMaxEntries {
 		now := time.Now()
@@ -71,6 +77,7 @@ func setCachedClientUUIDByToken(token, clientUUID string) {
 		clientUUID: clientUUID,
 		expiresAt:  time.Now().Add(clientTokenCacheTTL),
 	}
+	return true
 }
 
 func invalidateTokenCache(token string) {
@@ -78,6 +85,7 @@ func invalidateTokenCache(token string) {
 		return
 	}
 	tokenCacheMu.Lock()
+	tokenCacheGeneration++
 	delete(tokenCache, token)
 	tokenCacheMu.Unlock()
 }
@@ -87,6 +95,7 @@ func invalidateTokenCacheByClientUUID(clientUUID string) {
 		return
 	}
 	tokenCacheMu.Lock()
+	tokenCacheGeneration++
 	for token, entry := range tokenCache {
 		if entry.clientUUID == clientUUID {
 			delete(tokenCache, token)
@@ -121,6 +130,9 @@ func GetClientUUIDByToken(token string) (clientUUID string, err error) {
 	if cachedUUID, ok := getCachedClientUUIDByToken(token); ok {
 		return cachedUUID, nil
 	}
+	tokenCacheMu.RLock()
+	generation := tokenCacheGeneration
+	tokenCacheMu.RUnlock()
 
 	db := dbcore.GetDBInstance()
 	// 先惰性迁移存量明文 token 为哈希（幂等），再用候选值查询（audit-M1）。
@@ -129,7 +141,22 @@ func GetClientUUIDByToken(token string) (clientUUID string, err error) {
 	for _, candidate := range candidates {
 		err = db.Where("token = ?", candidate).First(&client).Error
 		if err == nil {
-			setCachedClientUUIDByToken(token, client.UUID)
+			if !setCachedClientUUIDByToken(token, client.UUID, generation) {
+				// 世代失配：查询期间发生过撤销。撤销可能是本 token，也可能是
+				// 其它节点的轮换 —— 全局世代会把两者混在一起，不能一律按
+				// not-found 处理（否则无关节点在他人轮换窗口内随机 401，
+				// review-2026-10-25 N04）。用一次直读复核本 token 当前是否
+				// 仍有效：仍有效则跳过缓存返回；已失效则维持 S02 语义拒绝。
+				var recheck models.Client
+				recheckErr := db.Where("token = ?", candidate).First(&recheck).Error
+				if recheckErr != nil {
+					if errors.Is(recheckErr, gorm.ErrRecordNotFound) {
+						return "", gorm.ErrRecordNotFound
+					}
+					return "", recheckErr
+				}
+				return recheck.UUID, nil
+			}
 			return client.UUID, nil
 		}
 		if !errors.Is(err, gorm.ErrRecordNotFound) {
@@ -137,6 +164,20 @@ func GetClientUUIDByToken(token string) (clientUUID string, err error) {
 		}
 	}
 	return "", gorm.ErrRecordNotFound
+}
+
+// ClientTokenMatches revalidates a stream credential directly against storage.
+// Stream admission must revalidate after joining the revocation registry even
+// when the initial lookup was already cached. review-2026-10-23 R02; 2026-10-24 S02
+func ClientTokenMatches(clientUUID, token string) (bool, error) {
+	candidates := tokenLookupCandidates(token)
+	if clientUUID == "" || len(candidates) == 0 {
+		return false, nil
+	}
+	var count int64
+	err := dbcore.GetDBInstance().Model(&models.Client{}).
+		Where("uuid = ? AND token IN ?", clientUUID, candidates).Count(&count).Error
+	return count == 1, err
 }
 
 func ParseReport(data map[string]interface{}) (report common.Report, err error) {

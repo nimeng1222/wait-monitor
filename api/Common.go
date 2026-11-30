@@ -50,9 +50,82 @@ const (
 	// long-running handler work or response streaming.
 	defaultRequestBodyDeadline = 15 * time.Second
 	maxConcurrentRequestBodies = 64
+
+	// review-2026-11-30 P1-4: isolate request body concurrency pools by trust
+	// tier so unauthenticated public traffic cannot starve authenticated agent
+	// or admin endpoints, and cap concurrent bodies per client IP on public routes.
+	maxConcurrentPublicRequestBodies      = 32
+	maxConcurrentPublicRequestBodiesPerIP = 6
+	maxConcurrentAgentRequestBodies       = 64
+	maxConcurrentAdminRequestBodies       = 64
 )
 
-var requestBodySlots = make(chan struct{}, maxConcurrentRequestBodies)
+type requestBodyPool struct {
+	slots      chan struct{}
+	maxPerIP   int
+	perIPMu    sync.Mutex
+	inFlightIP map[string]int
+}
+
+func newRequestBodyPool(capacity, maxPerIP int) *requestBodyPool {
+	p := &requestBodyPool{
+		slots:    make(chan struct{}, capacity),
+		maxPerIP: maxPerIP,
+	}
+	if maxPerIP > 0 {
+		p.inFlightIP = make(map[string]int)
+	}
+	return p
+}
+
+func (p *requestBodyPool) acquire(ip string) (func(), bool) {
+	if p.maxPerIP > 0 && ip != "" {
+		p.perIPMu.Lock()
+		if p.inFlightIP[ip] >= p.maxPerIP {
+			p.perIPMu.Unlock()
+			return nil, false
+		}
+		p.inFlightIP[ip]++
+		p.perIPMu.Unlock()
+	}
+
+	select {
+	case p.slots <- struct{}{}:
+		var once sync.Once
+		return func() {
+			once.Do(func() {
+				<-p.slots
+				if p.maxPerIP > 0 && ip != "" {
+					p.perIPMu.Lock()
+					if p.inFlightIP[ip] <= 1 {
+						delete(p.inFlightIP, ip)
+					} else {
+						p.inFlightIP[ip]--
+					}
+					p.perIPMu.Unlock()
+				}
+			})
+		}, true
+	default:
+		if p.maxPerIP > 0 && ip != "" {
+			p.perIPMu.Lock()
+			if p.inFlightIP[ip] <= 1 {
+				delete(p.inFlightIP, ip)
+			} else {
+				p.inFlightIP[ip]--
+			}
+			p.perIPMu.Unlock()
+		}
+		return nil, false
+	}
+}
+
+var (
+	requestBodySlots = make(chan struct{}, maxConcurrentRequestBodies)
+	publicBodyPool   = newRequestBodyPool(maxConcurrentPublicRequestBodies, maxConcurrentPublicRequestBodiesPerIP)
+	agentBodyPool    = newRequestBodyPool(maxConcurrentAgentRequestBodies, 0)
+	adminBodyPool    = newRequestBodyPool(maxConcurrentAdminRequestBodies, 0)
+)
 
 // reportDrainWriteBatchSize is the batch size for bulk inserts during report drain.
 const reportDrainWriteBatchSize = 256
@@ -69,6 +142,67 @@ func ApplyRequestBodyLimit(c *gin.Context, maxBytes int64) {
 
 func LimitRequestBody(maxBytes int64) gin.HandlerFunc {
 	return LimitRequestBodyWithDeadline(maxBytes, defaultRequestBodyDeadline)
+}
+
+// LimitPublicRequestBody bounds request body size, read deadline, total pool
+// concurrency (32), and per-IP concurrency (6) for unauthenticated public routes.
+// review-2026-11-30 P1-4
+func LimitPublicRequestBody(maxBytes int64) gin.HandlerFunc {
+	return LimitPublicRequestBodyWithDeadline(maxBytes, defaultRequestBodyDeadline)
+}
+
+func LimitPublicRequestBodyWithDeadline(maxBytes int64, deadline time.Duration) gin.HandlerFunc {
+	return limitRequestBodyWithPool(publicBodyPool, maxBytes, deadline)
+}
+
+// LimitAgentRequestBody bounds request bodies for authenticated agent routes
+// in an isolated concurrency pool (64). review-2026-11-30 P1-4
+func LimitAgentRequestBody(maxBytes int64) gin.HandlerFunc {
+	return LimitAgentRequestBodyWithDeadline(maxBytes, defaultRequestBodyDeadline)
+}
+
+func LimitAgentRequestBodyWithDeadline(maxBytes int64, deadline time.Duration) gin.HandlerFunc {
+	return limitRequestBodyWithPool(agentBodyPool, maxBytes, deadline)
+}
+
+// LimitAdminRequestBody bounds request bodies for authenticated admin routes
+// in an isolated concurrency pool (64). review-2026-11-30 P1-4
+func LimitAdminRequestBody(maxBytes int64) gin.HandlerFunc {
+	return LimitAdminRequestBodyWithDeadline(maxBytes, defaultRequestBodyDeadline)
+}
+
+func LimitAdminRequestBodyWithDeadline(maxBytes int64, deadline time.Duration) gin.HandlerFunc {
+	return limitRequestBodyWithPool(adminBodyPool, maxBytes, deadline)
+}
+
+func limitRequestBodyWithPool(pool *requestBodyPool, maxBytes int64, deadline time.Duration) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if maxBytes <= 0 {
+			maxBytes = defaultRequestBodyLimitBytes
+		}
+		if c.Request.ContentLength > maxBytes {
+			RespondError(c, http.StatusRequestEntityTooLarge, "Request body too large")
+			c.Abort()
+			return
+		}
+		if !requestHasFiniteBody(c.Request) {
+			c.Next()
+			return
+		}
+		releaseSlot, ok := pool.acquire(c.ClientIP())
+		if !ok {
+			c.Header("Retry-After", "1")
+			RespondError(c, http.StatusTooManyRequests, "Too many request bodies in progress")
+			c.Abort()
+			return
+		}
+
+		ApplyRequestBodyLimit(c, maxBytes)
+		guard := newRequestBodyGuardWithRelease(c.Request, c.Writer, deadline, releaseSlot)
+		c.Request.Body = guard
+		defer guard.release()
+		c.Next()
+	}
 }
 
 // LimitRequestBodyWithDeadline limits both the size and the time/concurrency
@@ -91,8 +225,9 @@ func LimitRequestBodyWithDeadline(maxBytes int64, deadline time.Duration) gin.Ha
 			c.Next()
 			return
 		}
+		slots := requestBodySlots
 		select {
-		case requestBodySlots <- struct{}{}:
+		case slots <- struct{}{}:
 			// Continue below.
 		default:
 			c.Header("Retry-After", "1")
@@ -102,7 +237,7 @@ func LimitRequestBodyWithDeadline(maxBytes int64, deadline time.Duration) gin.Ha
 		}
 
 		ApplyRequestBodyLimit(c, maxBytes)
-		guard := newRequestBodyGuard(c.Request, c.Writer, deadline)
+		guard := newRequestBodyGuardWithRelease(c.Request, c.Writer, deadline, func() { <-slots })
 		c.Request.Body = guard
 		defer guard.release()
 		c.Next()
@@ -126,11 +261,17 @@ type requestBodyGuard struct {
 	controller    *http.ResponseController
 	contentLength int64
 	read          int64
+	releaseFn     func()
 	releaseOnce   sync.Once
 }
 
 func newRequestBodyGuard(r *http.Request, writer http.ResponseWriter, deadline time.Duration) *requestBodyGuard {
-	guard := &requestBodyGuard{ReadCloser: r.Body, contentLength: r.ContentLength}
+	slots := requestBodySlots
+	return newRequestBodyGuardWithRelease(r, writer, deadline, func() { <-slots })
+}
+
+func newRequestBodyGuardWithRelease(r *http.Request, writer http.ResponseWriter, deadline time.Duration, releaseFn func()) *requestBodyGuard {
+	guard := &requestBodyGuard{ReadCloser: r.Body, contentLength: r.ContentLength, releaseFn: releaseFn}
 	if deadline > 0 && writer != nil {
 		guard.controller = http.NewResponseController(writer)
 		_ = guard.controller.SetReadDeadline(time.Now().Add(deadline))
@@ -152,7 +293,9 @@ func (g *requestBodyGuard) release() {
 		if g.controller != nil {
 			_ = g.controller.SetReadDeadline(time.Time{})
 		}
-		<-requestBodySlots
+		if g.releaseFn != nil {
+			g.releaseFn()
+		}
 	})
 }
 

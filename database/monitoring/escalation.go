@@ -119,7 +119,9 @@ func sourceObjectAllowsEscalation(db *gorm.DB, incident models.Incident) (bool, 
 // which the incident's persisted Suppressed flag cannot express on its own.
 func maintenanceActiveForIncident(db *gorm.DB, incident models.Incident, now time.Time) (bool, error) {
 	var windows []models.MaintenanceWindow
-	if err := db.Where("enabled = ? AND starts_at <= ? AND ends_at >= ?", true, now, now).Find(&windows).Error; err != nil {
+	// review-2026-11-30 P1-8: bind LocalTime values so SQLite compares matching format/TZ.
+	nowParam := models.FromTime(now)
+	if err := db.Where("enabled = ? AND starts_at <= ? AND ends_at >= ?", true, nowParam, nowParam).Find(&windows).Error; err != nil {
 		return false, err
 	}
 	for _, window := range windows {

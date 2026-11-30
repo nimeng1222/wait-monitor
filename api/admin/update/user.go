@@ -2,12 +2,25 @@ package update
 
 import (
 	"net/http"
+	"os"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/wait/wait/api"
 	"github.com/wait/wait/database/accounts"
 	"github.com/wait/wait/database/auditlog"
+	"github.com/wait/wait/utils/ratelimit"
+)
+
+const initialAdminCredentialsPath = "./data/initial-admin-credentials.json"
+
+// review-2026-11-30 P3: rate-limit current_password verification attempts per IP+user
+// to prevent online brute-forcing of an administrator's password via a stolen session.
+var passwordChangeLimiter = ratelimit.New(
+	ratelimit.WithMaxBurst(5),
+	ratelimit.WithWindow(time.Minute),
 )
 
 func UpdateUser(c *gin.Context) {
@@ -65,15 +78,32 @@ func UpdateUser(c *gin.Context) {
 				api.RespondError(c, http.StatusBadRequest, "Current password is required")
 				return
 			}
+			// review-2026-11-30 P3: enforce rate limiting before bcrypt check.
+			limitKey := c.ClientIP() + ":" + actor
+			if allowed, retryAfter := passwordChangeLimiter.Allow(limitKey); !allowed {
+				seconds := int((retryAfter + time.Second - 1) / time.Second)
+				if seconds < 1 {
+					seconds = 1
+				}
+				c.Header("Retry-After", strconv.Itoa(seconds))
+				auditlog.Log(c.ClientIP(), actor, "password change verification rate limited", "auth")
+				api.RespondError(c, http.StatusTooManyRequests, "Too many password verification attempts, please retry later")
+				return
+			}
 			if _, ok := accounts.CheckPassword(user.Username, *req.CurrentPassword); !ok {
 				api.RespondError(c, http.StatusForbidden, "Current password is invalid")
 				return
 			}
+			passwordChangeLimiter.Reset(limitKey)
 		}
 	}
 	if err := accounts.UpdateUser(req.Uuid, req.Name, req.Password, req.SsoType); err != nil {
 		api.RespondErrorInternal(c, 500, "Failed to update user", err)
 		return
+	}
+	// review-2026-11-30 P2-7/P3: remove plaintext bootstrap credentials once password is changed.
+	if req.Password != nil {
+		_ = os.Remove(initialAdminCredentialsPath)
 	}
 	requesterUUID := api.RequesterUUIDFromContext(c)
 	if requesterUUID == "" {

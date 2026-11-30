@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"net/http"
@@ -106,7 +107,26 @@ type postPresenceEntry struct {
 var (
 	postPresenceMu     sync.Mutex
 	postPresenceStates = make(map[string]*postPresenceEntry)
+	postConnIDSeq      atomic.Int64 // review-2026-11-30 P2-8: monotonic unique connID for POST presence
 )
+
+// ClearPostPresence stops and removes any pending HTTP POST presence timer for
+// a deleted client so an expired timer cannot fire OfflineNotification later.
+// review-2026-11-30 P2-6
+func ClearPostPresence(uuid string) {
+	if uuid == "" {
+		return
+	}
+	postPresenceMu.Lock()
+	if entry, exists := postPresenceStates[uuid]; exists {
+		entry.generation++
+		if entry.timer != nil {
+			entry.timer.Stop()
+		}
+		delete(postPresenceStates, uuid)
+	}
+	postPresenceMu.Unlock()
+}
 
 // refreshPostPresence 管理 HTTP POST 上报者的在线/离线状态。
 // 每次 POST 刷新 TTL 定时器；定时器到期后触发离线通知。
@@ -127,7 +147,15 @@ func refreshPostPresence(uuid string, readWait time.Duration) {
 	}
 
 	connID := time.Now().UnixNano()
+	if seq := postConnIDSeq.Add(1); connID <= seq {
+		connID = seq
+	} else {
+		postConnIDSeq.Store(connID)
+	}
 	ws.KeepAlivePresence(uuid, connID, readWait)
+	// review-2026-11-30 P2-8: record connectionID synchronously before spawning
+	// OnlineNotification or arming the offline timer.
+	notifier.RegisterConnection(uuid, connID)
 	go notifier.OnlineNotification(uuid, connID)
 
 	defaultGeneration := uint64(0)
@@ -231,6 +259,20 @@ func WebSocketReport(c *gin.Context) {
 	// 可以用一个超大帧把服务端撑爆。review-2026-07-26 复审
 	conn.SetReadLimit(clientReportReadLimit)
 	defer conn.Close()
+	// Pending sockets are already authenticated streams and must be revoked too.
+	// Register before revalidating against storage: rotation before registration
+	// fails the fresh check; rotation afterwards closes this socket, including
+	// while it waits for its first frame. review-2026-10-23 R02
+	var revoked atomic.Bool
+	releaseRevocation := connectionregistry.RegisterAgent(uuid, func() {
+		revoked.Store(true)
+		_ = conn.Close()
+	})
+	defer releaseRevocation()
+	if !api.RevalidateClientIdentity(c) {
+		releasePending()
+		return
+	}
 
 	// 首帧必须在短 deadline 内到达，避免 token 持有者占满 pending 连接。
 	_ = conn.SetReadDeadline(time.Now().Add(reportHandshakeDeadline))
@@ -244,9 +286,9 @@ func WebSocketReport(c *gin.Context) {
 		return
 	}
 	releasePending()
-
-	releaseRevocation := connectionregistry.RegisterAgent(uuid, func() { _ = conn.Close() })
-	defer releaseRevocation()
+	if revoked.Load() {
+		return
+	}
 
 	// 接受新连接，并处理旧连接
 	if oldConn, exists := ws.GetConnectedClient(uuid); exists {
@@ -262,6 +304,10 @@ func WebSocketReport(c *gin.Context) {
 		slog.String("client_uuid", uuid),
 		slog.Int64("conn_id", conn.ID),
 	)
+	// review-2026-11-30 P2-8: record connectionID synchronously BEFORE spawning
+	// async OnlineNotification and BEFORE registering defer OfflineNotification,
+	// so a fast disconnect still matches conn.ID and cancels any pending grace period.
+	notifier.RegisterConnection(uuid, conn.ID)
 	go notifier.OnlineNotification(uuid, conn.ID)
 	defer func() {
 		ws.DeleteClientConditionally(uuid, conn)

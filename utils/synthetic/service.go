@@ -37,7 +37,10 @@ var (
 	getOpenAIRelay         = dmonitoring.GetOpenAIRelay
 	decryptOpenAIAPIKey    = secretstore.Decrypt
 	newSyntheticHTTPClient = httpguard.NewSafeClient
-	dialPublicContext      = httpguard.PublicOnlyDialContext
+	// review-2026-11-30 P2-2: OpenAI relay probes carry Authorization Bearer credentials
+	// and must refuse cross-origin redirects via httpguard.NewCredentialClient.
+	newOpenAIHTTPClient = httpguard.NewCredentialClient
+	dialPublicContext   = httpguard.PublicOnlyDialContext
 	newTLSClientConfig     = func(serverName string) *tls.Config {
 		return &tls.Config{ServerName: serverName, MinVersion: tls.VersionTLS12}
 	}
@@ -56,6 +59,24 @@ var (
 	}
 	confirmNotification = dmonitoring.ConfirmSyntheticNotification
 )
+
+// review-2026-11-30 P3: purge stale deliveredUnconfirmed entries once an
+// incident resolves so retry bookkeeping does not accumulate indefinitely.
+func init() {
+	dmonitoring.RegisterIncidentResolvedHook(clearDeliveredUnconfirmed)
+}
+
+func clearDeliveredUnconfirmed(incidentID uint) {
+	if incidentID == 0 {
+		return
+	}
+	deliveredUnconfirmed.Range(func(key, value any) bool {
+		if n, ok := value.(dmonitoring.Notification); ok && n.IncidentID == incidentID {
+			deliveredUnconfirmed.Delete(key)
+		}
+		return true
+	})
+}
 
 // NormalizeAndValidate applies stable defaults and rejects configurations that
 // could panic schedulers, create excessive work, or bypass outbound safeguards.
@@ -458,7 +479,7 @@ func probeOpenAI(ctx context.Context, check models.SyntheticCheck) models.Synthe
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", "wait-openai-monitor/1.0")
 
-	response, err := newSyntheticHTTPClient(time.Duration(check.TimeoutSeconds) * time.Second).Do(req)
+	response, err := newOpenAIHTTPClient(time.Duration(check.TimeoutSeconds) * time.Second).Do(req)
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			return openAIFailure("timeout", 0, "API request timed out")

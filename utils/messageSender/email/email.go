@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"mime"
 	"mime/quotedprintable"
+	"net"
 	"net/mail"
 	"net/smtp"
 	"strconv"
@@ -13,6 +14,12 @@ import (
 	"time"
 
 	"github.com/wait/wait/utils/messageSender/factory"
+)
+
+const (
+	// review-2026-11-30 P2-2: bound SMTP dial and session I/O timeouts.
+	smtpDialTimeout = 15 * time.Second
+	smtpIOTimeout   = 30 * time.Second
 )
 
 type EmailSender struct {
@@ -155,6 +162,102 @@ func (e *EmailSender) SendTextMessage(message, title string) error {
 		return fmt.Errorf("no valid recipient address parsed")
 	}
 
+	fullMsg, err := buildEmailMessage(title, message, senderHeader, strings.Join(rcptHeaderParts, ", "), e.Addition.Host)
+	if err != nil {
+		return err
+	}
+
+	addr := net.JoinHostPort(e.Addition.Host, strconv.Itoa(e.Addition.Port))
+	dialer := &net.Dialer{Timeout: smtpDialTimeout}
+	tlsCfg := &tls.Config{ServerName: e.Addition.Host, MinVersion: tls.VersionTLS12}
+
+	sendOverClient := func(c *smtp.Client) error {
+		if err = c.Auth(auth); err != nil {
+			return fmt.Errorf("failed to authenticate: %w", err)
+		}
+		if err = c.Mail(senderAddr); err != nil {
+			return fmt.Errorf("failed to set sender: %w", err)
+		}
+		for _, rcpt := range rcptList {
+			if err = c.Rcpt(rcpt); err != nil {
+				return fmt.Errorf("failed to add recipient %s: %w", rcpt, err)
+			}
+		}
+		w, err := c.Data()
+		if err != nil {
+			return fmt.Errorf("failed to get data writer: %w", err)
+		}
+		if _, err = w.Write(fullMsg); err != nil {
+			return fmt.Errorf("failed to write message: %w", err)
+		}
+		if err = w.Close(); err != nil {
+			return fmt.Errorf("failed to close data writer: %w", err)
+		}
+		return c.Quit()
+	}
+
+	// review-2026-11-30 P2-2: apply explicit dial + I/O deadlines on all SMTP paths
+	// and refuse plaintext SMTP authentication when TLS/STARTTLS is not active.
+	if e.Addition.UseSSL && e.Addition.Port == 465 {
+		// Implicit TLS (SMTPS)
+		conn, err := tls.DialWithDialer(dialer, "tcp", addr, tlsCfg)
+		if err != nil {
+			return fmt.Errorf("failed to establish implicit TLS connection: %w", err)
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(smtpIOTimeout))
+
+		c, err := smtp.NewClient(conn, e.Addition.Host)
+		if err != nil {
+			return fmt.Errorf("failed to create SMTP client over TLS: %w", err)
+		}
+		defer c.Close()
+
+		return sendOverClient(c)
+	}
+
+	rawConn, err := dialer.Dial("tcp", addr)
+	if err != nil {
+		return fmt.Errorf("failed to dial SMTP server: %w", err)
+	}
+	defer rawConn.Close()
+	_ = rawConn.SetDeadline(time.Now().Add(smtpIOTimeout))
+
+	c, err := smtp.NewClient(rawConn, e.Addition.Host)
+	if err != nil {
+		return fmt.Errorf("failed to create SMTP client: %w", err)
+	}
+	defer c.Close()
+
+	if e.Addition.UseSSL {
+		if err = c.StartTLS(tlsCfg); err != nil {
+			return fmt.Errorf("failed to start TLS: %w", err)
+		}
+	} else {
+		if ok, _ := c.Extension("STARTTLS"); !ok {
+			return fmt.Errorf("refusing plaintext SMTP authentication without TLS: server does not support STARTTLS")
+		}
+		if err = c.StartTLS(tlsCfg); err != nil {
+			return fmt.Errorf("failed to upgrade SMTP connection with STARTTLS before authentication: %w", err)
+		}
+	}
+	if _, tlsActive := c.TLSConnectionState(); !tlsActive {
+		return fmt.Errorf("refusing plaintext SMTP authentication without active TLS")
+	}
+	return sendOverClient(c)
+}
+
+// 确保实现了 IMessageSender 接口
+var _ factory.IMessageSender = (*EmailSender)(nil)
+
+// buildEmailMessage 组装完整的 MIME 消息。
+//
+// 正文固定按 text/plain 发送，不做"内容包含 <html>/<div> 就按 HTML 发"的
+// 嗅探：通知正文包含节点名、探测目标名等可被第三方影响的字符串，嗅探会让
+// 这些字符串被邮件客户端当作标记渲染（HTML 注入/钓鱼）。需要 HTML 排版时
+// 应使用白名单模板并对所有变量转义，而不是放开原始正文。
+// review-2026-10-25 D2
+func buildEmailMessage(title, message, senderHeader, receiverHeader, host string) ([]byte, error) {
 	// RFC 2047 encode subject if non-ASCII
 	encodedSubject := mime.QEncoding.Encode("UTF-8", title)
 
@@ -162,127 +265,23 @@ func (e *EmailSender) SendTextMessage(message, title string) error {
 	var bodyBuf bytes.Buffer
 	qp := quotedprintable.NewWriter(&bodyBuf)
 	if _, err := qp.Write([]byte(message)); err != nil {
-		return fmt.Errorf("failed to encode body: %w", err)
+		return nil, fmt.Errorf("failed to encode body: %w", err)
 	}
 	if err := qp.Close(); err != nil {
-		return fmt.Errorf("failed to finalize body encoding: %w", err)
+		return nil, fmt.Errorf("failed to finalize body encoding: %w", err)
 	}
 
-	contentType := "text/plain; charset=UTF-8"
-	// 检测模板是否包含HTML
-	trimmedMsg := strings.TrimSpace(message)
-	if strings.Contains(strings.ToLower(trimmedMsg), "<html") ||
-		strings.Contains(strings.ToLower(trimmedMsg), "<!doctype") ||
-		(strings.Contains(trimmedMsg, "<div") && strings.Contains(trimmedMsg, "</div>")) {
-		contentType = "text/html; charset=UTF-8"
-	}
-
-	// Compose headers
+	now := time.Now()
 	headers := []string{
-		"To: " + strings.Join(rcptHeaderParts, ", "),
+		"To: " + receiverHeader,
 		"From: " + senderHeader,
 		"Subject: " + encodedSubject,
 		"MIME-Version: 1.0",
-		"Content-Type: " + contentType,
+		"Content-Type: text/plain; charset=UTF-8",
 		"Content-Transfer-Encoding: quoted-printable",
-		"Date: " + time.Now().Format(time.RFC1123Z),
-		fmt.Sprintf("Message-ID: <%d@%s>", time.Now().UnixNano(), e.Addition.Host),
+		"Date: " + now.Format(time.RFC1123Z),
+		fmt.Sprintf("Message-ID: <%d@%s>", now.UnixNano(), host),
 	}
 
-	fullMsg := []byte(strings.Join(headers, "\r\n") + "\r\n\r\n" + bodyBuf.String())
-
-	addr := e.Addition.Host + ":" + strconv.Itoa(e.Addition.Port)
-
-	if e.Addition.UseSSL {
-		// Use TLS. If port is 465, prefer implicit TLS. Otherwise, use STARTTLS.
-		if e.Addition.Port == 465 {
-			// Implicit TLS (SMTPS)
-			tlsCfg := &tls.Config{ServerName: e.Addition.Host}
-			conn, err := tls.Dial("tcp", addr, tlsCfg)
-			if err != nil {
-				return fmt.Errorf("failed to establish implicit TLS connection: %w", err)
-			}
-			defer conn.Close()
-
-			c, err := smtp.NewClient(conn, e.Addition.Host)
-			if err != nil {
-				return fmt.Errorf("failed to create SMTP client over TLS: %w", err)
-			}
-			defer c.Close()
-
-			if err = c.Auth(auth); err != nil {
-				return fmt.Errorf("failed to authenticate: %w", err)
-			}
-
-			if err = c.Mail(senderAddr); err != nil {
-				return fmt.Errorf("failed to set sender: %w", err)
-			}
-			for _, rcpt := range rcptList {
-				if err = c.Rcpt(rcpt); err != nil {
-					return fmt.Errorf("failed to add recipient %s: %w", rcpt, err)
-				}
-			}
-
-			w, err := c.Data()
-			if err != nil {
-				return fmt.Errorf("failed to get data writer: %w", err)
-			}
-			if _, err = w.Write(fullMsg); err != nil {
-				return fmt.Errorf("failed to write message: %w", err)
-			}
-			if err = w.Close(); err != nil {
-				return fmt.Errorf("failed to close data writer: %w", err)
-			}
-			return c.Quit()
-		} else {
-			// STARTTLS
-			c, err := smtp.Dial(addr)
-			if err != nil {
-				return fmt.Errorf("failed to dial SMTP server: %w", err)
-			}
-			defer c.Close()
-
-			if err = c.StartTLS(&tls.Config{ServerName: e.Addition.Host}); err != nil {
-				return fmt.Errorf("failed to start TLS: %w", err)
-			}
-
-			if err = c.Auth(auth); err != nil {
-				return fmt.Errorf("failed to authenticate: %w", err)
-			}
-
-			if err = c.Mail(senderAddr); err != nil {
-				return fmt.Errorf("failed to set sender: %w", err)
-			}
-			for _, rcpt := range rcptList {
-				if err = c.Rcpt(rcpt); err != nil {
-					return fmt.Errorf("failed to add recipient %s: %w", rcpt, err)
-				}
-			}
-
-			w, err := c.Data()
-			if err != nil {
-				return fmt.Errorf("failed to get data writer: %w", err)
-			}
-			if _, err = w.Write(fullMsg); err != nil {
-				return fmt.Errorf("failed to write message: %w", err)
-			}
-			if err = w.Close(); err != nil {
-				return fmt.Errorf("failed to close data writer: %w", err)
-			}
-
-			return c.Quit()
-		}
-	} else {
-		// Send without SSL/TLS (less secure). We still reuse the composed message and parsed addresses.
-		return smtp.SendMail(
-			addr,
-			auth,
-			senderAddr,
-			rcptList,
-			fullMsg,
-		)
-	}
+	return []byte(strings.Join(headers, "\r\n") + "\r\n\r\n" + bodyBuf.String()), nil
 }
-
-// 确保实现了 IMessageSender 接口
-var _ factory.IMessageSender = (*EmailSender)(nil)

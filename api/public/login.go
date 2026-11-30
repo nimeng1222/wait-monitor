@@ -257,7 +257,12 @@ func resetLoginAttemptStateForTests() {
 }
 
 func Login(c *gin.Context) {
-	DisablePasswordLogin, _ := getDisablePasswordLogin()
+	// review-2026-11-30 N22: fail closed if DisablePasswordLogin config cannot be read.
+	DisablePasswordLogin, err := getDisablePasswordLogin()
+	if err != nil {
+		api.RespondErrorInternal(c, http.StatusServiceUnavailable, "Authentication service temporarily unavailable", err)
+		return
+	}
 	if DisablePasswordLogin {
 		api.RespondError(c, http.StatusForbidden, "Password login is disabled")
 		return

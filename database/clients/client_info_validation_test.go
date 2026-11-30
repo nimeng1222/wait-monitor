@@ -2,12 +2,14 @@ package clients
 
 import (
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/wait/wait/database/dbcore"
 	"github.com/wait/wait/database/models"
+	"gorm.io/gorm"
 )
 
 func TestValidateClientBasicInfoUpdateRejectsInvalidValues(t *testing.T) {
@@ -58,6 +60,67 @@ func TestValidateClientBasicInfoUpdateRejectsInvalidValues(t *testing.T) {
 				t.Fatalf("expected validation error")
 			}
 		})
+	}
+}
+
+func TestTokenLookupCannotRefillCacheAfterRotation(t *testing.T) {
+	db := dbcore.GetDBInstance()
+	clientID, oldToken, err := CreateClient()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { DeleteClient(clientID) })
+	arrived, resume := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	const callback = "security_token_rotation_barrier"
+	if err := db.Callback().Query().After("gorm:query").Register(callback, func(tx *gorm.DB) {
+		if row, ok := tx.Statement.Dest.(*models.Client); ok && row.UUID == clientID {
+			once.Do(func() { close(arrived); <-resume })
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Callback().Query().Remove(callback) })
+	finished := make(chan error, 1)
+	go func() { _, err := GetClientUUIDByToken(oldToken); finished <- err }()
+	select {
+	case <-arrived:
+	case <-time.After(2 * time.Second):
+		close(resume)
+		t.Fatal("lookup barrier not reached")
+	}
+	newToken, err := ResetClientToken(clientID)
+	close(resume)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := <-finished; err == nil {
+		t.Fatal("in-flight lookup authenticated after token rotation")
+	}
+	if _, ok := getCachedClientUUIDByToken(oldToken); ok {
+		t.Fatal("old lookup refilled positive cache after revocation")
+	}
+	if _, err := GetClientUUIDByToken(oldToken); err == nil {
+		t.Fatal("old token remains valid")
+	}
+	if got, err := GetClientUUIDByToken(newToken); err != nil || got != clientID {
+		t.Fatalf("new credential rejected: %v", err)
+	}
+}
+
+func TestDeleteClientInvalidatesAuthenticationCache(t *testing.T) {
+	id, token, err := CreateClient()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := GetClientUUIDByToken(token); err != nil {
+		t.Fatal(err)
+	}
+	if err := DeleteClient(id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := GetClientUUIDByToken(token); err == nil {
+		t.Fatal("deleted node's credential still authenticates")
 	}
 }
 
@@ -202,5 +265,64 @@ func TestApplyClientInfoWhitelistStripsManagementFields(t *testing.T) {
 		if _, present := filtered[allowed]; !present {
 			t.Fatalf("allowed field %q was stripped by whitelist", allowed)
 		}
+	}
+}
+
+// 无关节点在他人轮换 token 的窗口内不得被误判 401（review-2026-10-25 N04）。
+// 场景：B 的令牌查询在途时 A 完成轮换（全局缓存世代变化）。B 的查询必须
+// 仍能鉴权成功（直读复核仍有效），且不得把结果写入正缓存。
+func TestUnrelatedTokenLookupSurvivesConcurrentRotation(t *testing.T) {
+	db := dbcore.GetDBInstance()
+	victimID, _, err := CreateClient()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { DeleteClient(victimID) })
+	otherID, otherToken, err := CreateClient()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { DeleteClient(otherID) })
+
+	arrived, resume := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	const callback = "review_n04_rotation_barrier"
+	if err := db.Callback().Query().After("gorm:query").Register(callback, func(tx *gorm.DB) {
+		if row, ok := tx.Statement.Dest.(*models.Client); ok && row.UUID == otherID {
+			once.Do(func() { close(arrived); <-resume })
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Callback().Query().Remove(callback) })
+
+	type lookupResult struct {
+		uuid string
+		err  error
+	}
+	finished := make(chan lookupResult, 1)
+	go func() {
+		resolved, lookupErr := GetClientUUIDByToken(otherToken)
+		finished <- lookupResult{uuid: resolved, err: lookupErr}
+	}()
+	select {
+	case <-arrived:
+	case <-time.After(2 * time.Second):
+		close(resume)
+		t.Fatal("lookup barrier not reached")
+	}
+
+	// 在此期间轮换另一个节点的 token：全局世代递增，但与本 token 无关。
+	if _, err := ResetClientToken(victimID); err != nil {
+		t.Fatal(err)
+	}
+	close(resume)
+
+	result := <-finished
+	if result.err != nil || result.uuid != otherID {
+		t.Fatalf("unrelated token lookup failed during another client's rotation: uuid=%q err=%v", result.uuid, result.err)
+	}
+	if _, ok := getCachedClientUUIDByToken(otherToken); ok {
+		t.Fatal("mismatched-generation lookup must not repopulate the positive cache")
 	}
 }

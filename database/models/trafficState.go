@@ -20,5 +20,10 @@ type TrafficState struct {
 	// （TrafficResetType=none 等），用量按生命周期持续累计。
 	CycleStart LocalTime `json:"cycle_start" gorm:"type:timestamp"`
 	HasCycle   bool      `json:"has_cycle" gorm:"default:false"`
-	UpdatedAt  LocalTime `json:"updated_at"`
+	// LastReportAt is the server-assigned report timestamp in Unix nanoseconds.
+	// Keep it separate from UpdatedAt (the persistence time) and LocalTime's
+	// database precision so stale snapshots cannot rewind the baseline or boot.
+	// review-2026-10-23 R03
+	LastReportAt int64     `json:"last_report_at" gorm:"not null;default:0"`
+	UpdatedAt    LocalTime `json:"updated_at"`
 }

@@ -1,6 +1,7 @@
 package javascript
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,9 +10,14 @@ import (
 	"time"
 
 	"github.com/dop251/goja"
-	"github.com/dop251/goja_nodejs/require"
 	"github.com/wait/wait/database/models"
 	"github.com/wait/wait/utils/messageSender/factory"
+)
+
+const (
+	// maxConcurrentJSAsyncOps bounds concurrent fetch/XHR/setTimeout operations
+	// spawned during a single script execution (review-2026-11-30 P1-2).
+	maxConcurrentJSAsyncOps = 32
 )
 
 var (
@@ -28,6 +34,8 @@ type JavaScriptSender struct {
 	vm                 *goja.Runtime
 	noopProgram        *goja.Program
 	scheduledCallbacks chan func() error
+	execCtx            context.Context
+	asyncSlots         chan struct{}
 }
 
 func (j *JavaScriptSender) GetName() string {
@@ -52,7 +60,7 @@ func (j *JavaScriptSender) initLocked() error {
 	// 创建 JavaScript 运行时
 	j.vm = goja.New()
 	j.vm.SetMaxCallStackSize(1024)
-	j.scheduledCallbacks = make(chan func() error, 32)
+	j.scheduledCallbacks = make(chan func() error, maxConcurrentJSAsyncOps)
 
 	// 预编译一个 no-op 程序,用于驱动微任务队列
 	prog, errc := goja.Compile("noop.js", "void 0", false)
@@ -60,26 +68,41 @@ func (j *JavaScriptSender) initLocked() error {
 		j.noopProgram = prog
 	}
 
-	// 设置 require 支持
-	new(require.Registry).Enable(j.vm)
+	// review-2026-11-30 P1-2: deliberately do NOT enable goja_nodejs/require.
+	// The default require.Registry reads arbitrary files from the host filesystem
+	// (e.g. require("./data/initial-admin-credentials.json")), which breaks the
+	// sandbox contract for notification scripts.
 
 	// 注入全局对象和函数
 	j.setupGlobals()
 
-	// 加载用户脚本
-	_, err := j.vm.RunString(j.Addition.Script)
+	// review-2026-11-30 P1-2: run top-level script evaluation under execution
+	// timeout & memory limits so malicious top-level loops cannot hang the server.
+	err := j.runWithExecutionLimits(func() error {
+		_, runErr := j.vm.RunString(j.Addition.Script)
+		return runErr
+	})
 	if err != nil {
-		return fmt.Errorf("failed to load JavaScript script: %v", err)
+		j.vm = nil
+		j.noopProgram = nil
+		j.scheduledCallbacks = nil
+		return fmt.Errorf("failed to load JavaScript script: %w", err)
 	}
 
 	// 验证 sendMessage 函数是否存在
 	sendMessage := j.vm.Get("sendMessage")
 	if sendMessage == nil || goja.IsUndefined(sendMessage) {
+		j.vm = nil
+		j.noopProgram = nil
+		j.scheduledCallbacks = nil
 		return errors.New("sendMessage function not defined in script")
 	}
 
 	// 验证是否可调用
 	if _, ok := goja.AssertFunction(sendMessage); !ok {
+		j.vm = nil
+		j.noopProgram = nil
+		j.scheduledCallbacks = nil
 		return errors.New("sendMessage is not a function")
 	}
 
@@ -94,6 +117,8 @@ func (j *JavaScriptSender) Destroy() error {
 	j.vm = nil
 	j.noopProgram = nil
 	j.scheduledCallbacks = nil
+	j.execCtx = nil
+	j.asyncSlots = nil
 	return nil
 }
 
@@ -262,24 +287,38 @@ func (j *JavaScriptSender) setupGlobals() {
 		if delay < 0 {
 			delay = 0
 		}
+		// review-2026-11-30 P1-2: bound concurrent timers and tie them to the
+		// active execution context so they terminate immediately on timeout/return.
+		ctx := j.currentExecContext()
+		slots := j.currentAsyncSlots()
 		callbacks := j.scheduledCallbacks
+		if !tryAcquireAsyncSlot(slots) {
+			return goja.Undefined()
+		}
 
 		go func() {
-			time.Sleep(time.Duration(delay) * time.Millisecond)
-			if callbacks == nil {
+			defer releaseAsyncSlot(slots)
+			timer := time.NewTimer(time.Duration(delay) * time.Millisecond)
+			defer timer.Stop()
+			select {
+			case <-ctx.Done():
+				return
+			case <-timer.C:
+			}
+			if callbacks == nil || ctx.Err() != nil {
 				return
 			}
-			select {
-			case callbacks <- func() error {
+			enqueueVMCallback(callbacks, func() error {
+				if ctx.Err() != nil {
+					return nil
+				}
 				fn, ok := goja.AssertFunction(callback)
 				if !ok {
 					return nil
 				}
 				_, err := fn(goja.Undefined())
 				return err
-			}:
-			default:
-			}
+			})
 		}()
 
 		return goja.Undefined()
@@ -328,6 +367,23 @@ func (j *JavaScriptSender) runWithExecutionLimits(run func() error) error {
 		return errors.New("JavaScript runtime is not initialized")
 	}
 
+	// review-2026-11-30 P1-2: attach a per-execution context and bounded async slot
+	// pool so all fetch/XHR/setTimeout activity is capped and canceled when the
+	// execution finishes or times out.
+	execCtx, cancelExec := context.WithCancel(context.Background())
+	prevCtx := j.execCtx
+	prevSlots := j.asyncSlots
+	prevCallbacks := j.scheduledCallbacks
+	j.execCtx = execCtx
+	j.asyncSlots = make(chan struct{}, maxConcurrentJSAsyncOps)
+	j.scheduledCallbacks = make(chan func() error, maxConcurrentJSAsyncOps)
+	defer func() {
+		cancelExec()
+		j.execCtx = prevCtx
+		j.asyncSlots = prevSlots
+		j.scheduledCallbacks = prevCallbacks
+	}()
+
 	stop := make(chan struct{})
 	done := make(chan struct{})
 	baselineAlloc := currentJSMemoryAlloc()
@@ -351,10 +407,12 @@ func (j *JavaScriptSender) runWithExecutionLimits(run func() error) error {
 			case <-stop:
 				return
 			case <-timeout.C:
+				cancelExec()
 				j.vm.Interrupt(fmt.Errorf("JavaScript execution timeout after %s", jsExecutionTimeout))
 				return
 			case <-memoryTick:
 				if jsMemoryLimitExceeded(baselineAlloc, currentJSMemoryAlloc()) {
+					cancelExec()
 					j.vm.Interrupt(fmt.Errorf("JavaScript memory limit exceeded (%d bytes)", jsMemoryLimitBytes))
 					return
 				}
@@ -375,6 +433,39 @@ func (j *JavaScriptSender) runWithExecutionLimits(run func() error) error {
 	<-done
 	j.vm.ClearInterrupt()
 	return normalizeJavaScriptError(err)
+}
+
+func (j *JavaScriptSender) currentExecContext() context.Context {
+	if j.execCtx != nil {
+		return j.execCtx
+	}
+	return context.Background()
+}
+
+func (j *JavaScriptSender) currentAsyncSlots() chan struct{} {
+	return j.asyncSlots
+}
+
+func tryAcquireAsyncSlot(slots chan struct{}) bool {
+	if slots == nil {
+		return true
+	}
+	select {
+	case slots <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func releaseAsyncSlot(slots chan struct{}) {
+	if slots == nil {
+		return
+	}
+	select {
+	case <-slots:
+	default:
+	}
 }
 
 func (j *JavaScriptSender) drainScheduledCallbacks() error {

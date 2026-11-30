@@ -427,3 +427,24 @@ func TestLoginRejectsBeforePasswordCheckWhenGlobalSlotsAreFull(t *testing.T) {
 		t.Fatalf("password check ran %d times while capacity was full", got)
 	}
 }
+
+// TestLoginFailsClosedWhenDisablePasswordLoginErrors verifies review-2026-11-30 N22.
+func TestLoginFailsClosedWhenDisablePasswordLoginErrors(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	original := getDisablePasswordLogin
+	getDisablePasswordLogin = func() (bool, error) {
+		return false, errors.New("sqlite read error")
+	}
+	t.Cleanup(func() { getDisablePasswordLogin = original })
+
+	router := gin.New()
+	router.POST("/login", Login)
+	body, _ := json.Marshal(LoginRequest{Username: "admin", Password: "secret"})
+	req := httptest.NewRequest(http.MethodPost, "/login", bytes.NewReader(body))
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 when disable_password_login lookup errors, got %d: %s", w.Code, w.Body.String())
+	}
+}

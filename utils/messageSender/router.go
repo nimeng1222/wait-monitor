@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -106,8 +107,14 @@ func RegisterProviderInstance(name, addition string) error {
 		return fmt.Errorf("failed to initialize provider %s: %w", name, err)
 	}
 	providerMu.Lock()
+	old, existed := providerRegistry[name]
 	providerRegistry[name] = provider
 	providerMu.Unlock()
+	// review-2026-11-30: destroy replaced provider outside providerMu to release
+	// any resources (timers, pools, handles) owned by the previous instance.
+	if existed && old != nil && old != provider {
+		_ = old.Destroy()
+	}
 	return nil
 }
 
@@ -182,6 +189,10 @@ func legacyProviderName() string {
 // chains (offline, traffic, ...); load and synthetic pass their rule id.
 func ResolveChain(source, ruleID string) []string {
 	route, ok := routeResolver(source, ruleID)
+	return baseChainFromRoute(route, ok)
+}
+
+func baseChainFromRoute(route models.NotificationRoute, ok bool) []string {
 	if ok && route.Enabled && len(route.Providers) > 0 {
 		return append([]string{}, route.Providers...)
 	}
@@ -192,6 +203,10 @@ func ResolveChain(source, ruleID string) []string {
 // that are not already part of the base chain.
 func ResolveEscalationChain(source, ruleID string, baseChain []string) []string {
 	route, ok := routeResolver(source, ruleID)
+	return escalationChainFromRoute(route, ok, baseChain)
+}
+
+func escalationChainFromRoute(route models.NotificationRoute, ok bool, baseChain []string) []string {
 	if !ok || !route.Enabled || len(route.EscalationProviders) == 0 {
 		return nil
 	}
@@ -263,19 +278,22 @@ func RouteEventDetailed(event RoutedEvent) (DeliveryStatus, error) {
 	if source == "" {
 		source = models.NotificationRouteSourceGeneric
 	}
-	baseChain := ResolveChain(source, event.RuleID)
+	// review-2026-11-30: resolve route once per delivery using normalized source
+	// instead of querying routeResolver up to 7 times across base/cooldown/escalation.
+	route, hasRoute := routeResolver(source, event.RuleID)
+	baseChain := baseChainFromRoute(route, hasRoute)
 	// review-2026-09-25 P3-2: an EscalationOnly sweep event does not need a
 	// base chain — the escalation tier delivers through the route's escalation
 	// providers alone. The historical "no channel configured" error still
 	// applies when neither tier has anything to send through.
-	if len(baseChain) == 0 && !escalationTierConfigured(event) {
+	if len(baseChain) == 0 && !escalationTierConfiguredForRoute(event, route, hasRoute) {
 		return DeliverySuppressed, fmt.Errorf("no notification channel configured for source %q", source)
 	}
 	// review-2026-09-25 P3-3: a confirm-only retry (escalation sent but its
 	// marker write failed) sends nothing, so the route cooldown must not
 	// postpone it; fresh sends stay subject to the cooldown.
 	confirmOnlyRetry := event.EscalationOnly && event.IncidentID != 0 && escalationSentUnconfirmed(event.IncidentID)
-	if cooldownActive(source, event.RuleID, key) && !confirmOnlyRetry {
+	if cooldownActiveForRoute(route, hasRoute, source, key) && !confirmOnlyRetry {
 		return DeliverySuppressed, nil
 	}
 
@@ -285,7 +303,7 @@ func RouteEventDetailed(event RoutedEvent) (DeliveryStatus, error) {
 		Time:       event.Time,
 		Message:    event.Message,
 		Emoji:      event.Emoji,
-		Source:     event.Source,
+		Source:     source,
 		RuleID:     event.RuleID,
 		IncidentID: event.IncidentID,
 		DedupeKey:  event.DedupeKey,
@@ -293,7 +311,7 @@ func RouteEventDetailed(event RoutedEvent) (DeliveryStatus, error) {
 	status := DeliverySuppressed
 	var baseErr error
 	if !event.EscalationOnly {
-		delivered, err := deliverThroughChain(baseChain, source, key, eventMessage, event.ApplyTemplate)
+		delivered, err := deliverThroughChain(baseChain, route, hasRoute, source, key, eventMessage, event.ApplyTemplate)
 		if err != nil {
 			baseErr = err
 		}
@@ -301,7 +319,7 @@ func RouteEventDetailed(event RoutedEvent) (DeliveryStatus, error) {
 			status = DeliveryDelivered
 		}
 	}
-	escalated, escalationErr := deliverEscalationTier(event, source, key, eventMessage)
+	escalated, escalationErr := deliverEscalationTier(event, route, hasRoute, baseChain, source, key, eventMessage)
 	if escalationErr != nil {
 		// review-2026-09-25 P3-1: once the alert itself was delivered, a failed
 		// escalation marker write is bookkeeping only — log it and keep the
@@ -329,7 +347,18 @@ func escalationTierConfigured(event RoutedEvent) bool {
 	if !event.EscalationOnly || event.IncidentID == 0 {
 		return false
 	}
-	route, ok := routeResolver(event.Source, event.RuleID)
+	source := event.Source
+	if source == "" {
+		source = models.NotificationRouteSourceGeneric
+	}
+	route, ok := routeResolver(source, event.RuleID)
+	return escalationTierConfiguredForRoute(event, route, ok)
+}
+
+func escalationTierConfiguredForRoute(event RoutedEvent, route models.NotificationRoute, ok bool) bool {
+	if !event.EscalationOnly || event.IncidentID == 0 {
+		return false
+	}
 	return ok && route.Enabled && route.EscalationMinutes > 0 && len(route.EscalationProviders) > 0
 }
 
@@ -344,12 +373,11 @@ func escalationTierConfigured(event RoutedEvent) bool {
 // sending again. The one duplicate window that cannot be closed without
 // channel-side idempotency keys is a crash/restart between a successful send
 // and its confirmation; it is documented in the design note.
-func deliverEscalationTier(event RoutedEvent, source, key string, eventMessage models.EventMessage) (bool, error) {
+func deliverEscalationTier(event RoutedEvent, route models.NotificationRoute, hasRoute bool, baseChain []string, source, key string, eventMessage models.EventMessage) (bool, error) {
 	if event.IncidentID == 0 {
 		return false, nil
 	}
-	route, ok := routeResolver(event.Source, event.RuleID)
-	if !ok || !route.Enabled || route.EscalationMinutes <= 0 || len(route.EscalationProviders) == 0 {
+	if !hasRoute || !route.Enabled || route.EscalationMinutes <= 0 || len(route.EscalationProviders) == 0 {
 		return false, nil
 	}
 	guardKey := escalationGuardKey(event.IncidentID)
@@ -366,14 +394,14 @@ func deliverEscalationTier(event RoutedEvent, source, key string, eventMessage m
 		if !escalationDueFn(event.IncidentID, route.EscalationMinutes, nowFn()) {
 			return false, nil
 		}
-		chain := ResolveEscalationChain(event.Source, event.RuleID, ResolveChain(event.Source, event.RuleID))
+		chain := escalationChainFromRoute(route, hasRoute, baseChain)
 		if len(chain) == 0 {
 			return false, nil
 		}
 		escalated := eventMessage
 		escalated.Emoji = escalateEmoji(escalated.Emoji)
 		escalated.Message = "[ESCALATED] " + escalated.Message
-		if _, err := deliverThroughChain(chain, source, key, escalated, event.ApplyTemplate); err != nil {
+		if _, err := deliverThroughChain(chain, route, hasRoute, source, key, escalated, event.ApplyTemplate); err != nil {
 			// No marker on failure: the next sweep retries the escalation.
 			return false, fmt.Errorf("escalation delivery failed for %s: %w", source, err)
 		}
@@ -387,6 +415,12 @@ func deliverEscalationTier(event RoutedEvent, source, key string, eventMessage m
 	}
 	escalationClearSentUnconfirmed(event.IncidentID)
 	return claimed, nil
+}
+
+// ClearEscalationUnconfirmed removes any cached sent-unconfirmed escalation
+// state for a resolved or deleted incident. review-2026-11-30
+func ClearEscalationUnconfirmed(incidentID uint) {
+	escalationClearSentUnconfirmed(incidentID)
 }
 
 func escalationGuardKey(incidentID uint) string {
@@ -409,7 +443,7 @@ func escalationClearSentUnconfirmed(incidentID uint) {
 // deliverThroughChain sends through one ordered chain, stopping at the first
 // success. It reports whether a channel accepted the message; the returned
 // error names every tried provider and the final reason.
-func deliverThroughChain(chain []string, source, dedupeKey string, event models.EventMessage, applyTemplate bool) (bool, error) {
+func deliverThroughChain(chain []string, route models.NotificationRoute, hasRoute bool, source, dedupeKey string, event models.EventMessage, applyTemplate bool) (bool, error) {
 	var lastErr error
 	tried := make([]string, 0, len(chain))
 	for _, name := range chain {
@@ -424,7 +458,7 @@ func deliverThroughChain(chain []string, source, dedupeKey string, event models.
 			lastErr = scrubbed
 			continue
 		}
-		recordCooldown(source, event.RuleID, dedupeKey)
+		recordCooldownForRoute(route, hasRoute, source, dedupeKey)
 		auditLogFn("", "", "Notification sent via "+name+": "+event.Event, "info")
 		return true, nil
 	}
@@ -433,22 +467,50 @@ func deliverThroughChain(chain []string, source, dedupeKey string, event models.
 	return false, finalErr
 }
 
+// embeddedURLPattern catches http(s) URLs embedded in plain/%v-formatted or
+// third-party errors that do not wrap *url.Error. review-2026-11-30 P1-6
+var embeddedURLPattern = regexp.MustCompile(`https?://[^\s"'<>` + "`" + `]+`)
+
 // scrubSendError returns an error whose text no longer carries credentials.
 // Providers build send failures from *url.Error, which always prints the full
 // request URL — including query tokens (webhook keys) and path credentials
-// (ServerChan sendkeys). Each embedded URL is reduced to scheme://host so the
-// operation and transport cause stay diagnosable. review-2026-09-25 P2
+// (ServerChan sendkeys). We inspect error trees via errors.As (and multi-unwrap)
+// AND apply a regex URL-redaction fallback so even %v-formatted or third-party
+// errors can never leak credentials into logs or audit records.
+// review-2026-09-25 P2; review-2026-11-30 P1-6
 func scrubSendError(err error) error {
 	if err == nil {
 		return nil
 	}
 	text := err.Error()
-	for current := err; current != nil; current = errors.Unwrap(current) {
-		if urlErr, ok := current.(*url.Error); ok && urlErr.URL != "" {
-			text = strings.ReplaceAll(text, urlErr.URL, redactTransportURL(urlErr.URL))
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) && urlErr != nil && urlErr.URL != "" {
+		text = strings.ReplaceAll(text, urlErr.URL, redactTransportURL(urlErr.URL))
+	}
+	scrubURLErrorsInTree(err, &text)
+	text = embeddedURLPattern.ReplaceAllStringFunc(text, func(match string) string {
+		trimmed := strings.TrimRight(match, ".,;:)]}")
+		suffix := match[len(trimmed):]
+		return redactTransportURL(trimmed) + suffix
+	})
+	return errors.New(text)
+}
+
+func scrubURLErrorsInTree(err error, text *string) {
+	if err == nil {
+		return
+	}
+	if urlErr, ok := err.(*url.Error); ok && urlErr.URL != "" {
+		*text = strings.ReplaceAll(*text, urlErr.URL, redactTransportURL(urlErr.URL))
+	}
+	switch unwrapped := err.(type) {
+	case interface{ Unwrap() error }:
+		scrubURLErrorsInTree(unwrapped.Unwrap(), text)
+	case interface{ Unwrap() []error }:
+		for _, child := range unwrapped.Unwrap() {
+			scrubURLErrorsInTree(child, text)
 		}
 	}
-	return errors.New(text)
 }
 
 // redactTransportURL keeps only scheme and host; the path and query of
@@ -684,17 +746,25 @@ func endInFlight(key string) {
 
 func cooldownActive(source, ruleID, key string) bool {
 	route, ok := routeResolver(source, ruleID)
+	return cooldownActiveForRoute(route, ok, source, key)
+}
+
+func cooldownActiveForRoute(route models.NotificationRoute, ok bool, source, key string) bool {
 	if !ok || !route.Enabled || route.CooldownSeconds <= 0 {
 		return false
 	}
 	cooldownMu.Lock()
 	defer cooldownMu.Unlock()
-	until, ok := cooldowns[source+"|"+key]
-	return ok && until.After(nowFn())
+	until, exists := cooldowns[source+"|"+key]
+	return exists && until.After(nowFn())
 }
 
 func recordCooldown(source, ruleID, key string) {
 	route, ok := routeResolver(source, ruleID)
+	recordCooldownForRoute(route, ok, source, key)
+}
+
+func recordCooldownForRoute(route models.NotificationRoute, ok bool, source, key string) {
 	if !ok || !route.Enabled || route.CooldownSeconds <= 0 {
 		return
 	}
@@ -702,13 +772,29 @@ func recordCooldown(source, ruleID, key string) {
 	defer cooldownMu.Unlock()
 	now := nowFn()
 	cooldowns[source+"|"+key] = now.Add(time.Duration(route.CooldownSeconds) * time.Second)
-	// 长时间运行的进程会累积大量冷却条目：超过阈值时顺手清掉已过期的，
-	// 避免这张表只涨不缩（in-flight 表由 defer 保证有界，不需要清理）。
+	// 长时间运行的进程会累积大量冷却条目：超过阈值时先清掉已过期的，
+	// 若仍超过上限则淘汰最早过期的条目，保证内存严格有界。review-2026-11-30
 	if len(cooldowns) > maxCooldownEntries {
 		for entry, until := range cooldowns {
 			if !until.After(now) {
 				delete(cooldowns, entry)
 			}
+		}
+		for len(cooldowns) > maxCooldownEntries {
+			var oldestKey string
+			var oldestUntil time.Time
+			first := true
+			for entry, until := range cooldowns {
+				if first || until.Before(oldestUntil) {
+					oldestKey = entry
+					oldestUntil = until
+					first = false
+				}
+			}
+			if first {
+				break
+			}
+			delete(cooldowns, oldestKey)
 		}
 	}
 }

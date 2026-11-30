@@ -4,11 +4,29 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
+	"io"
 	"net/http"
 	"net/url"
+	"os"
+	"strings"
+	"time"
 
+	"github.com/wait/wait/utils/httpguard"
 	"github.com/wait/wait/utils/messageSender/factory"
 )
+
+const maxTelegramResponseBytes = 64 << 10
+
+func newTelegramClient() *http.Client {
+	// review-2026-11-30 P2-1/P2-2: enforce SSRF guard, credential redirect origin check,
+	// and bounded timeout; honor WAIT_ALLOW_PRIVATE_WEBHOOK for self-hosted Bot API proxies.
+	client := httpguard.NewCredentialClient(30 * time.Second)
+	if strings.EqualFold(os.Getenv("WAIT_ALLOW_PRIVATE_WEBHOOK"), "true") {
+		client.Transport = http.DefaultTransport
+	}
+	return client
+}
 
 type TelegramSender struct {
 	Addition
@@ -33,9 +51,12 @@ func (t *TelegramSender) Destroy() error {
 }
 
 func (t *TelegramSender) SendTextMessage(message, title string) error {
-	fullMessage := message
+	// review-2026-11-30 P2-9: escape HTML entities before formatting with parse_mode=HTML
+	// so alert text containing <, >, & cannot inject markup or fail Telegram HTML parsing.
+	escapedMessage := html.EscapeString(message)
+	fullMessage := escapedMessage
 	if title != "" {
-		fullMessage = fmt.Sprintf("<b>%s</b>\n%s", title, message)
+		fullMessage = fmt.Sprintf("<b>%s</b>\n%s", html.EscapeString(title), escapedMessage)
 	}
 
 	if fullMessage == "" {
@@ -54,9 +75,16 @@ func (t *TelegramSender) SendTextMessage(message, title string) error {
 		data.Set("message_thread_id", t.Addition.MessageThreadID)
 	}
 
-	resp, err := http.PostForm(endpoint, data)
+	req, err := http.NewRequest(http.MethodPost, endpoint, strings.NewReader(data.Encode()))
 	if err != nil {
-		return fmt.Errorf("failed to send message: %v", err)
+		return fmt.Errorf("failed to create request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+
+	resp, err := newTelegramClient().Do(req)
+	if err != nil {
+		// review-2026-11-30 P1-6: preserve error chain with %w.
+		return fmt.Errorf("failed to send message: %w", err)
 	}
 	defer resp.Body.Close()
 
@@ -68,7 +96,7 @@ func (t *TelegramSender) SendTextMessage(message, title string) error {
 		Ok          bool   `json:"ok"`
 		Description string `json:"description"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxTelegramResponseBytes)).Decode(&result); err != nil {
 		return err
 	}
 

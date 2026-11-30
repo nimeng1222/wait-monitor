@@ -6,7 +6,7 @@ WORKDIR /app
 ARG TARGETOS
 ARG TARGETARCH
 
-RUN apk add --no-cache tzdata \
+RUN apk add --no-cache ca-certificates tzdata \
     && addgroup -S wait \
     && adduser -S -G wait wait
 
@@ -30,6 +30,9 @@ ENV GOMEMLIMIT=400MiB
 ENV GOGC=200
 
 EXPOSE 25774
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD wget -qO- http://127.0.0.1:25774/ping || exit 1
 
 USER wait
 

@@ -13,7 +13,6 @@ import (
 	"github.com/wait/wait/api"
 	"github.com/wait/wait/common"
 	"github.com/wait/wait/database/clients"
-	"github.com/wait/wait/database/models"
 	"github.com/wait/wait/database/trafficstate"
 )
 
@@ -167,22 +166,16 @@ func prepareClientReport(uuid string, report common.Report, now time.Time) (comm
 }
 
 // feedTrafficState 把一条已准入的上报同步给 hub 侧流量状态机（流量月结上收
-// hub，review-2026-10-05）。客户端元数据（TrafficResetType 等）走带 TTL 缓存
-// 的批量查询；查不到时以零值 Client 同步（等价无结算窗口，生命周期累计），
-// 之后窗口信息恢复时由窗口滚动逻辑自动纠正。状态机故障不阻断上报接收。
-// 老 agent（无 bootId）不参与状态机，直接跳过，避免无谓的客户端查询。
+// hub，review-2026-10-05）。客户端元数据（TrafficResetType 等）走 O(1) TTL 缓存
+// 查询；缓存/DB 故障或节点已删除时跳过状态初始化，避免创建无窗口初始态覆盖
+// records 基线（review-2026-11-30 P2-15）。老 agent（无 bootId）直接跳过。
 func feedTrafficState(uuid string, report common.Report) {
 	if report.Network.BootID == "" {
 		return
 	}
-	client := models.Client{}
-	if clientList, err := clients.GetAllClientBasicInfoCached(); err == nil {
-		for i := range clientList {
-			if clientList[i].UUID == uuid {
-				client = clientList[i]
-				break
-			}
-		}
+	client, found, err := clients.GetClientBasicInfoCachedByUUID(uuid)
+	if err != nil || !found {
+		return
 	}
 	trafficstate.SyncReport(uuid, client, &report)
 }

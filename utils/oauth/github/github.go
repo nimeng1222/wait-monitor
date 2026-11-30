@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -11,6 +12,8 @@ import (
 	"github.com/wait/wait/utils"
 	"github.com/wait/wait/utils/oauth/factory"
 )
+
+var githubHTTPClient = factory.HTTPClient
 
 func init() {
 
@@ -71,13 +74,15 @@ func (g *Github) OnCallback(ctx *gin.Context, state string, query map[string]str
 
 	requestCtx, cancel := factory.RequestContext(ctx.Request.Context())
 	defer cancel()
-	client := factory.HTTPClient()
-	req, err := http.NewRequestWithContext(requestCtx, http.MethodPost, tokenURL, nil)
+	client := githubHTTPClient()
+	// review-2026-11-30 P1-5: send client_id/client_secret/code in the POST form body
+	// instead of URL query string so credentials do not leak into URLs or transport errors.
+	req, err := http.NewRequestWithContext(requestCtx, http.MethodPost, tokenURL, strings.NewReader(data.Encode()))
 	if err != nil {
 		return factory.OidcCallback{}, fmt.Errorf("failed to prepare access token request")
 	}
-	req.URL.RawQuery = data.Encode()
 	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 
 	resp, err := client.Do(req)
 	if err != nil {
@@ -113,6 +118,10 @@ func (g *Github) OnCallback(ctx *gin.Context, state string, query map[string]str
 	var githubUser GitHubUser
 	if err := factory.DecodeJSONResponse(userResp, &githubUser); err != nil {
 		return factory.OidcCallback{}, fmt.Errorf("failed to parse user info response: %v", err)
+	}
+	// review-2026-11-30 P1-5: reject missing/non-positive GitHub user IDs.
+	if githubUser.ID <= 0 {
+		return factory.OidcCallback{}, fmt.Errorf("invalid GitHub user ID")
 	}
 
 	return factory.OidcCallback{UserId: fmt.Sprintf("%d", githubUser.ID)}, nil

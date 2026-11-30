@@ -107,7 +107,8 @@ func CreateOpenAIRelay(relay *models.OpenAIRelay, checks []models.SyntheticCheck
 }
 
 func UpdateOpenAIRelay(relay models.OpenAIRelay, desired []models.SyntheticCheck) error {
-	return getDB().Transaction(func(tx *gorm.DB) error {
+	var deletedIncidentIDs []uint
+	err := getDB().Transaction(func(tx *gorm.DB) error {
 		var existingRelay models.OpenAIRelay
 		if err := tx.First(&existingRelay, relay.Id).Error; err != nil {
 			return err
@@ -178,24 +179,37 @@ func UpdateOpenAIRelay(relay models.OpenAIRelay, desired []models.SyntheticCheck
 			if _, ok := kept[check.Id]; ok {
 				continue
 			}
-			if err := deleteSyntheticCheckTx(tx, check.Id); err != nil {
+			ids, err := deleteSyntheticCheckTx(tx, check.Id)
+			if err != nil {
 				return err
 			}
+			deletedIncidentIDs = append(deletedIncidentIDs, ids...)
 		}
 		return nil
 	})
+	// review-2026-11-30: notify dashboard & listeners when removed model checks deleted incidents.
+	if err == nil && len(deletedIncidentIDs) > 0 {
+		notifyIncidentChanged()
+		for _, incidentID := range deletedIncidentIDs {
+			notifyIncidentResolved(incidentID)
+		}
+	}
+	return err
 }
 
 func DeleteOpenAIRelay(id uint) error {
-	return getDB().Transaction(func(tx *gorm.DB) error {
+	var deletedIncidentIDs []uint
+	err := getDB().Transaction(func(tx *gorm.DB) error {
 		var checks []models.SyntheticCheck
 		if err := tx.Where("open_ai_relay_id = ? AND type = ?", id, "openai").Find(&checks).Error; err != nil {
 			return err
 		}
 		for _, check := range checks {
-			if err := deleteSyntheticCheckTx(tx, check.Id); err != nil {
+			ids, err := deleteSyntheticCheckTx(tx, check.Id)
+			if err != nil {
 				return err
 			}
+			deletedIncidentIDs = append(deletedIncidentIDs, ids...)
 		}
 		result := tx.Delete(&models.OpenAIRelay{}, id)
 		if result.Error != nil {
@@ -206,6 +220,14 @@ func DeleteOpenAIRelay(id uint) error {
 		}
 		return nil
 	})
+	// review-2026-11-30: notify dashboard & listeners when relay deletion removes incidents.
+	if err == nil && len(deletedIncidentIDs) > 0 {
+		notifyIncidentChanged()
+		for _, incidentID := range deletedIncidentIDs {
+			notifyIncidentResolved(incidentID)
+		}
+	}
+	return err
 }
 
 func ListResultsSince(checkID uint, since time.Time, limit int) ([]models.SyntheticResult, error) {
@@ -254,23 +276,34 @@ func GetOpenAIResultWindow(checkID uint, since24H, since7D time.Time) (OpenAIRes
 	return window, nil
 }
 
-func deleteSyntheticCheckTx(tx *gorm.DB, id uint) error {
+func deleteSyntheticCheckTx(tx *gorm.DB, id uint) ([]uint, error) {
 	if err := tx.Where("check_id = ?", id).Delete(&models.SyntheticResult{}).Error; err != nil {
-		return err
+		return nil, err
 	}
+	checkIDText := strconv.FormatUint(uint64(id), 10)
 	var incidentIDs []uint
 	if err := tx.Model(&models.Incident{}).
-		Where("fingerprint = ?", fmt.Sprintf("synthetic:%s", strconv.FormatUint(uint64(id), 10))).
+		Where("fingerprint = ?", fmt.Sprintf("synthetic:%s", checkIDText)).
 		Pluck("id", &incidentIDs).Error; err != nil {
-		return err
+		return nil, err
 	}
 	if len(incidentIDs) > 0 {
 		if err := tx.Where("incident_id IN ?", incidentIDs).Delete(&models.IncidentEvent{}).Error; err != nil {
-			return err
+			return nil, err
+		}
+		if err := tx.Where("id IN ?", incidentIDs).Delete(&models.Incident{}).Error; err != nil {
+			return nil, err
 		}
 	}
-	if err := tx.Where("id IN ?", incidentIDs).Delete(&models.Incident{}).Error; err != nil {
-		return err
+	// review-2026-11-30: clean up orphan rule-specific notification routes for deleted synthetic checks.
+	if tx.Migrator().HasTable(&models.NotificationRoute{}) {
+		if err := tx.Where("source = ? AND rule_id = ?", models.NotificationRouteSourceSynthetic, checkIDText).
+			Delete(&models.NotificationRoute{}).Error; err != nil {
+			return nil, err
+		}
 	}
-	return tx.Delete(&models.SyntheticCheck{}, id).Error
+	if err := tx.Delete(&models.SyntheticCheck{}, id).Error; err != nil {
+		return nil, err
+	}
+	return incidentIDs, nil
 }

@@ -5,15 +5,39 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"os"
 	"strings"
 	"time"
+
+	"github.com/wait/wait/utils/httpguard"
 )
 
 const (
 	DefaultHTTPTimeout = 15 * time.Second
 	MaxResponseBytes   = 1 << 20
+
+	// oauthAllowPrivateEndpointsEnv 允许 OAuth 出站访问私网/回环地址。
+	// 默认关闭：generic provider 的 AuthURL/TokenURL/UserInfoURL 由管理员填写，
+	// 出站必须默认拒绝内网与云元数据地址，避免"管理员权限被弱化利用"时
+	// 成为进入内网的一跳（review-2026-10-25 D4）。自建内网 IdP（公司 Keycloak
+	// 等）需要显式开启，启动时会打印 [DANGER] 提示。
+	oauthAllowPrivateEndpointsEnv = "WAIT_OAUTH_ALLOW_PRIVATE_ENDPOINTS"
 )
+
+// AllowPrivateOAuthEndpoints 报告是否显式允许 OAuth 访问私网端点（供启动日志告警）。
+func AllowPrivateOAuthEndpoints() bool {
+	return strings.EqualFold(strings.TrimSpace(os.Getenv(oauthAllowPrivateEndpointsEnv)), "true")
+}
+
+func oauthDialContext() func(ctx context.Context, network, address string) (net.Conn, error) {
+	if AllowPrivateOAuthEndpoints() {
+		dialer := &net.Dialer{Timeout: 30 * time.Second}
+		return dialer.DialContext
+	}
+	return httpguard.PublicOnlyDialContext
+}
 
 var sharedHTTPClient = NewHTTPClient(DefaultHTTPTimeout)
 
@@ -51,6 +75,12 @@ func NewHTTPClient(timeout time.Duration) *http.Client {
 		timeout = DefaultHTTPTimeout
 	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
+	// review-2026-11-30 P2-2: disable environment HTTP proxies so HTTP_PROXY/HTTPS_PROXY
+	// cannot bypass PublicOnlyDialContext SSRF protection.
+	transport.Proxy = nil
+	// 出站拨号统一走 httpguard：解析后校验地址、按已校验 IP 连接（防 DNS
+	// rebinding），默认拒绝内网/回环/云元数据网段。review-2026-10-25 D4
+	transport.DialContext = oauthDialContext()
 	transport.MaxIdleConns = 16
 	transport.MaxIdleConnsPerHost = 4
 	transport.MaxConnsPerHost = 8

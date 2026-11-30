@@ -91,7 +91,8 @@ func exchangeTempShareToken(c *gin.Context) bool {
 
 	expiresAt, expireErr := config.GetAs[int64](config.TemporyShareTokenExpireAtKey, 0)
 	storedToken, tokenErr := config.GetAs[string](config.TemporyShareTokenKey, "")
-	if expireErr != nil || tokenErr != nil || expiresAt <= time.Now().Unix() || !sharetoken.Matches(tempKey, storedToken) {
+	// 存储值可能是哈希（新格式）或历史明文令牌（review-2026-10-25 D3）。
+	if expireErr != nil || tokenErr != nil || expiresAt <= time.Now().Unix() || !sharetoken.MatchesStored(tempKey, storedToken) {
 		auditTempShareExchange(clientIP, "", "failed temporary share token exchange", "auth")
 		return true
 	}
@@ -106,7 +107,8 @@ func exchangeTempShareToken(c *gin.Context) bool {
 func replaceOrInjectTitle(htmlStr string, escapedTitle string) string {
 	titleTag := "<title>" + escapedTitle + "</title>"
 	if titleTagPattern.MatchString(htmlStr) {
-		return titleTagPattern.ReplaceAllString(htmlStr, titleTag)
+		// review-2026-11-30 P3: use ReplaceAllLiteralString so $ sequences in site title are not expanded.
+		return titleTagPattern.ReplaceAllLiteralString(htmlStr, titleTag)
 	}
 	return strings.Replace(htmlStr, "</head>", titleTag+"</head>", 1)
 }
@@ -114,7 +116,8 @@ func replaceOrInjectTitle(htmlStr string, escapedTitle string) string {
 func replaceOrInjectDescription(htmlStr string, escapedDescription string) string {
 	descriptionTag := `<meta name="description" content="` + escapedDescription + `" />`
 	if metaDescriptionPattern.MatchString(htmlStr) {
-		return metaDescriptionPattern.ReplaceAllString(htmlStr, descriptionTag)
+		// review-2026-11-30 P3: use ReplaceAllLiteralString so $ sequences in site description are not expanded.
+		return metaDescriptionPattern.ReplaceAllLiteralString(htmlStr, descriptionTag)
 	}
 	return strings.Replace(htmlStr, "</head>", descriptionTag+"</head>", 1)
 }

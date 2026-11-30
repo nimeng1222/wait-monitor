@@ -220,12 +220,14 @@ func normalizeTZOffset(raw string) *int {
 var mjpegStreams atomic.Int64
 
 var (
-	fontFace     font.Face
-	fontFaceBold font.Face
-	fontReady    bool
-	fontError    error
-	fontMutex    sync.RWMutex
-	fontOnce     sync.Once
+	// review-2026-11-30 P1-1: store the immutable parsed *opentype.Font instead of
+	// shared font.Face instances (opentype.Face mutates internal buffers during
+	// Glyph/Bounds calls and is not safe for concurrent use across goroutines).
+	parsedFont *opentype.Font
+	fontReady  bool
+	fontError  error
+	fontMutex  sync.RWMutex
+	fontOnce   sync.Once
 
 	// 基础字体（内嵌字体解析失败时的回退渲染，仅 ASCII）
 	basicFace = basicfont.Face7x13
@@ -289,12 +291,14 @@ func loadFontFromBytes(data []byte) (err error) {
 		}
 	}()
 
-	parsedFont, err := opentype.Parse(data)
+	f, err := opentype.Parse(data)
 	if err != nil {
 		return fmt.Errorf("failed to parse embedded font: %w", err)
 	}
 
-	face, err := opentype.NewFace(parsedFont, &opentype.FaceOptions{
+	// 验证字体可以构造所需的两种字号 face，然后立即释放；每次渲染独立创建 face，
+	// 避免跨 goroutine 并发复用有状态的 *opentype.Face（review-2026-11-30 P1-1）。
+	face, err := opentype.NewFace(f, &opentype.FaceOptions{
 		Size:    fontSize,
 		DPI:     72,
 		Hinting: font.HintingFull,
@@ -302,8 +306,9 @@ func loadFontFromBytes(data []byte) (err error) {
 	if err != nil {
 		return fmt.Errorf("failed to create font face: %w", err)
 	}
+	_ = face.Close()
 
-	boldFace, err := opentype.NewFace(parsedFont, &opentype.FaceOptions{
+	boldFace, err := opentype.NewFace(f, &opentype.FaceOptions{
 		Size:    titleFontSize,
 		DPI:     72,
 		Hinting: font.HintingFull,
@@ -311,10 +316,40 @@ func loadFontFromBytes(data []byte) (err error) {
 	if err != nil {
 		return fmt.Errorf("failed to create title font face: %w", err)
 	}
+	_ = boldFace.Close()
 
-	fontFace = face
-	fontFaceBold = boldFace
+	parsedFont = f
 	return nil
+}
+
+// newRenderFontFaces 为单次渲染创建独立的 normal/bold face。
+// opentype.Font 解析后只读，可并发安全地创建多个 Face；每个 Face 内部持有可变缓冲，
+// 不得在并发渲染间共享。review-2026-11-30 P1-1
+func newRenderFontFaces(f *opentype.Font) (normalFace font.Face, boldFace font.Face, cleanup func(), err error) {
+	if f == nil {
+		return nil, nil, func() {}, fmt.Errorf("font not loaded")
+	}
+	normalFace, err = opentype.NewFace(f, &opentype.FaceOptions{
+		Size:    fontSize,
+		DPI:     72,
+		Hinting: font.HintingFull,
+	})
+	if err != nil {
+		return nil, nil, func() {}, err
+	}
+	boldFace, err = opentype.NewFace(f, &opentype.FaceOptions{
+		Size:    titleFontSize,
+		DPI:     72,
+		Hinting: font.HintingFull,
+	})
+	if err != nil {
+		_ = normalFace.Close()
+		return nil, nil, func() {}, err
+	}
+	return normalFace, boldFace, func() {
+		_ = normalFace.Close()
+		_ = boldFace.Close()
+	}, nil
 }
 
 // MjpegLiveHandler 处理 MJPEG 流请求
@@ -484,16 +519,22 @@ func renderFrameBytes(ctx context.Context, lang string, tzOffset *int) ([]byte, 
 			delete(frameCache, k)
 		}
 	}
+	// review-2026-11-30 P1-1: snapshot live cache keys while holding frameCacheMu
+	// so pruning cacheRenderMu below never reads frameCache without synchronization.
+	liveKeys := make(map[string]struct{}, len(frameCache))
+	for k := range frameCache {
+		liveKeys[k] = struct{}{}
+	}
 	frameCacheMu.Unlock()
 
 	// 顺带清理 cacheRenderMu（review-P2 #42）：原实现只清 frameCache，
 	// cacheRenderMu 只增不删，每个新 tz_offset 都会留下一个 *cacheRenderMutex。
-	// 这里在 frameCache 清理后，去掉 cacheRenderMu 里 frameCache 已不存在、
+	// 这里在 frameCache 清理后，去掉 cacheRenderMu 里 frameCache 快照中已不存在、
 	// 且当前没有任何 goroutine 持有其指针（refs == 0）的 key。
 	// refs 与本循环都在 cacheKeysMu 下，所以"判断为 0"和"删除"之间没有窗口。
 	cacheKeysMu.Lock()
 	for k, mu := range cacheRenderMu {
-		if _, ok := frameCache[k]; ok {
+		if _, ok := liveKeys[k]; ok {
 			continue
 		}
 		if mu == nil || mu.refs == 0 {
@@ -631,9 +672,16 @@ func renderStatusTable(ctx context.Context, lang string, tzOffset *int, fontErr 
 	// 标题
 	siteName, _ := conf.GetAs[string](conf.SitenameKey, "wait")
 	fontMutex.RLock()
-	boldFace := fontFaceBold
-	normalFace := fontFace
+	baseFont := parsedFont
 	fontMutex.RUnlock()
+
+	// review-2026-11-30 P1-1: per-render font faces eliminate data races on
+	// opentype.Face's internal glyph/rasterizer buffers.
+	normalFace, boldFace, closeFaces, faceErr := newRenderFontFaces(baseFont)
+	if faceErr != nil {
+		return renderStatusTableWithBasicFont(ctx, lang, tzOffset, faceErr)
+	}
+	defer closeFaces()
 
 	drawString(img, siteName, padding+5, y+titleFontSize, color.Black, boldFace)
 	y += headerHeight

@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -19,6 +20,7 @@ import (
 	"github.com/wait/wait/database/auditlog"
 	"github.com/wait/wait/database/clients"
 	logutil "github.com/wait/wait/utils/log"
+	"github.com/wait/wait/utils/ratelimit"
 	"github.com/wait/wait/utils/sharetoken"
 	"gorm.io/gorm"
 )
@@ -27,6 +29,13 @@ const (
 	RoleAdmin  = "admin"
 	RoleClient = "client"
 	RoleGuest  = "guest"
+
+	// APIKeyScopeKey optionally restricts the panel API key to read-only admin
+	// operations ("readonly") instead of the backwards-compatible default ("full").
+	// review-2026-11-30 D1
+	APIKeyScopeKey      = "api_key_scope"
+	APIKeyScopeFull     = "full"
+	APIKeyScopeReadOnly = "readonly"
 )
 
 type clientTokenSource string
@@ -40,6 +49,13 @@ const (
 
 var allowLegacyClientTokenTransport = func() bool {
 	return strings.EqualFold(os.Getenv("WAIT_ALLOW_LEGACY_CLIENT_TOKEN_TRANSPORT"), "true")
+}
+
+// LegacyClientTokenTransportEnabled reports whether legacy query/body client
+// token transport is enabled (used for startup [DANGER] warning logging).
+// review-2026-11-30 P3
+func LegacyClientTokenTransportEnabled() bool {
+	return allowLegacyClientTokenTransport()
 }
 
 func legacyClientTokenTransportAllowedForPath(path string) bool {
@@ -138,33 +154,103 @@ func GetRole(c *gin.Context) string {
 	return RoleGuest
 }
 
+// RequireAPIKeyPolicy enforces defense-in-depth restrictions on API-key-authenticated
+// admin requests (review-2026-11-30 D1):
+//  1. High-risk host/auth-impacting routes (backup restore upload, message-sender
+//     configuration, and OIDC configuration) always require an interactive admin
+//     session rather than a static API key.
+//  2. When api_key_scope="readonly", API keys are restricted to GET/HEAD requests.
+func RequireAPIKeyPolicy() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if !IsAPIKeyRequest(c) {
+			c.Next()
+			return
+		}
+		if isHighRiskAPIKeyRoute(c.Request.Method, c.Request.URL.Path) {
+			RespondError(c, http.StatusForbidden, "This operation requires an interactive administrator session, not an API key")
+			c.Abort()
+			return
+		}
+		scope, err := config.GetAs[string](APIKeyScopeKey, APIKeyScopeFull)
+		if err != nil {
+			RespondErrorInternal(c, http.StatusInternalServerError, "Failed to read API key policy", err)
+			c.Abort()
+			return
+		}
+		if strings.EqualFold(strings.TrimSpace(scope), APIKeyScopeReadOnly) {
+			if c.Request.Method != http.MethodGet && c.Request.Method != http.MethodHead {
+				RespondError(c, http.StatusForbidden, "API key is restricted to read-only operations")
+				c.Abort()
+				return
+			}
+		}
+		c.Next()
+	}
+}
+
+func isHighRiskAPIKeyRoute(method, path string) bool {
+	if method != http.MethodPost && method != http.MethodPut && method != http.MethodDelete && method != http.MethodPatch {
+		return false
+	}
+	clean := strings.TrimRight(path, "/")
+	switch clean {
+	case "/api/admin/upload/backup",
+		"/api/admin/settings/message-sender",
+		"/api/admin/settings/oidc":
+		return true
+	default:
+		return false
+	}
+}
+
 // --- 私有站点访问控制 ---
 
+// review-2026-11-30 P2-3: split exact vs prefix allowlists and remove
+// "/api/public/incidents/summary" so private-site mode protects incident summaries
+// and future "/api/public/*" subpaths cannot accidentally bypass private_site=true.
+var publicExactPaths = map[string]struct{}{
+	"/ping":                  {},
+	"/api/public":            {},
+	"/api/login":             {},
+	"/api/me":                {},
+	"/api/oauth":             {},
+	"/api/oauth_callback":    {},
+	"/api/oauth/2fa":         {},
+	"/api/oauth/2fa/cancel":  {},
+	"/api/version":           {},
+}
+
 var publicPaths = []string{
-	"/ping",
-	"/api/public",
-	"/api/login",
-	"/api/me",
-	"/api/oauth",
-	"/api/oauth_callback",
-	"/api/version",
-	"/api/public/incidents/summary",
-	// "/api/recent" 曾经在这里，但它返回的是节点完整的实时上报缓冲区
-	// （CPU/内存/交换/磁盘/负载/网络计数器/进程与连接数）。前缀白名单会在
-	// privateSite 判断之前就放行，于是私有站点模式对它完全无效：任何知道
-	// 节点 UUID 的人不带 cookie 也能读到全部遥测。它的同类接口
-	// （/api/nodes、/api/records/*、/api/rpc2）都没有被白名单，行为本就不一致。
-	// review-2026-07-26 P1-4
 	"/api/admin",    // 由 RequireRole 处理
 	"/api/clients/", // 由 RequireRole 处理
 }
 
+func isPublicPath(path string) bool {
+	if _, ok := publicExactPaths[path]; ok {
+		return true
+	}
+	for _, p := range publicPaths {
+		if strings.HasPrefix(path, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// tempKeyCookieLimiter rate-limits failed temp_key cookie attempts per IP
+// (review-2026-11-30 P3). Valid cookies reset the caller's failure counter.
+var tempKeyCookieLimiter = ratelimit.New(
+	ratelimit.WithMaxBurst(10),
+	ratelimit.WithWindow(time.Minute),
+)
+
 // PrivateSiteMiddleware 私有站点访问控制。
-// 依赖 IdentityMiddleware 已设置的 role，对未认证的访客在私有站点模式下进行拦截。
+// 依赖 IdentityMiddleware 已设置的 role；私有仪表盘只允许管理员或有效分享凭据。
 func PrivateSiteMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		// 已认证用户直接放行
-		if GetRole(c) != RoleGuest {
+		// Agent 凭据只授权上报与自身任务，不能解锁私有仪表盘。
+		// 公开模式的字段与展示保持不变。review-2026-10-24 S01
+		if GetRole(c) == RoleAdmin {
 			c.Next()
 			return
 		}
@@ -172,11 +258,9 @@ func PrivateSiteMiddleware() gin.HandlerFunc {
 		path := c.Request.URL.Path
 
 		// 公开路径直接放行
-		for _, p := range publicPaths {
-			if strings.HasPrefix(path, p) {
-				c.Next()
-				return
-			}
+		if isPublicPath(path) {
+			c.Next()
+			return
 		}
 
 		// 非 API 路径直接放行（静态资源等）
@@ -198,7 +282,18 @@ func PrivateSiteMiddleware() gin.HandlerFunc {
 		}
 
 		// 临时访问许可
-		if hasTempAccess(c) {
+		allowed, retryAfter := checkTempAccess(c)
+		if retryAfter > 0 {
+			seconds := int((retryAfter + time.Second - 1) / time.Second)
+			if seconds < 1 {
+				seconds = 1
+			}
+			c.Header("Retry-After", strconv.Itoa(seconds))
+			RespondError(c, http.StatusTooManyRequests, "Too many temporary share attempts, please retry later")
+			c.Abort()
+			return
+		}
+		if allowed {
 			c.Next()
 			return
 		}
@@ -209,22 +304,38 @@ func PrivateSiteMiddleware() gin.HandlerFunc {
 }
 
 func hasTempAccess(c *gin.Context) bool {
+	allowed, _ := checkTempAccess(c)
+	return allowed
+}
+
+func checkTempAccess(c *gin.Context) (bool, time.Duration) {
 	tempKey, err := c.Cookie("temp_key")
-	if err != nil {
-		return false
+	if err != nil || tempKey == "" {
+		return false, 0
+	}
+	clientIP := c.ClientIP()
+	if permitted, retryAfter := tempKeyCookieLimiter.Allow(clientIP); !permitted {
+		auditlog.Log(clientIP, "", "temporary share cookie verification rate limited", "auth")
+		return false, retryAfter
 	}
 	expireAt, err := config.GetAs[int64]("tempory_share_token_expire_at", 0)
 	if err != nil {
-		return false
+		return false, 0
 	}
 	allowKey, err := config.GetAs[string]("tempory_share_token", "")
 	if err != nil {
-		return false
+		return false, 0
 	}
-	if !sharetoken.Matches(tempKey, allowKey) {
-		return false
+	// 存储值可能是哈希（新格式）或历史明文令牌，MatchesStored 两者都兼容。
+	// review-2026-10-25 D3
+	if !sharetoken.MatchesStored(tempKey, allowKey) {
+		return false, 0
 	}
-	return expireAt > time.Now().Unix()
+	if expireAt <= time.Now().Unix() {
+		return false, 0
+	}
+	tempKeyCookieLimiter.Reset(clientIP)
+	return true, 0
 }
 
 func extractClientToken(c *gin.Context) (string, clientTokenSource) {
@@ -283,6 +394,16 @@ func checkTokenAndGetUUID(token string) (string, error) {
 		return "", err
 	}
 	return uuid, nil
+}
+
+// RevalidateClientIdentity closes the authentication-to-stream-registration
+// race using a fresh database check after the stream joins the revocation
+// registry. Keep the same header/legacy credential transport policy as initial
+// authentication. review-2026-10-23 R02
+func RevalidateClientIdentity(c *gin.Context) bool {
+	token, _ := extractClientToken(c)
+	valid, err := clients.ClientTokenMatches(ClientUUIDFromContext(c), token)
+	return err == nil && valid
 }
 
 func extractBearerAPIKey(header string) (string, bool) {

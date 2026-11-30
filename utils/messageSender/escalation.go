@@ -10,12 +10,20 @@ import (
 	dmonitoring "github.com/wait/wait/database/monitoring"
 )
 
+func init() {
+	// review-2026-11-30: release sent-unconfirmed escalation markers when incidents
+	// resolve or are deleted so escalationUnconfirmed does not leak over time.
+	dmonitoring.RegisterIncidentResolvedHook(ClearEscalationUnconfirmed)
+}
+
 // defaultRouteResolver reads one route from the database. Resolution order is
-// rule-specific override -> source default; a missing row is not an error, the
-// caller falls back to the legacy single-channel configuration.
+// enabled rule-specific override -> source default; a disabled or missing rule
+// override falls through to the source default chain, and a missing row lets
+// the caller fall back to the legacy single-channel configuration.
+// review-2026-11-30
 func defaultRouteResolver(source, ruleID string) (models.NotificationRoute, bool) {
 	if ruleID != "" {
-		if route, err := database.GetNotificationRouteByRule(source, ruleID); err == nil && route != nil {
+		if route, err := database.GetNotificationRouteByRule(source, ruleID); err == nil && route != nil && route.Enabled {
 			return *route, true
 		}
 	}
@@ -53,7 +61,10 @@ func defaultEscalationClaim(incidentID uint, message string, now time.Time) (boo
 
 // escalateMinInterval bounds how often the escalation sweep rewrites the same
 // incident. One minute keeps unconfirmed escalations retrying promptly.
-const escalateMinInterval = time.Minute
+const (
+	escalateMinInterval   = time.Minute
+	escalationPassTimeout = 45 * time.Second // review-2026-11-30: bound each pass < tick interval
+)
 
 // RunEscalationSweep scans open incidents periodically and escalates those that
 // stayed unrecovered past their route's escalation window. ctx cancellation
@@ -66,22 +77,54 @@ func RunEscalationSweep(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			runEscalationPass()
+			passCtx, cancel := context.WithTimeout(ctx, escalationPassTimeout)
+			runEscalationPassContext(passCtx)
+			cancel()
 		}
 	}
 }
 
 func runEscalationPass() {
-	incidents, err := dmonitoring.ListIncidents("open", 500)
+	passCtx, cancel := context.WithTimeout(context.Background(), escalationPassTimeout)
+	defer cancel()
+	runEscalationPassContext(passCtx)
+}
+
+func runEscalationPassContext(ctx context.Context) {
+	if ctx != nil && ctx.Err() != nil {
+		return
+	}
+	const sweepBatchLimit = 500
+	incidents, err := dmonitoring.ListIncidents("open", sweepBatchLimit)
 	if err != nil {
 		log.Printf("[messageSender] escalation sweep failed to list incidents: %v", err)
 		return
+	}
+	// review-2026-11-30: when the open incident list is complete (< limit), prune
+	// any stale entries left in escalationUnconfirmed for no-longer-open incidents.
+	if len(incidents) < sweepBatchLimit {
+		openSet := make(map[uint]struct{}, len(incidents))
+		for _, inc := range incidents {
+			openSet[inc.Id] = struct{}{}
+		}
+		escalationUnconfirmed.Range(func(key, _ any) bool {
+			if id, ok := key.(uint); ok {
+				if _, stillOpen := openSet[id]; !stillOpen {
+					escalationUnconfirmed.Delete(id)
+				}
+			}
+			return true
+		})
 	}
 	if len(incidents) == 0 {
 		return
 	}
 	now := nowFn()
 	for _, incident := range incidents {
+		if ctx != nil && ctx.Err() != nil {
+			log.Printf("[messageSender] escalation sweep stopped early: %v", ctx.Err())
+			return
+		}
 		// 规则优先：命中具体 load/synthetic 规则覆盖，否则回落来源默认链。
 		route, ok := routeResolver(incident.SourceType, incident.RuleID)
 		if !ok || !route.Enabled || route.EscalationMinutes <= 0 || len(route.EscalationProviders) == 0 {

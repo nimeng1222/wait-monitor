@@ -19,7 +19,7 @@ func ListNotificationRoutes() []models.NotificationRoute {
 	return routes
 }
 
-// GetNotificationRouteBySource returns the source default route (rule_id = '').
+// GetNotificationRouteBySource returns the source default route (rule_id = ”).
 // A missing row is reported as gorm.ErrRecordNotFound so callers can fall back
 // to the legacy single-channel configuration.
 func GetNotificationRouteBySource(source string) (*models.NotificationRoute, error) {
@@ -64,7 +64,18 @@ func UpsertNotificationRoute(route *models.NotificationRoute) error {
 		}
 		route.CreatedAt = now
 		route.UpdatedAt = now
-		return tx.Create(route).Error
+		// GORM substitutes default:true for a false bool during Create. Restore
+		// the caller's explicit value inside this transaction; API omission still
+		// defaults to true before reaching this layer. review-2026-10-23 R06
+		enabled := route.Enabled
+		if err := tx.Create(route).Error; err != nil {
+			return err
+		}
+		if route.Enabled != enabled {
+			route.Enabled = enabled
+			return tx.Model(route).Update("enabled", enabled).Error
+		}
+		return nil
 	})
 }
 

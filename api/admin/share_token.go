@@ -64,9 +64,16 @@ func CreateShareToken(c *gin.Context) {
 		api.RespondError(c, http.StatusInternalServerError, "Failed to generate temporary share token")
 		return
 	}
+	// 库里只保存哈希：配置表/备份被读取也换不出可用链接，明文只在本次响应出现一次。
+	// review-2026-10-25 D3
+	storedToken, err := sharetoken.Hash(token)
+	if err != nil {
+		api.RespondErrorInternal(c, http.StatusInternalServerError, "Failed to hash temporary share token", err)
+		return
+	}
 	expiresAt := shareTokenNow().Add(lifetime).Unix()
 	if err := config.SetMany(map[string]any{
-		config.TemporyShareTokenKey:         token,
+		config.TemporyShareTokenKey:         storedToken,
 		config.TemporyShareTokenExpireAtKey: expiresAt,
 	}); err != nil {
 		api.RespondErrorInternal(c, http.StatusInternalServerError, "Failed to save temporary share token", err)

@@ -72,9 +72,9 @@ func writeZipFixture(t *testing.T, entries map[string]string) string {
 
 func TestUnzipToDirWithLimitsRejectsTooManyEntries(t *testing.T) {
 	zipPath := writeZipFixture(t, map[string]string{
-		"1.txt": "a",
-		"2.txt": "b",
-		"3.txt": "c",
+		"theme/demo/1.txt": "a",
+		"theme/demo/2.txt": "b",
+		"theme/demo/3.txt": "c",
 	})
 
 	err := unzipToDirWithLimits(zipPath, t.TempDir(), 2, 1024, 4096)
@@ -85,7 +85,7 @@ func TestUnzipToDirWithLimitsRejectsTooManyEntries(t *testing.T) {
 
 func TestUnzipToDirWithLimitsRejectsOversizedFile(t *testing.T) {
 	zipPath := writeZipFixture(t, map[string]string{
-		"big.txt": strings.Repeat("a", 16),
+		"theme/demo/big.txt": strings.Repeat("a", 16),
 	})
 
 	err := unzipToDirWithLimits(zipPath, t.TempDir(), 10, 8, 64)
@@ -96,8 +96,8 @@ func TestUnzipToDirWithLimitsRejectsOversizedFile(t *testing.T) {
 
 func TestUnzipToDirWithLimitsRejectsOversizedTotal(t *testing.T) {
 	zipPath := writeZipFixture(t, map[string]string{
-		"1.txt": "12345678",
-		"2.txt": "ABCDEFGH",
+		"theme/demo/1.txt": "12345678",
+		"theme/demo/2.txt": "ABCDEFGH",
 	})
 
 	err := unzipToDirWithLimits(zipPath, t.TempDir(), 10, 16, 12)
@@ -108,7 +108,7 @@ func TestUnzipToDirWithLimitsRejectsOversizedTotal(t *testing.T) {
 
 func TestUnzipToDirWithLimitsCreatesOwnerOnlyPermissions(t *testing.T) {
 	zipPath := writeZipFixture(t, map[string]string{
-		"nested/file.txt": "payload",
+		"theme/nested/file.txt": "payload",
 	})
 	dstDir := filepath.Join(t.TempDir(), "restore")
 
@@ -116,7 +116,7 @@ func TestUnzipToDirWithLimitsCreatesOwnerOnlyPermissions(t *testing.T) {
 		t.Fatalf("expected unzip success, got %v", err)
 	}
 
-	dirInfo, err := os.Stat(filepath.Join(dstDir, "nested"))
+	dirInfo, err := os.Stat(filepath.Join(dstDir, "theme", "nested"))
 	if err != nil {
 		t.Fatalf("expected extracted directory to exist, got %v", err)
 	}
@@ -124,12 +124,100 @@ func TestUnzipToDirWithLimitsCreatesOwnerOnlyPermissions(t *testing.T) {
 		t.Fatalf("expected extracted directory permissions 0700, got %#o", perms)
 	}
 
-	fileInfo, err := os.Stat(filepath.Join(dstDir, "nested", "file.txt"))
+	fileInfo, err := os.Stat(filepath.Join(dstDir, "theme", "nested", "file.txt"))
 	if err != nil {
 		t.Fatalf("expected extracted file to exist, got %v", err)
 	}
 	if perms := fileInfo.Mode().Perm(); perms != 0o600 {
 		t.Fatalf("expected extracted file permissions 0600, got %#o", perms)
+	}
+}
+
+// TestBackupRestoreRejectsDisallowedPaths verifies review-2026-11-30 P1-3:
+// backup validation and extraction enforce a strict ./data/ allowlist so
+// archives cannot drop cloudflared binaries, .wait-secrets.key, or arbitrary files.
+func TestBackupRestoreRejectsDisallowedPaths(t *testing.T) {
+	disallowed := []string{
+		"cloudflared",
+		"cloudflared.tgz",
+		"cloudflared.exe",
+		".wait-secrets.key",
+		"initial-admin-credentials.json",
+		"backup.zip",
+		"evil.sh",
+		"theme/bad name/index.html",
+		"theme/../cloudflared",
+		"theme/plainfile",
+	}
+	for _, entry := range disallowed {
+		t.Run(entry, func(t *testing.T) {
+			zipPath := writeZipFixture(t, map[string]string{
+				backupMarkupFileName:   "markup",
+				backupDatabaseFileName: "db",
+				entry:                  "payload",
+			})
+			if err := ValidateBackupArchive(zipPath); err == nil {
+				t.Fatalf("ValidateBackupArchive accepted disallowed path %q", entry)
+			}
+			if err := unzipToDirWithLimits(zipPath, t.TempDir(), 10, 1024, 4096); err == nil {
+				t.Fatalf("unzipToDirWithLimits accepted disallowed path %q", entry)
+			}
+		})
+	}
+
+	// Valid allowlisted entries must continue to pass.
+	validZip := writeZipFixture(t, map[string]string{
+		backupMarkupFileName:          "markup",
+		backupDatabaseFileName:        "db",
+		backupFaviconFileName:         "ico",
+		"theme/my-theme_1.0/index.js": "ok",
+	})
+	if err := ValidateBackupArchive(validZip); err != nil {
+		t.Fatalf("ValidateBackupArchive rejected allowlisted archive: %v", err)
+	}
+	if err := unzipToDirWithLimits(validZip, t.TempDir(), 10, 1024, 4096); err != nil {
+		t.Fatalf("unzipToDirWithLimits rejected allowlisted archive: %v", err)
+	}
+}
+
+// TestStageBackupRestorePreservesSecretKeyFile verifies review-2026-11-30 P1-3:
+// restoring a backup preserves the existing ./data/.wait-secrets.key.
+func TestStageBackupRestorePreservesSecretKeyFile(t *testing.T) {
+	root := t.TempDir()
+	dataDir := filepath.Join(root, "data")
+	backupDir := filepath.Join(root, "backup")
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		t.Fatalf("create data dir: %v", err)
+	}
+	wantKey := []byte("0123456789abcdef0123456789abcdef")
+	if err := os.WriteFile(filepath.Join(dataDir, secretKeyFileName), wantKey, 0o600); err != nil {
+		t.Fatalf("write secret key: %v", err)
+	}
+	validDB, err := os.ReadFile(createBackupSQLiteFixture(t, true))
+	if err != nil {
+		t.Fatalf("read sqlite fixture: %v", err)
+	}
+	archive := writeZipFixture(t, map[string]string{
+		backupMarkupFileName:   "markup",
+		backupDatabaseFileName: string(validDB),
+	})
+	backupZipPath := filepath.Join(dataDir, "backup.zip")
+	if err := os.Rename(archive, backupZipPath); err != nil {
+		t.Fatalf("move archive fixture: %v", err)
+	}
+
+	pending, err := stageBackupRestore(backupZipPath, dataDir, backupDir)
+	if err != nil {
+		t.Fatalf("stage restore: %v", err)
+	}
+	defer pending.commit()
+
+	gotKey, err := os.ReadFile(filepath.Join(dataDir, secretKeyFileName))
+	if err != nil {
+		t.Fatalf("preserved secret key missing after restore: %v", err)
+	}
+	if string(gotKey) != string(wantKey) {
+		t.Fatalf("preserved secret key mismatch: got %q want %q", gotKey, wantKey)
 	}
 }
 

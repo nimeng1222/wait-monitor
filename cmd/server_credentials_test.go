@@ -247,3 +247,24 @@ func TestServerSetsCSPHeader(t *testing.T) {
 		t.Fatalf("expected CSP header %q, got %q", defaultContentSecurityPolicy, got)
 	}
 }
+
+// TestLogDangerousSecurityOverridesIncludesWebhookAndLegacyClientToken verifies review-2026-11-30 P3.
+func TestLogDangerousSecurityOverridesIncludesWebhookAndLegacyClientToken(t *testing.T) {
+	t.Setenv("WAIT_ALLOW_PRIVATE_WEBHOOK", "true")
+	t.Setenv("WAIT_ALLOW_LEGACY_CLIENT_TOKEN_TRANSPORT", "true")
+
+	var buf bytes.Buffer
+	originalOutput := log.Writer()
+	log.SetOutput(&buf)
+	defer log.SetOutput(originalOutput)
+
+	logDangerousSecurityOverrides()
+
+	out := buf.String()
+	if !strings.Contains(out, "[DANGER] WAIT_ALLOW_PRIVATE_WEBHOOK=true") {
+		t.Fatalf("expected DANGER log for WAIT_ALLOW_PRIVATE_WEBHOOK, got %q", out)
+	}
+	if !strings.Contains(out, "[DANGER] WAIT_ALLOW_LEGACY_CLIENT_TOKEN_TRANSPORT=true") {
+		t.Fatalf("expected DANGER log for WAIT_ALLOW_LEGACY_CLIENT_TOKEN_TRANSPORT, got %q", out)
+	}
+}

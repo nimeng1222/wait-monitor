@@ -22,7 +22,23 @@ import (
 var (
 	ErrLastSSOBinding = fmt.Errorf("cannot remove the last SSO binding while password login is disabled")
 	loginMethodMu     sync.Mutex
+
+	// review-2026-11-30 N21: dummy bcrypt hash evaluated when a username does not
+	// exist so CheckPassword consumes comparable CPU time and prevents username
+	// enumeration via response timing.
+	dummyBcryptHashOnce sync.Once
+	dummyBcryptHash     []byte
 )
+
+func getDummyBcryptHash() []byte {
+	dummyBcryptHashOnce.Do(func() {
+		hash, err := bcrypt.GenerateFromPassword([]byte("wait-dummy-timing-equalizer"), bcrypt.DefaultCost)
+		if err == nil {
+			dummyBcryptHash = hash
+		}
+	})
+	return dummyBcryptHash
+}
 
 func AcquireLoginMethodChangeLock() func() {
 	loginMethodMu.Lock()
@@ -49,6 +65,11 @@ func CheckPassword(username, passwd string) (uuid string, success bool) {
 	var user models.User
 	result := db.Where("LOWER(username) = LOWER(?)", username).First(&user)
 	if result.Error != nil {
+		// review-2026-11-30 N21: perform a dummy bcrypt comparison on unknown usernames
+		// to equalize password-check latency and prevent timing-based user enumeration.
+		if dummy := getDummyBcryptHash(); len(dummy) > 0 {
+			_ = bcrypt.CompareHashAndPassword(dummy, []byte(passwd))
+		}
 		// 静默处理错误，不显示日志
 		return "", false
 	}

@@ -52,10 +52,18 @@ func cleanupInitialAdminCredentials() (bool, error) {
 func removeInitialAdminCredentialsAfterFirstSuccessLogin() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		c.Next()
-		if c.Request.Method != http.MethodPost || c.Request.URL.Path != "/api/login" {
-			return
+		shouldCleanup := false
+		switch {
+		case c.Request.Method == http.MethodPost && c.Request.URL.Path == "/api/login" && c.Writer.Status() == http.StatusOK:
+			shouldCleanup = true
+		case c.Request.Method == http.MethodPost && c.Request.URL.Path == "/api/oauth/2fa" && c.Writer.Status() == http.StatusOK:
+			// review-2026-11-30 P2-7: remove bootstrap credentials after OAuth+2FA login too.
+			shouldCleanup = true
+		case c.Request.Method == http.MethodPost && c.Request.URL.Path == "/api/admin/update/user" && c.Writer.Status() == http.StatusOK:
+			// review-2026-11-30 P2-7: remove bootstrap credentials after admin credential update.
+			shouldCleanup = true
 		}
-		if c.Writer.Status() != http.StatusOK {
+		if !shouldCleanup {
 			return
 		}
 		removed, err := cleanupInitialAdminCredentials()

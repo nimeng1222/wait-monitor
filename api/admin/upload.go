@@ -1,7 +1,6 @@
 package admin
 
 import (
-	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -44,7 +43,8 @@ func UploadBackup(c *gin.Context) {
 	// 获取上传的文件
 	file, header, err := c.Request.FormFile("backup")
 	if err != nil {
-		api.RespondError(c, http.StatusBadRequest, fmt.Sprintf("Error getting uploaded file: %v", err))
+		// review-2026-11-30 P2-5: avoid leaking internal error details to clients.
+		api.RespondErrorInternal(c, http.StatusBadRequest, "Failed to read uploaded backup file", err)
 		return
 	}
 	defer file.Close()
@@ -57,14 +57,14 @@ func UploadBackup(c *gin.Context) {
 
 	// 确保data目录存在
 	if err := os.MkdirAll("./data", 0o700); err != nil {
-		api.RespondError(c, http.StatusInternalServerError, fmt.Sprintf("Error creating data directory: %v", err))
+		api.RespondErrorInternal(c, http.StatusInternalServerError, "Failed to prepare data directory", err)
 		return
 	}
 
 	// 创建临时文件保存上传的zip（先校验，再落地到固定位置）
 	tempFile, err := os.CreateTemp("", "backup-upload-*.zip")
 	if err != nil {
-		api.RespondError(c, http.StatusInternalServerError, fmt.Sprintf("Error creating temporary file: %v", err))
+		api.RespondErrorInternal(c, http.StatusInternalServerError, "Failed to create temporary backup file", err)
 		return
 	}
 	tempFilePath := tempFile.Name()
@@ -74,7 +74,7 @@ func UploadBackup(c *gin.Context) {
 	_, err = io.Copy(tempFile, file)
 	if err != nil {
 		tempFile.Close()
-		api.RespondError(c, http.StatusInternalServerError, fmt.Sprintf("Error saving uploaded file: %v", err))
+		api.RespondErrorInternal(c, http.StatusInternalServerError, "Failed to save uploaded backup file", err)
 		return
 	}
 	tempFile.Close() // 关闭文件以便后续操作
@@ -95,18 +95,18 @@ func UploadBackup(c *gin.Context) {
 		// fallback：拷贝
 		in, err2 := os.Open(tempFilePath)
 		if err2 != nil {
-			api.RespondError(c, http.StatusInternalServerError, fmt.Sprintf("Error preparing backup file: %v", err))
+			api.RespondErrorInternal(c, http.StatusInternalServerError, "Failed to prepare backup file", err2)
 			return
 		}
 		defer in.Close()
 		out, err2 := os.OpenFile(finalPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 		if err2 != nil {
-			api.RespondError(c, http.StatusInternalServerError, fmt.Sprintf("Error creating target backup file: %v", err2))
+			api.RespondErrorInternal(c, http.StatusInternalServerError, "Failed to create target backup file", err2)
 			return
 		}
 		if _, err2 = io.Copy(out, in); err2 != nil {
 			out.Close()
-			api.RespondError(c, http.StatusInternalServerError, fmt.Sprintf("Error writing target backup file: %v", err2))
+			api.RespondErrorInternal(c, http.StatusInternalServerError, "Failed to write target backup file", err2)
 			return
 		}
 		out.Close()

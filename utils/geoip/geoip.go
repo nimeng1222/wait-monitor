@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -13,6 +14,7 @@ import (
 )
 
 var CurrentProvider GeoIPService
+var providerMu sync.RWMutex
 var geoCache *cache.Cache
 
 type GeoInfo struct {
@@ -21,7 +23,7 @@ type GeoInfo struct {
 }
 
 func init() {
-	CurrentProvider = &EmptyProvider{}
+	setCurrentProvider(&EmptyProvider{})
 	geoCache = cache.New(48*time.Hour, 1*time.Hour)
 }
 
@@ -54,15 +56,15 @@ func GetRegionUnicodeEmoji(isoCode string) string {
 
 func InitGeoIp() error {
 	conf, err := config.GetMany(map[string]any{
-		config.GeoIpEnabledKey:  true,
-		config.GeoIpProviderKey: "ipinfo",
+		config.GeoIpEnabledKey:  false,
+		config.GeoIpProviderKey: "mmdb",
 	})
 	if err != nil {
-		CurrentProvider = &EmptyProvider{}
+		setCurrentProvider(&EmptyProvider{})
 		return fmt.Errorf("failed to get configuration for GeoIP: %w", err)
 	}
 	if !conf[config.GeoIpEnabledKey].(bool) {
-		CurrentProvider = &EmptyProvider{}
+		setCurrentProvider(&EmptyProvider{})
 		return nil
 	}
 	switch conf[config.GeoIpProviderKey].(string) {
@@ -72,36 +74,26 @@ func InitGeoIp() error {
 			slog.Error("Failed to initialize MaxMind GeoIP service: " + err.Error())
 		}
 		if NewCurrentProvider != nil {
-			CurrentProvider = NewCurrentProvider
+			setCurrentProvider(NewCurrentProvider)
 			return nil
 		} else {
-			CurrentProvider = &EmptyProvider{}
+			setCurrentProvider(&EmptyProvider{})
 			return fmt.Errorf("failed to initialize MaxMind GeoIP service, using EmptyProvider instead")
 		}
 	case "ip-api":
-		NewCurrentProvider, err := NewIPAPIService()
-		if err != nil {
-			slog.Error("Failed to initialize ip-api service: " + err.Error())
-		}
-		if NewCurrentProvider != nil {
-			CurrentProvider = NewCurrentProvider
-			slog.Info("Using ip-api.com as GeoIP provider.")
-			return nil
-		} else {
-			CurrentProvider = &EmptyProvider{}
-			return fmt.Errorf("failed to initialize ip-api service, using EmptyProvider instead")
-		}
+		setCurrentProvider(&EmptyProvider{})
+		return fmt.Errorf("plaintext GeoIP provider is disabled; use local MMDB or an HTTPS provider")
 	case "geojs":
 		NewCurrentProvider, err := NewGeoJSService()
 		if err != nil {
 			slog.Error("Failed to initialize GeoJS service: " + err.Error())
 		}
 		if NewCurrentProvider != nil {
-			CurrentProvider = NewCurrentProvider
+			setCurrentProvider(NewCurrentProvider)
 			slog.Info("Using geojs.io as GeoIP provider.")
 			return nil
 		} else {
-			CurrentProvider = &EmptyProvider{}
+			setCurrentProvider(&EmptyProvider{})
 			return fmt.Errorf("failed to initialize GeoJS service, using EmptyProvider instead")
 		}
 	case "ipinfo":
@@ -110,24 +102,25 @@ func InitGeoIp() error {
 			slog.Error("Failed to initialize IPInfo service: " + err.Error())
 		}
 		if NewCurrentProvider != nil {
-			CurrentProvider = NewCurrentProvider
+			setCurrentProvider(NewCurrentProvider)
 			slog.Info("Using ipinfo.io as GeoIP provider.")
 			return nil
 		} else {
-			CurrentProvider = &EmptyProvider{}
+			setCurrentProvider(&EmptyProvider{})
 			return fmt.Errorf("failed to initialize IPInfo service, using EmptyProvider instead")
 		}
-	case "":
-		CurrentProvider = &EmptyProvider{}
+	case "", "empty":
+		setCurrentProvider(&EmptyProvider{})
 		return nil
 	default:
-		CurrentProvider = &EmptyProvider{}
+		setCurrentProvider(&EmptyProvider{})
 		return fmt.Errorf("unsupported GeoIP provider %q", conf[config.GeoIpProviderKey].(string))
 	}
 }
 
 func GetGeoInfo(ip net.IP) (*GeoInfo, error) {
-	providerName := CurrentProvider.Name()
+	provider := currentProvider()
+	providerName := provider.Name()
 	cacheKey := providerName + ":" + ip.String()
 
 	if cachedInfo, found := geoCache.Get(cacheKey); found {
@@ -135,7 +128,7 @@ func GetGeoInfo(ip net.IP) (*GeoInfo, error) {
 		return cachedInfo.(*GeoInfo), nil
 	}
 
-	info, err := CurrentProvider.GetGeoInfo(ip)
+	info, err := provider.GetGeoInfo(ip)
 	if err == nil && info != nil {
 		//log.Println("GeoIP cache miss for", cacheKey)
 		geoCache.Set(cacheKey, info, cache.DefaultExpiration)
@@ -144,10 +137,33 @@ func GetGeoInfo(ip net.IP) (*GeoInfo, error) {
 }
 
 func UpdateDatabase() error {
-	err := CurrentProvider.UpdateDatabase()
+	err := currentProvider().UpdateDatabase()
 	if err == nil {
 		geoCache.Flush()
 		slog.Info("GeoIP cache cleared due to database update.")
 	}
 	return err
+}
+
+// Serialize provider publication with runtime lookups while settings reload
+// asynchronously. A lookup retains one consistent provider. review-2026-10-24 S06
+func setCurrentProvider(provider GeoIPService) {
+	providerMu.Lock()
+	old := CurrentProvider
+	CurrentProvider = provider
+	providerMu.Unlock()
+	// review-2026-11-30 P2-4: close replaced provider to release mmaps / handles.
+	if old != nil && old != provider {
+		_ = old.Close()
+	}
+}
+
+func currentProvider() GeoIPService {
+	providerMu.RLock()
+	provider := CurrentProvider
+	providerMu.RUnlock()
+	if provider == nil {
+		return &EmptyProvider{}
+	}
+	return provider
 }

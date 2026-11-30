@@ -8,22 +8,59 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"strings"
 	"time"
 )
 
-// IsForbiddenIP 判定一个 IP 是否禁止对外请求命中（SSRF 防护）。
-// 环回 / 私网 / 链路本地（含 169.254.169.254 元数据）/ 未指定 / 组播 均视为内网地址；
-// IPv6 元数据 fd00:ec2::254 属唯一本地地址，被 IsPrivate 覆盖。
+// Keep the special-purpose policy aligned with the Agent's ping policy.
+// IsPrivate alone does not cover shared-address metadata services or IPv6
+// address translation ranges. review-2026-10-24 S04
+var forbiddenPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),
+	netip.MustParsePrefix("10.0.0.0/8"),
+	netip.MustParsePrefix("100.64.0.0/10"),
+	netip.MustParsePrefix("127.0.0.0/8"),
+	netip.MustParsePrefix("169.254.0.0/16"),
+	netip.MustParsePrefix("172.16.0.0/12"),
+	netip.MustParsePrefix("192.0.0.0/24"),
+	netip.MustParsePrefix("192.0.2.0/24"),
+	netip.MustParsePrefix("192.88.99.0/24"),
+	netip.MustParsePrefix("192.168.0.0/16"),
+	netip.MustParsePrefix("198.18.0.0/15"),
+	netip.MustParsePrefix("198.51.100.0/24"),
+	netip.MustParsePrefix("203.0.113.0/24"),
+	netip.MustParsePrefix("224.0.0.0/4"),
+	netip.MustParsePrefix("240.0.0.0/4"),
+	netip.MustParsePrefix("::/128"),
+	netip.MustParsePrefix("::1/128"),
+	netip.MustParsePrefix("64:ff9b::/96"),
+	netip.MustParsePrefix("64:ff9b:1::/48"),
+	netip.MustParsePrefix("100::/64"),
+	netip.MustParsePrefix("2001::/23"),
+	netip.MustParsePrefix("2001:db8::/32"),
+	netip.MustParsePrefix("2002::/16"),
+	netip.MustParsePrefix("3fff::/20"),
+	netip.MustParsePrefix("5f00::/16"),
+	netip.MustParsePrefix("fc00::/7"),
+	netip.MustParsePrefix("fe80::/10"),
+	netip.MustParsePrefix("ff00::/8"),
+}
+
+// IsForbiddenIP rejects non-public targets, including IPv4-mapped IPv6.
 func IsForbiddenIP(ip net.IP) bool {
-	return ip == nil ||
-		ip.IsUnspecified() ||
-		ip.IsLoopback() ||
-		ip.IsPrivate() ||
-		ip.IsLinkLocalUnicast() ||
-		ip.IsLinkLocalMulticast() ||
-		ip.IsInterfaceLocalMulticast() ||
-		ip.IsMulticast()
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return true
+	}
+	addr = addr.Unmap()
+	for _, prefix := range forbiddenPrefixes {
+		if prefix.Contains(addr) {
+			return true
+		}
+	}
+	return !addr.IsGlobalUnicast() || addr.IsPrivate() || addr.IsLinkLocalUnicast()
 }
 
 func resolvePublicHost(ctx context.Context, host string) ([]net.IP, error) {
@@ -98,4 +135,37 @@ func NewSafeClient(timeout time.Duration) *http.Client {
 			return nil
 		},
 	}
+}
+
+// NewCredentialClient keeps notification credentials on their configured
+// origin, including custom authentication headers which net/http does not
+// strip on redirects. Public monitoring may still follow safe cross-origin
+// redirects through NewSafeClient. review-2026-10-24 S05
+func NewCredentialClient(timeout time.Duration) *http.Client {
+	client := NewSafeClient(timeout)
+	check := client.CheckRedirect
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if err := check(req, via); err != nil {
+			return err
+		}
+		if len(via) > 0 && !sameOrigin(via[0].URL, req.URL) {
+			return fmt.Errorf("cross-origin credential redirect is not allowed")
+		}
+		return nil
+	}
+	return client
+}
+
+func sameOrigin(a, b *url.URL) bool {
+	port := func(u *url.URL) string {
+		if p := u.Port(); p != "" {
+			return p
+		}
+		if strings.EqualFold(u.Scheme, "https") {
+			return "443"
+		}
+		return "80"
+	}
+	return a.User == nil && b.User == nil && strings.EqualFold(a.Scheme, b.Scheme) &&
+		strings.EqualFold(a.Hostname(), b.Hostname()) && port(a) == port(b)
 }

@@ -43,7 +43,9 @@ func copyFile(srcPath, destPath string) error {
 	return nil
 }
 
-// copyDataToTempExcludingDB 将 ./data 下除了 .db/.db-wal/.db-shm 之外的所有文件复制到临时目录
+// copyDataToTempExcludingDB 将 ./data 下允许备份的静态资产（仅限 favicon.ico 与 theme/）
+// 复制到临时目录，严格跳过符号链接与非白名单文件（backup.zip、cloudflared*、
+// .wait-secrets.key、initial-admin-credentials.json 等）。review-2026-11-30 P2-5
 func copyDataToTempExcludingDB(tempDir string) error {
 	dataRoot := "./data"
 	secretKeyPath, _ := filepath.Abs(secretstore.KeyFilePath())
@@ -71,15 +73,25 @@ func copyDataToTempExcludingDB(tempDir string) error {
 			return nil
 		}
 
-		// 跳过数据库相关文件
+		// Never follow or pack symlinks.
+		if info.Mode()&os.ModeSymlink != 0 {
+			return nil
+		}
+
 		name := info.Name()
 		absolutePath, _ := filepath.Abs(p)
 		if shouldExcludeBackupFile(absolutePath, name, secretKeyPath) {
+			if info.IsDir() {
+				return filepath.SkipDir
+			}
 			return nil
 		}
-		if strings.HasSuffix(strings.ToLower(name), ".db") ||
-			strings.HasSuffix(strings.ToLower(name), ".db-wal") ||
-			strings.HasSuffix(strings.ToLower(name), ".db-shm") {
+
+		relSlash := filepath.ToSlash(rel)
+		if !isAllowlistedBackupDataPath(relSlash, info.IsDir()) {
+			if info.IsDir() {
+				return filepath.SkipDir
+			}
 			return nil
 		}
 
@@ -87,11 +99,47 @@ func copyDataToTempExcludingDB(tempDir string) error {
 		if info.IsDir() {
 			return os.MkdirAll(dst, 0o755)
 		}
+		if !info.Mode().IsRegular() {
+			return nil
+		}
 		return copyFile(p, dst)
 	})
 }
 
+func isAllowlistedBackupDataPath(relSlash string, isDir bool) bool {
+	if relSlash == "favicon.ico" {
+		return !isDir
+	}
+	if relSlash == "theme" {
+		return isDir
+	}
+	if !strings.HasPrefix(relSlash, "theme/") {
+		return false
+	}
+	rest := strings.TrimPrefix(relSlash, "theme/")
+	parts := strings.Split(rest, "/")
+	if len(parts) == 0 {
+		return false
+	}
+	short := parts[0]
+	if !isValidGitHubIdent(short) {
+		return false
+	}
+	if len(parts) == 1 && !isDir {
+		return false
+	}
+	return true
+}
+
+// initialAdminCredentialsFile 是首次初始化写入的明文管理员凭据文件名
+// （cmd.InitialAdminCredentialsPath 的 basename）。备份/导出必须排除它：
+// zip 条目不保留 0600 权限，"脱敏导出"的承诺是外发安全（review-2026-10-25 N05）。
+const initialAdminCredentialsFile = "initial-admin-credentials.json"
+
 func shouldExcludeBackupFile(absolutePath, name, secretKeyPath string) bool {
+	if name == initialAdminCredentialsFile {
+		return true
+	}
 	return name == ".wait-secrets.key" || (secretKeyPath != "" && absolutePath == secretKeyPath)
 }
 
@@ -142,12 +190,14 @@ func sanitizeBackupDatabase(destDBPath string, sanitizedExport bool) error {
 		return err
 	}
 	type redaction struct{ table, column, expression string }
-	// message_sender_providers.addition 与 open_ai_relays.api_key_ciphertext
+	// message_sender_providers.addition、oidc_providers.addition 与 open_ai_relays.api_key_ciphertext
 	// 一样，两种导出一律清空：这里装的是 secretstore 密文（历史上甚至是明文
 	// 凭据），都不该离开服务器。恢复备份后需在后台重新填写 provider 凭据。
+	// review-2026-11-30 P2-5
 	rules := []redaction{
 		{"open_ai_relays", "api_key_ciphertext", "''"},
 		{"message_sender_providers", "addition", "'{}'"},
+		{"oidc_providers", "addition", "'{}'"},
 	}
 	if sanitizedExport {
 		rules = append(rules,
@@ -156,12 +206,18 @@ func sanitizeBackupDatabase(destDBPath string, sanitizedExport bool) error {
 			redaction{"users", "sso_id", "''"},
 			redaction{"users", "sso_type", "''"},
 			redaction{"users", "two_factor", "''"},
-			redaction{"oidc_providers", "addition", "'{}'"},
 		)
 	}
 	if err := sanitizerDB.Transaction(func(tx *gorm.DB) error {
 		if tx.Migrator().HasTable("sessions") {
 			if err := tx.Exec("DELETE FROM sessions").Error; err != nil {
+				return err
+			}
+		}
+		// review-2026-11-30 P2-5: clear audit/operational logs from sanitized exports
+		// so client IPs and operational metadata do not leak externally.
+		if sanitizedExport && tx.Migrator().HasTable("logs") {
+			if err := tx.Exec("DELETE FROM logs").Error; err != nil {
 				return err
 			}
 		}
@@ -207,14 +263,14 @@ func downloadBackup(c *gin.Context, sanitizedExport bool) {
 	// 1) 创建临时目录
 	tempDir, err := os.MkdirTemp("", "wait-backup-*")
 	if err != nil {
-		api.RespondError(c, http.StatusInternalServerError, fmt.Sprintf("Error creating temporary directory: %v", err))
+		api.RespondErrorInternal(c, http.StatusInternalServerError, "Failed to prepare backup directory", err)
 		return
 	}
 	defer os.RemoveAll(tempDir)
 
-	// 2) 复制 ./data 下除 .db/.db-wal/.db-shm 外的所有文件到临时目录
+	// 2) 复制 ./data 下允许备份的资产到临时目录
 	if err := copyDataToTempExcludingDB(tempDir); err != nil {
-		api.RespondError(c, http.StatusInternalServerError, fmt.Sprintf("Error copying data to temp: %v", err))
+		api.RespondErrorInternal(c, http.StatusInternalServerError, "Failed to collect backup data", err)
 		return
 	}
 
@@ -224,22 +280,22 @@ func downloadBackup(c *gin.Context, sanitizedExport bool) {
 
 	if flags.DatabaseType == "sqlite" || flags.DatabaseType == "" {
 		if err := backupSQLiteTo(destDB); err != nil {
-			api.RespondError(c, http.StatusInternalServerError, fmt.Sprintf("Error backing up sqlite database: %v", err))
+			api.RespondErrorInternal(c, http.StatusInternalServerError, "Failed to back up database", err)
 			return
 		}
 		if err := sanitizeBackupDatabase(destDB, sanitizedExport); err != nil {
-			api.RespondError(c, http.StatusInternalServerError, fmt.Sprintf("Error sanitizing backup database: %v", err))
+			api.RespondErrorInternal(c, http.StatusInternalServerError, "Failed to sanitize backup database", err)
 			return
 		}
 	} else if dbFilePath != "" {
 		// 非 sqlite 的情况：若配置了文件路径且存在，则直接复制（按用户需求仍然将名称固定为 wait.db）
 		if _, err := os.Stat(dbFilePath); err == nil {
 			if err := copyFile(dbFilePath, destDB); err != nil {
-				api.RespondError(c, http.StatusInternalServerError, fmt.Sprintf("Error copying database file: %v", err))
+				api.RespondErrorInternal(c, http.StatusInternalServerError, "Failed to copy database file", err)
 				return
 			}
 		} else if !os.IsNotExist(err) {
-			api.RespondError(c, http.StatusInternalServerError, fmt.Sprintf("Error stating database file: %v", err))
+			api.RespondErrorInternal(c, http.StatusInternalServerError, "Failed to inspect database file", err)
 			return
 		}
 	}
@@ -301,7 +357,7 @@ func downloadBackup(c *gin.Context, sanitizedExport bool) {
 		return err
 	})
 	if err != nil {
-		api.RespondError(c, http.StatusInternalServerError, fmt.Sprintf("Error archiving temp folder: %v", err))
+		api.RespondErrorInternal(c, http.StatusInternalServerError, "Failed to archive backup contents", err)
 		return
 	}
 
@@ -313,11 +369,11 @@ func downloadBackup(c *gin.Context, sanitizedExport bool) {
 		Modified: time.Now(),
 	})
 	if err != nil {
-		api.RespondError(c, http.StatusInternalServerError, fmt.Sprintf("Error creating backup markup file: %v", err))
+		api.RespondErrorInternal(c, http.StatusInternalServerError, "Failed to create backup markup file", err)
 		return
 	}
 	if _, err = markupWriter.Write([]byte(markupContent)); err != nil {
-		api.RespondError(c, http.StatusInternalServerError, fmt.Sprintf("Error writing backup markup file: %v", err))
+		api.RespondErrorInternal(c, http.StatusInternalServerError, "Failed to write backup markup file", err)
 		return
 	}
 }

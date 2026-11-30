@@ -1,11 +1,15 @@
 package github
 
 import (
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/gin-gonic/gin"
 	"github.com/patrickmn/go-cache"
 )
 
@@ -130,5 +134,61 @@ func TestOnCallbackWithoutInitialisedCacheFailsClosed(t *testing.T) {
 func TestGetName(t *testing.T) {
 	if got := (&Github{}).GetName(); got != "github" {
 		t.Errorf("GetName() = %q, want github", got)
+	}
+}
+
+type githubRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (fn githubRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return fn(r) }
+
+// TestOnCallbackSendsTokenCredsInFormBodyAndRejectsZeroUserID verifies review-2026-11-30 P1-5.
+func TestOnCallbackSendsTokenCredsInFormBodyAndRejectsZeroUserID(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	origClient := githubHTTPClient
+	t.Cleanup(func() { githubHTTPClient = origClient })
+
+	var tokenReqRawQuery, tokenReqContentType, tokenReqBody string
+	githubHTTPClient = func() *http.Client {
+		return &http.Client{Transport: githubRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if strings.Contains(req.URL.Host, "github.com") && req.URL.Path == "/login/oauth/access_token" {
+				tokenReqRawQuery = req.URL.RawQuery
+				tokenReqContentType = req.Header.Get("Content-Type")
+				b, _ := io.ReadAll(req.Body)
+				tokenReqBody = string(b)
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader(`{"access_token":"gho_test"}`)),
+					Request:    req,
+				}, nil
+			}
+			// Return user JSON with ID=0 (invalid).
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader(`{"id":0,"login":"ghost"}`)),
+				Request:    req,
+			}, nil
+		})}
+	}
+
+	g := newTestGithub()
+	_, state := g.GetAuthorizationURL("")
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ctx.Request = httptest.NewRequest(http.MethodGet, "/api/oauth_callback?code=code123&state="+state, nil)
+
+	_, err := g.OnCallback(ctx, state, map[string]string{"code": "code123"}, "")
+	if err == nil || !strings.Contains(err.Error(), "invalid GitHub user ID") {
+		t.Fatalf("expected invalid GitHub user ID error, got %v", err)
+	}
+	if tokenReqRawQuery != "" {
+		t.Fatalf("client credentials leaked into token URL query string: %q", tokenReqRawQuery)
+	}
+	if !strings.Contains(tokenReqContentType, "application/x-www-form-urlencoded") {
+		t.Fatalf("expected form Content-Type, got %q", tokenReqContentType)
+	}
+	form, _ := url.ParseQuery(tokenReqBody)
+	if form.Get("client_id") != "cid" || form.Get("client_secret") != "csecret" || form.Get("code") != "code123" {
+		t.Fatalf("unexpected token form body: %q", tokenReqBody)
 	}
 }

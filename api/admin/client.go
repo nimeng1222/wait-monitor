@@ -8,11 +8,14 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/wait/wait/api"
+	clientapi "github.com/wait/wait/api/client"
+	"github.com/wait/wait/common"
 	"github.com/wait/wait/database/auditlog"
 	"github.com/wait/wait/database/clients"
 	"github.com/wait/wait/database/models"
 	"github.com/wait/wait/database/records"
 	"github.com/wait/wait/utils/connectionregistry"
+	"github.com/wait/wait/utils/notifier"
 	"github.com/wait/wait/ws"
 )
 
@@ -92,6 +95,12 @@ func buildAdminClientResponse(client models.Client) gin.H {
 }
 
 func AddClient(c *gin.Context) {
+	// review-2026-11-30: validate requester identity before mutating the database.
+	requesterUUID := api.RequesterUUIDFromContext(c)
+	if requesterUUID == "" {
+		api.RespondError(c, http.StatusUnauthorized, "Unauthorized")
+		return
+	}
 	var req struct {
 		Name string `json:"name"`
 	}
@@ -101,17 +110,13 @@ func AddClient(c *gin.Context) {
 			api.RespondErrorInternal(c, http.StatusInternalServerError, "Request failed", err)
 			return
 		}
+		auditlog.Log(c.ClientIP(), requesterUUID, "create client:"+uuid, "info")
 		c.JSON(http.StatusOK, gin.H{"status": "success", "uuid": uuid, "token": token})
 		return
 	}
 	uuid, token, err := clients.CreateClientWithName(req.Name)
 	if err != nil {
 		api.RespondErrorInternal(c, http.StatusInternalServerError, "Request failed", err)
-		return
-	}
-	requesterUUID := api.RequesterUUIDFromContext(c)
-	if requesterUUID == "" {
-		api.RespondError(c, 401, "Unauthorized")
 		return
 	}
 	auditlog.Log(c.ClientIP(), requesterUUID, "create client:"+uuid, "info")
@@ -132,6 +137,12 @@ func filterEditableClientUpdates(req map[string]interface{}) (map[string]interfa
 }
 
 func EditClient(c *gin.Context) {
+	// review-2026-11-30: validate requester identity before mutating the database.
+	requesterUUID := api.RequesterUUIDFromContext(c)
+	if requesterUUID == "" {
+		api.RespondError(c, http.StatusUnauthorized, "Unauthorized")
+		return
+	}
 	var req = make(map[string]interface{})
 	uuid := c.Param("uuid")
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -157,13 +168,22 @@ func EditClient(c *gin.Context) {
 		api.RespondErrorInternal(c, http.StatusInternalServerError, "Request failed", err)
 		return
 	}
-	requesterUUID := api.RequesterUUIDFromContext(c)
-	if requesterUUID == "" {
-		api.RespondError(c, 401, "Unauthorized")
-		return
-	}
 	auditlog.Log(c.ClientIP(), requesterUUID, "edit client:"+uuid, "info")
 	c.JSON(http.StatusOK, gin.H{"status": "success"})
+}
+
+func deleteCachedClientReports(uuid string) {
+	api.RecordsRMWMu.Lock()
+	if existing, found := api.Records.Get(uuid); found {
+		if cached, ok := existing.([]common.Report); ok {
+			api.RecordsSampleCount -= len(cached)
+			if api.RecordsSampleCount < 0 {
+				api.RecordsSampleCount = 0
+			}
+		}
+		api.Records.Delete(uuid)
+	}
+	api.RecordsRMWMu.Unlock()
 }
 
 func RemoveClient(c *gin.Context) {
@@ -179,22 +199,29 @@ func RemoveClient(c *gin.Context) {
 		api.RespondErrorInternal(c, http.StatusInternalServerError, "Failed to delete client", err)
 		return
 	}
-	auditlog.Log(c.ClientIP(), requesterUUID, "delete client:"+uuid, "warn")
-	c.JSON(200, gin.H{"status": "success"})
+	// review-2026-11-30 P2-6: revoke connection and scrub all in-memory client
+	// state (api.Records, POST presence timer, offline/traffic notifier state)
+	// so deleted clients leave no timers, cached samples, or phantom alerts.
 	connectionregistry.RevokeAgent(uuid)
 	ws.DeleteConnectedClients(uuid)
 	ws.ClearPresence(uuid) // 清理非 WS agent（HTTP POST）的在线状态残留
 	ws.DeleteLatestReport(uuid)
+	clientapi.ClearPostPresence(uuid)
+	notifier.ClearClientState(uuid)
+	deleteCachedClientReports(uuid)
+	auditlog.Log(c.ClientIP(), requesterUUID, "delete client:"+uuid, "warn")
+	c.JSON(200, gin.H{"status": "success"})
 }
 
 func ClearRecord(c *gin.Context) {
-	if err := records.DeleteAll(); err != nil {
-		api.RespondErrorInternal(c, http.StatusInternalServerError, "Failed to delete Record", err)
-		return
-	}
+	// review-2026-11-30: validate requester identity before mutating the database.
 	requesterUUID := api.RequesterUUIDFromContext(c)
 	if requesterUUID == "" {
-		api.RespondError(c, 401, "Unauthorized")
+		api.RespondError(c, http.StatusUnauthorized, "Unauthorized")
+		return
+	}
+	if err := records.DeleteAll(); err != nil {
+		api.RespondErrorInternal(c, http.StatusInternalServerError, "Failed to delete Record", err)
 		return
 	}
 	auditlog.Log(c.ClientIP(), requesterUUID, "clear records", "warn")

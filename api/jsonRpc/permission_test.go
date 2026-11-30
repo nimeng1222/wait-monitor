@@ -2,6 +2,7 @@ package jsonRpc
 
 import (
 	"context"
+	"github.com/wait/wait/config"
 	"testing"
 
 	"github.com/wait/wait/database/dbcore"
@@ -21,6 +22,19 @@ func TestOnInternalRequestBlocksGuestFromAdminNamespace(t *testing.T) {
 	}
 	if resp.Error.Code != rpc.PermissionDenied {
 		t.Fatalf("expected PermissionDenied (%d), got %d", rpc.PermissionDenied, resp.Error.Code)
+	}
+}
+
+func TestPrivateSiteInternalRPCAgentCannotReadDashboard(t *testing.T) {
+	_ = dbcore.GetDBInstance()
+	previous, _ := config.GetAs[bool](config.PrivateSiteKey, false)
+	t.Cleanup(func() { config.Set(config.PrivateSiteKey, previous) })
+	if err := config.Set(config.PrivateSiteKey, true); err != nil {
+		t.Fatal(err)
+	}
+	resp := OnInternalRequest(context.Background(), "client", "common:getNodes", nil)
+	if resp.Error == nil || resp.Error.Code != rpc.PermissionDenied {
+		t.Fatal("Agent credential unlocked private internal RPC")
 	}
 }
 

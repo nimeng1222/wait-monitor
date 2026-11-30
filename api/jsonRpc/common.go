@@ -38,12 +38,20 @@ var pingStatsCache = cache.New(1*time.Minute, 2*time.Minute)
 // 5s 足以把每秒数帧的 DB 压力降到每 5s 一次，同时不至于让刚改的 hidden/traffic 配置长时间不生效。
 const snapshotAuxCacheTTL = 5 * time.Second
 
+type snapshotAuxFlight struct {
+	done chan struct{}
+	err  error
+}
+
 var (
 	snapshotAuxMu        sync.RWMutex
+	snapshotAuxInFlight  *snapshotAuxFlight // review-2026-11-30 N23: singleflight coalescing for refreshSnapshotAux
 	snapshotHiddenMap    map[string]bool
 	snapshotClientMap    map[string]models.Client
 	snapshotPingTasks    []models.PingTask
 	snapshotAuxExpiresAt time.Time
+
+	refreshSnapshotAuxFn = refreshSnapshotAux
 )
 
 // loadSnapshotAuxLocked（调用方持有 snapshotAuxMu 写锁）按需刷新三类辅助数据。
@@ -76,27 +84,64 @@ func refreshSnapshotAux() error {
 }
 
 // snapshotAux 返回（hiddenMap, clientMap, pingTasks）的快照副本引用。
-// 若缓存过期则同步刷新；刷新失败时返回过期数据（若有）并带 error，调用方可选择降级。
+// 若缓存过期则经 singleflight 合并刷新，避免并发呼叫在 TTL 过期瞬间同时打爆 DB
+// （review-2026-11-30 N23）；刷新失败时返回过期数据（若有）并带 error，调用方可选择降级。
 func snapshotAux() (hidden map[string]bool, clients_ map[string]models.Client, pingTasks []models.PingTask, err error) {
 	snapshotAuxMu.RLock()
-	fresh := snapshotHiddenMap != nil && time.Now().Before(snapshotAuxExpiresAt)
-	if fresh {
+	if snapshotHiddenMap != nil && time.Now().Before(snapshotAuxExpiresAt) {
 		hidden, clients_, pingTasks = snapshotHiddenMap, snapshotClientMap, snapshotPingTasks
-	}
-	snapshotAuxMu.RUnlock()
-	if fresh {
+		snapshotAuxMu.RUnlock()
 		return hidden, clients_, pingTasks, nil
 	}
-	refreshErr := refreshSnapshotAux()
-	snapshotAuxMu.RLock()
-	hidden, clients_, pingTasks = snapshotHiddenMap, snapshotClientMap, snapshotPingTasks
 	snapshotAuxMu.RUnlock()
+
+	snapshotAuxMu.Lock()
+	if snapshotHiddenMap != nil && time.Now().Before(snapshotAuxExpiresAt) {
+		hidden, clients_, pingTasks = snapshotHiddenMap, snapshotClientMap, snapshotPingTasks
+		snapshotAuxMu.Unlock()
+		return hidden, clients_, pingTasks, nil
+	}
+	if flight := snapshotAuxInFlight; flight != nil {
+		snapshotAuxMu.Unlock()
+		<-flight.done
+		snapshotAuxMu.RLock()
+		hidden, clients_, pingTasks = snapshotHiddenMap, snapshotClientMap, snapshotPingTasks
+		snapshotAuxMu.RUnlock()
+		return hidden, clients_, pingTasks, flight.err
+	}
+	flight := &snapshotAuxFlight{done: make(chan struct{})}
+	snapshotAuxInFlight = flight
+	snapshotAuxMu.Unlock()
+
+	defer func() {
+		snapshotAuxMu.Lock()
+		if snapshotAuxInFlight == flight {
+			snapshotAuxInFlight = nil
+			close(flight.done)
+		}
+		snapshotAuxMu.Unlock()
+	}()
+
+	refreshErr := refreshSnapshotAuxFn()
+
+	snapshotAuxMu.Lock()
+	flight.err = refreshErr
+	snapshotAuxInFlight = nil
+	hidden, clients_, pingTasks = snapshotHiddenMap, snapshotClientMap, snapshotPingTasks
+	close(flight.done)
+	snapshotAuxMu.Unlock()
 	return hidden, clients_, pingTasks, refreshErr
 }
 
+const (
+	pingStatsQueryBatchSize  = 30
+	pingStatsErrorBackoffTTL = 10 * time.Second
+)
+
 var (
-	resolveClientUUIDByToken = clients.GetClientUUIDByToken
-	loadHiddenClientUUIDMap  = clients.GetHiddenClientUUIDMap
+	resolveClientUUIDByToken  = clients.GetClientUUIDByToken
+	loadHiddenClientUUIDMap   = clients.GetHiddenClientUUIDMap
+	queryPingRecordsByClients = tasks.GetPingRecordsByClients
 )
 
 type pingStat struct {
@@ -125,74 +170,100 @@ func mapKeys[T any](input map[string]T) []string {
 	return keys
 }
 
-// getPingStatsForClients fetches ping stats for multiple clients in a single DB query.
-// It checks pingStatsCache first for each uuid, then batch-queries only cache misses.
-// If a task has no records, the task is still included with empty/default stat values.
+// getPingStatsForClients fetches ping stats for multiple clients in bounded DB batches.
+// It checks pingStatsCache first for each uuid, short-circuits when no ping tasks exist,
+// caches empty maps for unassigned nodes so they never re-trigger DB reads 4-8x/sec,
+// batches DB queries so large clusters stay below ErrPingHistoryTooLarge, and applies
+// short negative backoff caching on errors. review-2026-11-30 P1-9
 func getPingStatsForClients(uuids []string, pingTasks []models.PingTask) map[string]map[string]pingStat {
-	if len(uuids) == 0 {
+	if len(uuids) == 0 || len(pingTasks) == 0 {
 		return nil
 	}
 
-	// Separate cached vs uncached uuids
-	cachedResult := make(map[string]map[string]pingStat)
-	var uncached []string
+	// Separate cached vs uncached uuids (deduplicating input uuids).
+	result := make(map[string]map[string]pingStat, len(uuids))
+	uncached := make([]string, 0, len(uuids))
+	uncachedSet := make(map[string]struct{}, len(uuids))
 
 	for _, uuid := range uuids {
-		key := fmt.Sprintf("pingstats:%s", uuid)
+		if _, seen := uncachedSet[uuid]; seen {
+			continue
+		}
+		if _, cached := result[uuid]; cached {
+			continue
+		}
+		key := "pingstats:" + uuid
 		if v, ok := pingStatsCache.Get(key); ok {
 			if m, ok2 := v.(map[string]pingStat); ok2 {
-				cachedResult[uuid] = m
+				result[uuid] = m
 				continue
 			}
 		}
+		uncachedSet[uuid] = struct{}{}
 		uncached = append(uncached, uuid)
 	}
 
-	// Build task-id -> task lookup for quick assignment check
-	taskMap := make(map[uint]models.PingTask)
-	taskIdSet := make(map[uint]struct{})
+	// No uncached uuids — return only cached.
+	if len(uncached) == 0 {
+		return result
+	}
+
+	// Build task-id -> task lookup and O(N+M) uuid -> assigned task IDs lookup.
+	taskMap := make(map[uint]models.PingTask, len(pingTasks))
+	taskIdSet := make(map[uint]struct{}, len(pingTasks))
+	uuidTaskMap := make(map[string][]uint, len(uncached))
 	for _, t := range pingTasks {
 		taskMap[t.Id] = t
 		taskIdSet[t.Id] = struct{}{}
-	}
-
-	// Build uuid -> assigned task IDs lookup
-	uuidTaskMap := make(map[string][]uint)
-	for _, t := range pingTasks {
 		for _, c := range t.Clients {
-			found := false
-			for _, u := range uncached {
-				if c == u {
-					found = true
-					break
-				}
-			}
-			if found {
+			if _, want := uncachedSet[c]; want {
 				uuidTaskMap[c] = append(uuidTaskMap[c], t.Id)
 			}
 		}
 	}
 
-	// No uncached uuids — return only cached
-	if len(uncached) == 0 {
-		return cachedResult
+	// Filter uncached to only UUIDs assigned to at least one ping task.
+	// Cache empty maps for unassigned nodes so they never query DB on every tick.
+	queryUUIDs := make([]string, 0, len(uncached))
+	for _, uuid := range uncached {
+		if len(uuidTaskMap[uuid]) == 0 {
+			empty := map[string]pingStat{}
+			result[uuid] = empty
+			pingStatsCache.Set("pingstats:"+uuid, empty, cache.DefaultExpiration)
+			continue
+		}
+		queryUUIDs = append(queryUUIDs, uuid)
+	}
+
+	if len(queryUUIDs) == 0 {
+		return result
 	}
 
 	end := time.Now()
 	start := end.Add(-1 * time.Hour)
 
-	// Single DB query for all uncached uuids
-	recs, err := tasks.GetPingRecordsByClients(uncached, start, end)
-	if err != nil {
-		return cachedResult
-	}
-	// Group by (client, taskId)
 	type key struct {
 		uuid   string
 		taskId uint
 	}
-	grouped := make(map[key][]models.PingRecord)
-	if err == nil && len(recs) > 0 {
+
+	for batchStart := 0; batchStart < len(queryUUIDs); batchStart += pingStatsQueryBatchSize {
+		batchEnd := batchStart + pingStatsQueryBatchSize
+		if batchEnd > len(queryUUIDs) {
+			batchEnd = len(queryUUIDs)
+		}
+		batchUUIDs := queryUUIDs[batchStart:batchEnd]
+
+		recs, err := queryPingRecordsByClients(batchUUIDs, start, end)
+		if err != nil {
+			log.Printf("[jsonRpc] getPingStatsForClients batch (%d clients) failed: %v", len(batchUUIDs), err)
+			for _, uuid := range batchUUIDs {
+				pingStatsCache.Set("pingstats:"+uuid, map[string]pingStat{}, pingStatsErrorBackoffTTL)
+			}
+			continue
+		}
+
+		grouped := make(map[key][]models.PingRecord)
 		for _, r := range recs {
 			if _, ok := taskIdSet[r.TaskId]; !ok {
 				continue
@@ -200,32 +271,25 @@ func getPingStatsForClients(uuids []string, pingTasks []models.PingTask) map[str
 			k := key{uuid: r.Client, taskId: r.TaskId}
 			grouped[k] = append(grouped[k], r)
 		}
-	}
 
-	result := cachedResult // reuse the map we already populated
-
-	for _, uuid := range uncached {
-		assignedIds := uuidTaskMap[uuid]
-		if len(assignedIds) == 0 {
-			// No tasks assigned to this uuid — don't include it in result
-			continue
-		}
-		stats := make(map[string]pingStat, len(assignedIds))
-		for _, tid := range assignedIds {
-			task, ok := taskMap[tid]
-			if !ok {
-				continue
+		for _, uuid := range batchUUIDs {
+			assignedIds := uuidTaskMap[uuid]
+			stats := make(map[string]pingStat, len(assignedIds))
+			for _, tid := range assignedIds {
+				task, ok := taskMap[tid]
+				if !ok {
+					continue
+				}
+				records := grouped[key{uuid: uuid, taskId: tid}]
+				if len(records) == 0 {
+					// No records for this task: skip, matching the previous single-node behavior.
+					continue
+				}
+				stats[fmt.Sprintf("%d", tid)] = computePingStatFromRecords(task, records)
 			}
-			records := grouped[key{uuid: uuid, taskId: tid}]
-			if len(records) == 0 {
-				// No records for this task: skip, matching the previous single-node behavior.
-				continue
-			}
-			stat := computePingStatFromRecords(task, records)
-			stats[fmt.Sprintf("%d", tid)] = stat
+			result[uuid] = stats
+			pingStatsCache.Set("pingstats:"+uuid, stats, cache.DefaultExpiration)
 		}
-		result[uuid] = stats
-		pingStatsCache.Set(fmt.Sprintf("pingstats:%s", uuid), stats, cache.DefaultExpiration)
 	}
 
 	return result
@@ -373,7 +437,8 @@ func getNodes(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcEr
 	req.BindParams(&params)
 	cinfo, err := clients.GetAllClientBasicInfoCached()
 	if err != nil {
-		return nil, rpc.MakeError(rpc.InternalError, "Failed to get client info", cinfo)
+		log.Printf("[jsonRpc] getNodes failed: %v", err)
+		return nil, rpc.MakeError(rpc.InternalError, "Failed to get client info", nil)
 	}
 	meta := rpc.MetaFromContext(ctx)
 
@@ -526,7 +591,9 @@ func buildLatestStatusSnapshot(permission string) (map[string]RecordLike, *rpc.J
 		// 泄露隐藏节点。fail-closed：非 admin 直接报错——RPC 路径返回
 		// InternalError，广播路径据此跳过 guest 帧（M-3）。admin 不需要
 		// hidden map，降级为尽力而为，不受影响。
-		return nil, rpc.MakeError(rpc.InternalError, "Failed to get client info", auxErr.Error())
+		// review-2026-11-30 P2-3: log raw auxErr server-side and sanitize RPC error data.
+		log.Printf("[jsonRpc] buildLatestStatusSnapshot aux refresh failed: %v", auxErr)
+		return nil, rpc.MakeError(rpc.InternalError, "Failed to get client info", nil)
 	}
 
 	// Hidden 过滤（仅非 admin）
@@ -607,18 +674,27 @@ func getMe(ctx context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) 
 	switch meta.Permission {
 	case "admin":
 		resp.LoggedIn = true
-		if meta.User == nil {
+		user := meta.User
+		// review-2026-11-30 N24: buildContextMeta reuses IdentityMiddleware's
+		// verified c.Get("uuid") without querying sessions on every request;
+		// lazily load the User record here only when common:getMe is called.
+		if user == nil && meta.UserUUID != "" {
+			if loaded, err := loadUserByUUID(meta.UserUUID); err == nil && loaded.UUID != "" {
+				user = &loaded
+			}
+		}
+		if user == nil {
 			resp.SSOId = "api_key"
 			resp.SSOType = "api_key"
 			resp.Username = "api_key"
 			resp.UUID = meta.UserUUID
 			return resp, nil
 		}
-		resp.TwoFAEnabled = meta.User.TwoFactor != ""
-		resp.SSOId = meta.User.SSOID
-		resp.SSOType = meta.User.SSOType
-		resp.Username = meta.User.Username
-		resp.UUID = meta.User.UUID
+		resp.TwoFAEnabled = user.TwoFactor != ""
+		resp.SSOId = user.SSOID
+		resp.SSOType = user.SSOType
+		resp.Username = user.Username
+		resp.UUID = user.UUID
 		return resp, nil
 	case "guest":
 		resp.LoggedIn = false

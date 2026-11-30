@@ -1,6 +1,7 @@
 package ws
 
 import (
+	"crypto/tls"
 	"net/http/httptest"
 	"testing"
 )
@@ -98,5 +99,49 @@ func TestOriginInCORSAllowlistEmptyEnvRejectsAll(t *testing.T) {
 
 	if OriginInCORSAllowlist("https://panel.example.com") {
 		t.Fatalf("expected empty allowlist to reject all origins")
+	}
+}
+
+// TestCheckOriginRejectsEmptyHostAndEnforcesSchemeMatch verifies review-2026-11-30 P2-6.
+func TestCheckOriginRejectsEmptyHostAndEnforcesSchemeMatch(t *testing.T) {
+	// Empty Host + Origin: null must be rejected.
+	reqEmptyHost := httptest.NewRequest("GET", "http://wait.local/ws", nil)
+	reqEmptyHost.Host = ""
+	reqEmptyHost.Header.Set("Origin", "null")
+	if CheckOriginWithCORS(reqEmptyHost, false) {
+		t.Fatal("expected empty Host with Origin: null to be rejected")
+	}
+
+	// TLS request with http:// Origin must be rejected (scheme mismatch).
+	reqTLS := httptest.NewRequest("GET", "https://wait.local/ws", nil)
+	reqTLS.Host = "wait.local"
+	reqTLS.TLS = &tls.ConnectionState{}
+	reqTLS.Header.Set("Origin", "http://wait.local")
+	if CheckOriginWithCORS(reqTLS, false) {
+		t.Fatal("expected http Origin to be rejected on TLS websocket request")
+	}
+	reqTLS.Header.Set("Origin", "https://wait.local")
+	if !CheckOriginWithCORS(reqTLS, false) {
+		t.Fatal("expected matching https Origin to be accepted on TLS websocket request")
+	}
+
+	// Plain HTTP request without trusted proxy headers must reject https:// Origin.
+	reqPlain := httptest.NewRequest("GET", "http://wait.local/ws", nil)
+	reqPlain.Host = "wait.local"
+	reqPlain.RemoteAddr = "198.51.100.5:1234"
+	reqPlain.Header.Set("Origin", "https://wait.local")
+	reqPlain.Header.Set("X-Forwarded-Proto", "https")
+	if CheckOriginWithCORS(reqPlain, false) {
+		t.Fatal("expected untrusted X-Forwarded-Proto not to match https Origin")
+	}
+
+	// Behind a loopback reverse proxy with X-Forwarded-Proto: https, https Origin matches.
+	reqProxied := httptest.NewRequest("GET", "http://wait.local/ws", nil)
+	reqProxied.Host = "wait.local"
+	reqProxied.RemoteAddr = "127.0.0.1:1234"
+	reqProxied.Header.Set("X-Forwarded-Proto", "https")
+	reqProxied.Header.Set("Origin", "https://wait.local")
+	if !CheckOriginWithCORS(reqProxied, false) {
+		t.Fatal("expected trusted loopback proxy https Origin to match")
 	}
 }

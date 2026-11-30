@@ -15,12 +15,23 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/wait/wait/utils/httpguard"
+)
+
+const (
+	// review-2026-11-30 P1-3: bound cloudflared binary downloads and timeouts.
+	cloudflaredDownloadTimeout = 5 * time.Minute
+	maxCloudflaredDownloadSize = 300 << 20 // 300 MiB
 )
 
 var (
-	httpGet                 = http.Get
-	execCommand             = exec.Command
-	cloudflaredStartupDelay = 5 * time.Second
+	httpGet = func(downloadURL string) (*http.Response, error) {
+		return httpguard.NewSafeClient(cloudflaredDownloadTimeout).Get(downloadURL)
+	}
+	cloudflaredMaxDownloadBytes int64 = maxCloudflaredDownloadSize
+	execCommand                       = exec.Command
+	cloudflaredStartupDelay           = 5 * time.Second
 )
 
 func downloadCloudflared(downloadURL, filePath string) error {
@@ -32,6 +43,13 @@ func downloadCloudflared(downloadURL, filePath string) error {
 	defer resp.Body.Close()
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
 		return fmt.Errorf("failed to download cloudflared: unexpected status %s", resp.Status)
+	}
+	limit := cloudflaredMaxDownloadBytes
+	if limit <= 0 {
+		limit = maxCloudflaredDownloadSize
+	}
+	if resp.ContentLength > limit {
+		return fmt.Errorf("cloudflared download exceeds size limit (%d bytes)", limit)
 	}
 	out, err := os.Create(filePath)
 	if err != nil {
@@ -46,13 +64,16 @@ func downloadCloudflared(downloadURL, filePath string) error {
 		}
 	}()
 
-	_, err = io.Copy(out, resp.Body)
+	written, err := io.Copy(out, io.LimitReader(resp.Body, limit+1))
 	closeErr := out.Close() // 先关闭文件
 	if err != nil {
 		return err
 	}
 	if closeErr != nil {
 		return closeErr
+	}
+	if written > limit {
+		return fmt.Errorf("cloudflared download exceeds size limit (%d bytes)", limit)
 	}
 	if runtime.GOOS != "windows" {
 		err = os.Chmod(filePath, 0755)
@@ -255,10 +276,23 @@ func RunCloudflared() error {
 		}
 	}
 
-	args := []string{"tunnel", "--no-autoupdate", "run", "--token"}
-	args = append(args, token)
+	// review-2026-11-30 P1-3: pass the tunnel token via TUNNEL_TOKEN env var instead
+	// of command-line argv so the secret does not appear in process listings (ps / /proc).
+	args := []string{"tunnel", "--no-autoupdate", "run"}
 
 	cmd := execCommand(filePath, args...)
+	baseEnv := cmd.Env
+	if baseEnv == nil {
+		baseEnv = os.Environ()
+	}
+	filteredEnv := make([]string, 0, len(baseEnv)+1)
+	for _, kv := range baseEnv {
+		if strings.HasPrefix(kv, "TUNNEL_TOKEN=") {
+			continue
+		}
+		filteredEnv = append(filteredEnv, kv)
+	}
+	cmd.Env = append(filteredEnv, "TUNNEL_TOKEN="+token)
 	cloudflaredMu.Lock()
 	cloudflaredCmd = cmd
 	cloudflaredMu.Unlock()

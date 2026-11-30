@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -116,7 +117,8 @@ func (q *QQ) OnCallback(ctx *gin.Context, state string, query map[string]string,
 	}
 	resp, err := factory.HTTPClient().Do(req)
 	if err != nil {
-		return factory.OidcCallback{}, fmt.Errorf("failed to get user info: %v", err)
+		// review-2026-11-30 P1-5: mask AppKey/AppId so transport URL errors never leak credentials.
+		return factory.OidcCallback{}, fmt.Errorf("failed to get user info: %s", utils.DataMasking(err.Error(), []string{q.Addition.AppKey, q.Addition.AppId}))
 	}
 	// 检查HTTP响应状态
 	if resp.StatusCode != http.StatusOK {
@@ -139,7 +141,7 @@ func (q *QQ) OnCallback(ctx *gin.Context, state string, query map[string]string,
 	}
 
 	if err := factory.DecodeJSONResponse(resp, &result); err != nil {
-		return factory.OidcCallback{}, fmt.Errorf("failed to parse callback response: %v", err)
+		return factory.OidcCallback{}, fmt.Errorf("failed to parse callback response: %s", utils.DataMasking(err.Error(), []string{q.Addition.AppKey, q.Addition.AppId}))
 	}
 
 	// 检查返回状态码
@@ -148,12 +150,13 @@ func (q *QQ) OnCallback(ctx *gin.Context, state string, query map[string]string,
 	}
 
 	// 检查是否返回了用户唯一标识
-	if result.SocialUid == "" {
+	socialUID := strings.TrimSpace(result.SocialUid)
+	if socialUID == "" {
 		return factory.OidcCallback{}, fmt.Errorf("empty social_uid returned")
 	}
 
 	// 返回用户唯一标识
-	return factory.OidcCallback{UserId: result.SocialUid}, nil
+	return factory.OidcCallback{UserId: socialUID}, nil
 }
 
 func (q *QQ) Init() error {

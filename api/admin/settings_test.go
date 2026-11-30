@@ -14,6 +14,22 @@ import (
 	"gorm.io/gorm"
 )
 
+func TestGeoIPPrivacySettingsValidation(t *testing.T) {
+	for _, payload := range []map[string]interface{}{
+		{config.GeoIpAllowExternalKey: "true"},
+		{config.GeoIpEnabledKey: "true"},
+		{config.GeoIpProviderKey: "ip-api"},
+		{config.GeoIpProviderKey: "unexpected"},
+	} {
+		if err := validateSettingsUpdate(payload); err == nil {
+			t.Fatalf("invalid GeoIP settings accepted: %v", payload)
+		}
+	}
+	if err := validateSettingsUpdate(map[string]interface{}{config.GeoIpProviderKey: "mmdb", config.GeoIpAllowExternalKey: false}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestEditSettingsRejectsUnknownKeys(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 

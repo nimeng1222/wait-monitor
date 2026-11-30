@@ -28,11 +28,22 @@ var publicReadLimiter = ratelimit.New(
 	ratelimit.WithWindow(time.Minute),
 )
 
+// review-2026-11-30 P1-4/N19: dedicated IP rate limiters for login and agent registration.
+var loginIPLimiter = ratelimit.New(
+	ratelimit.WithMaxBurst(30),
+	ratelimit.WithWindow(time.Minute),
+)
+
+var registerLimiter = ratelimit.New(
+	ratelimit.WithMaxBurst(20),
+	ratelimit.WithWindow(time.Minute),
+)
+
 // RegisterRoutes registers all HTTP routes on the given gin.Engine.
 // Extracted from server.go to reduce startup complexity.
 func RegisterRoutes(r *gin.Engine) {
 	// Public routes
-	r.POST("/api/login", api.LimitRequestBody(1<<20), public_api.Login)
+	r.POST("/api/login", loginIPLimiter.Middleware(), api.LimitPublicRequestBody(1<<20), public_api.Login)
 	r.GET("/api/me", public_api.GetMe)
 	r.GET("/api/clients", api.GetClients)
 	r.GET("/api/nodes", publicReadLimiter.Middleware(), public_api.GetNodesInformation)
@@ -45,8 +56,8 @@ func RegisterRoutes(r *gin.Engine) {
 	// OAuth 登录的第二因素（review-2026-07-26 P1-3）。回调只会把用户置为
 	// "待验证"，会话要等这里校验通过才签发。
 	r.GET("/api/oauth/2fa", publicReadLimiter.Middleware(), public_api.OAuth2FAStatus)
-	r.POST("/api/oauth/2fa", publicReadLimiter.Middleware(), api.LimitRequestBody(1<<20), public_api.OAuth2FAVerify)
-	r.POST("/api/oauth/2fa/cancel", publicReadLimiter.Middleware(), api.LimitRequestBody(1<<20), public_api.OAuth2FACancel)
+	r.POST("/api/oauth/2fa", publicReadLimiter.Middleware(), api.LimitPublicRequestBody(1<<20), public_api.OAuth2FAVerify)
+	r.POST("/api/oauth/2fa/cancel", publicReadLimiter.Middleware(), api.LimitPublicRequestBody(1<<20), public_api.OAuth2FACancel)
 	r.POST("/api/logout", api.RequireCSRF(), public_api.Logout)
 	r.GET("/api/version", public_api.GetVersion)
 	r.GET("/api/recent/:uuid", publicReadLimiter.Middleware(), public_api.GetClientRecentRecords)
@@ -56,22 +67,22 @@ func RegisterRoutes(r *gin.Engine) {
 	r.GET("/api/records/ping/batch", publicReadLimiter.Middleware(), public_api.GetPingRecordsBatch)
 	r.GET("/api/task/ping", publicReadLimiter.Middleware(), public_api.GetPublicPingTasks)
 	r.GET("/api/rpc2", publicReadLimiter.Middleware(), jsonRpc.OnRpcRequest)
-	r.POST("/api/rpc2", publicReadLimiter.Middleware(), api.LimitRequestBody(1<<20), jsonRpc.OnRpcRequest)
+	r.POST("/api/rpc2", publicReadLimiter.Middleware(), api.LimitPublicRequestBody(1<<20), jsonRpc.OnRpcRequest)
 	// MJPEG 是全部公开路由里最贵的一个（未认证、无限流式响应、2s 一帧 1280px JPEG），
 	// 上一轮给 6 个公开读接口挂限流时漏掉了它。review-2026-07-26 P0-2
 	r.GET("/api/mjpeg_live", publicReadLimiter.Middleware(), public_api.MjpegLiveHandler)
 
 	// Agent routes
-	r.POST("/api/clients/register", api.LimitRequestBody(1<<20), client.RegisterClient)
+	r.POST("/api/clients/register", registerLimiter.Middleware(), api.LimitPublicRequestBody(1<<20), client.RegisterClient)
 	tokenAuthrized := r.Group("/api/clients", api.RequireRole(api.RoleAdmin, api.RoleClient))
 	{
 		tokenAuthrized.GET("/report", client.WebSocketReport)
-		tokenAuthrized.POST("/uploadBasicInfo", api.LimitRequestBody(1<<20), client.UploadBasicInfo)
-		tokenAuthrized.POST("/report", api.LimitRequestBody(1<<20), client.UploadReport)
+		tokenAuthrized.POST("/uploadBasicInfo", api.LimitAgentRequestBody(1<<20), client.UploadBasicInfo)
+		tokenAuthrized.POST("/report", api.LimitAgentRequestBody(1<<20), client.UploadReport)
 		// 任务结果上报入口保留：老版本 agent 仍会 POST 结果（review-2026-10-05）。
-		tokenAuthrized.POST("/task/result", api.LimitRequestBody(1<<20), client.TaskResult)
+		tokenAuthrized.POST("/task/result", api.LimitAgentRequestBody(1<<20), client.TaskResult)
 		tokenAuthrized.GET("/ping/tasks", client.GetPingTasks)
-		tokenAuthrized.POST("/ping/result", api.LimitRequestBody(1<<20), client.UploadPingResult)
+		tokenAuthrized.POST("/ping/result", api.LimitAgentRequestBody(1<<20), client.UploadPingResult)
 		// 能力协商：agent 询问主控是否接受 host_temp 字段。旧主控无此路由 → 404，
 		// agent 保持关闭。新增公开/客户端路由须显式决定限流与 publicPaths（AGENTS.md）。
 		// review-2026-09-23 T3A
@@ -79,12 +90,12 @@ func RegisterRoutes(r *gin.Engine) {
 	}
 
 	// Admin routes
-	adminAuthrized := r.Group("/api/admin", api.RequireRole(api.RoleAdmin), api.RequireCSRF())
-	adminJSON := adminAuthrized.Group("", api.LimitRequestBody(1<<20))
+	adminAuthrized := r.Group("/api/admin", api.RequireRole(api.RoleAdmin), api.RequireAPIKeyPolicy(), api.RequireCSRF())
+	adminJSON := adminAuthrized.Group("", api.LimitAdminRequestBody(1<<20))
 	{
 		adminAuthrized.GET("/download/backup", admin.DownloadBackup)
 		adminAuthrized.GET("/download/export", admin.DownloadSanitizedExport)
-		adminAuthrized.POST("/upload/backup", api.LimitRequestBodyWithDeadline(500<<20, 5*time.Minute), admin.UploadBackup)
+		adminAuthrized.POST("/upload/backup", api.LimitAdminRequestBodyWithDeadline(500<<20, 5*time.Minute), admin.UploadBackup)
 
 		// test
 		testGroup := adminJSON.Group("/test")
@@ -100,7 +111,7 @@ func RegisterRoutes(r *gin.Engine) {
 			updateGroup.POST("/user", update.UpdateUser)
 			updateGroup.POST("/favicon", update.DeleteFavicon)
 		}
-		adminAuthrized.PUT("/update/favicon", api.LimitRequestBodyWithDeadline(5<<20, time.Minute), update.UploadFavicon)
+		adminAuthrized.PUT("/update/favicon", api.LimitAdminRequestBodyWithDeadline(5<<20, time.Minute), update.UploadFavicon)
 
 		// settings
 		settingsGroup := adminJSON.Group("/settings")
@@ -124,8 +135,8 @@ func RegisterRoutes(r *gin.Engine) {
 			themeGroup.POST("/update", admin.UpdateTheme)
 			themeGroup.POST("/settings", admin.UpdateThemeSettings)
 		}
-		adminAuthrized.PUT("/theme/upload", api.LimitRequestBodyWithDeadline(100<<20, 2*time.Minute), admin.UploadTheme)
-		adminAuthrized.POST("/theme/import", api.LimitRequestBody(1<<20), admin.ImportTheme)
+		adminAuthrized.PUT("/theme/upload", api.LimitAdminRequestBodyWithDeadline(100<<20, 2*time.Minute), admin.UploadTheme)
+		adminAuthrized.POST("/theme/import", api.LimitAdminRequestBody(1<<20), admin.ImportTheme)
 
 		// clients
 		clientGroup := adminJSON.Group("/client")
@@ -166,6 +177,9 @@ func RegisterRoutes(r *gin.Engine) {
 
 		two_factorGroup := adminJSON.Group("/2fa")
 		{
+			// review-2026-11-30 P3: register POST for CSRF-protected 2FA secret generation
+			// while retaining GET for backwards compatibility with existing frontend clients.
+			two_factorGroup.POST("/generate", admin.Generate2FA)
 			two_factorGroup.GET("/generate", admin.Generate2FA)
 			two_factorGroup.POST("/enable", admin.Enable2FA)
 			two_factorGroup.POST("/disable", admin.Disable2FA)

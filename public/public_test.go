@@ -380,3 +380,17 @@ func TestStaticReturnsServerErrorWhenEmbeddedAssetsMissing(t *testing.T) {
 		t.Fatalf("expected missing assets message, got %q", w.Body.String())
 	}
 }
+
+// TestReplaceOrInjectTitleAndDescriptionPreserveDollarSequences verifies review-2026-11-30 P3:
+// ReplaceAllLiteralString must not expand $& or $1 in site title or description.
+func TestReplaceOrInjectTitleAndDescriptionPreserveDollarSequences(t *testing.T) {
+	base := `<html><head><title>Old</title><meta name="description" content="OldDesc" /></head><body></body></html>`
+	outTitle := replaceOrInjectTitle(base, `Price $100 / $&`)
+	if !strings.Contains(outTitle, `<title>Price $100 / $&</title>`) {
+		t.Fatalf("title expanded $ sequence: %q", outTitle)
+	}
+	outDesc := replaceOrInjectDescription(base, `Save $1 & $& today`)
+	if !strings.Contains(outDesc, `<meta name="description" content="Save $1 & $& today" />`) {
+		t.Fatalf("description expanded $ sequence: %q", outDesc)
+	}
+}

@@ -12,12 +12,32 @@ import (
 // PingTaskManager 管理定时器和任务
 type PingTaskManager struct {
 	mu         sync.Mutex
+	baseCtx    context.Context
 	cancelFunc context.CancelFunc
 	tasks      map[int][]models.PingTask
 }
 
 var manager = &PingTaskManager{
 	tasks: make(map[int][]models.PingTask),
+}
+
+// SetBaseContext binds the manager's reload contexts to a parent shutdown
+// context so all ping scheduler loops exit cleanly on shutdown. review-2026-11-30
+func (m *PingTaskManager) SetBaseContext(ctx context.Context) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.baseCtx = ctx
+}
+
+// Stop cancels all active ping scheduler loops. review-2026-11-30
+func (m *PingTaskManager) Stop() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.cancelFunc != nil {
+		m.cancelFunc()
+		m.cancelFunc = nil
+	}
+	m.tasks = make(map[int][]models.PingTask)
 }
 
 // Reload 重载时间表
@@ -27,8 +47,17 @@ func (m *PingTaskManager) Reload(pingTasks []models.PingTask) error {
 
 	if m.cancelFunc != nil {
 		m.cancelFunc()
+		m.cancelFunc = nil
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	parent := m.baseCtx
+	if parent == nil {
+		parent = context.Background()
+	}
+	if parent.Err() != nil {
+		m.tasks = make(map[int][]models.PingTask)
+		return nil
+	}
+	ctx, cancel := context.WithCancel(parent)
 	m.cancelFunc = cancel
 
 	m.tasks = make(map[int][]models.PingTask)
@@ -50,6 +79,19 @@ func (m *PingTaskManager) Reload(pingTasks []models.PingTask) error {
 	return nil
 }
 
+// nextPingTick computes the next scheduled tick and sleep duration.
+// If host suspend or a long pause pushed nextTick into the past (wait <= 0),
+// resync from now instead of firing a tight catch-up storm. review-2026-11-30
+func nextPingTick(prevNext, now time.Time, interval time.Duration) (nextTick time.Time, wait time.Duration) {
+	nextTick = prevNext.Add(interval)
+	wait = nextTick.Sub(now)
+	if wait <= 0 {
+		nextTick = now.Add(interval)
+		wait = interval
+	}
+	return nextTick, wait
+}
+
 func (m *PingTaskManager) runPreciseLoop(ctx context.Context, interval time.Duration, tasks []models.PingTask) {
 	// Start the first timer.
 	timer := time.NewTimer(interval)
@@ -67,8 +109,9 @@ func (m *PingTaskManager) runPreciseLoop(ctx context.Context, interval time.Dura
 				go executePingTask(ctx, task, onlineClients)
 			}
 
-			nextTick = nextTick.Add(interval)
-			timer.Reset(time.Until(nextTick))
+			var wait time.Duration
+			nextTick, wait = nextPingTick(nextTick, time.Now(), interval)
+			timer.Reset(wait)
 
 		case <-ctx.Done():
 			return
@@ -110,4 +153,15 @@ func executePingTask(ctx context.Context, task models.PingTask, onlineClients ma
 // ReloadPingSchedule 加载或重载时间表
 func ReloadPingSchedule(pingTasks []models.PingTask) error {
 	return manager.Reload(pingTasks)
+}
+
+// SetPingScheduleContext binds ping scheduler reloads to the server shutdown context.
+// review-2026-11-30
+func SetPingScheduleContext(ctx context.Context) {
+	manager.SetBaseContext(ctx)
+}
+
+// StopPingSchedule stops all running ping scheduler goroutines. review-2026-11-30
+func StopPingSchedule() {
+	manager.Stop()
 }

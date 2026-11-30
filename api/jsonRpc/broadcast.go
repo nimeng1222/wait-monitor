@@ -155,9 +155,10 @@ func broadcastOnceSafe() {
 			// 该 permission 的快照构建失败：跳过本帧，不推送可能未脱敏的数据（M-3）。
 			continue
 		}
-		// enqueue 非阻塞（queuedRPCWriter 识别 []byte 走 WriteMessage，跳过二次 marshal）；
-		// 缓冲满则丢帧（慢连接），不影响其它订阅者。
-		s.writer.enqueue(payload)
+		// 推送帧不消耗应答字节配额（review-2026-10-25 N03）：push 是持续单向流，
+		// 计入"一问一答"预算会让节点数增长后面板周期性断连。enqueuePush 非阻塞，
+		// 队列满丢帧，不影响其它订阅者。
+		s.writer.enqueuePush(payload)
 	}
 }
 
@@ -174,11 +175,7 @@ func snapshotBytesFor(permission string) []byte {
 		snapshotBytesMu.Lock()
 		payload := snapshotBytesLatest[permission]
 		snapshotBytesMu.Unlock()
-		if payload != nil {
-			return payload
-		}
-		// 极端：等待后仍无结果（对方构建失败），回退到自行构建。
-		return buildAndCacheSnapshotBytes(permission)
+		return payload
 	}
 	done := make(chan struct{})
 	snapshotBytesRefresh[permission] = done
@@ -199,6 +196,11 @@ func snapshotBytesFor(permission string) []byte {
 func buildAndCacheSnapshotBytes(permission string) []byte {
 	snapshot, jerr := buildLatestStatusSnapshot(permission)
 	if jerr != nil {
+		// review-2026-11-30 P2-7: clear stale cached bytes on fail-closed so
+		// concurrent singleflight waiters never serve outdated frames.
+		snapshotBytesMu.Lock()
+		snapshotBytesLatest[permission] = nil
+		snapshotBytesMu.Unlock()
 		log.Printf("[broadcast] skip dashboard notification for %s: %v", permission, jerr)
 		return nil
 	}
@@ -265,6 +267,9 @@ func NotifyIncidentChanged() {
 		return
 	}
 	for _, sub := range subs {
-		sub.writer.enqueue(frame)
+		// 服务端主动推送与 dashboard 快照同属 push 语义，不计入应答字节配额；
+		// 走独立 1-slot latest-wins 通道，避免被 dashboard:update 覆盖或挤占 RPC 队列。
+		// review-2026-11-30 P2-7
+		sub.writer.enqueueIncidentPush(frame)
 	}
 }

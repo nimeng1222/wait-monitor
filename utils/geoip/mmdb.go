@@ -9,9 +9,17 @@ import (
 	"os"
 	"path/filepath" // 新增导入，用于处理文件路径
 	"sync"
+	"time"
 
 	"github.com/oschwald/maxminddb-golang"
 	"github.com/wait/wait/database/auditlog"
+	"github.com/wait/wait/utils/httpguard"
+)
+
+const (
+	// review-2026-11-30 P2-4: bound GeoIP MMDB downloads in size and duration.
+	maxMmdbDownloadBytes int64 = 64 << 20 // 64 MiB
+	mmdbDownloadTimeout        = 30 * time.Second
 )
 
 // GeoIpUrl 是 MaxMind 数据库的下载地址。
@@ -19,6 +27,11 @@ var GeoIpUrl = "https://raw.githubusercontent.com/Loyalsoldier/geoip/release/Geo
 
 // GeoIpFilePath 是本地存储 MaxMind 数据库的路径。
 var GeoIpFilePath = "./data/GeoLite2-Country.mmdb"
+
+// mmdbHTTPClient is a test seam defaulting to an SSRF-guarded HTTP client.
+var mmdbHTTPClient = func() *http.Client {
+	return httpguard.NewSafeClient(mmdbDownloadTimeout)
+}
 
 // GeoIpRecord 结构体定义了 MaxMind 数据库查询结果的原始结构。
 // 它是 MaxMind 库特有的，用于从 .mmdb 文件中解析数据。
@@ -130,11 +143,10 @@ func (s *MaxMindGeoIPService) GetGeoInfo(ip net.IP) (*GeoInfo, error) {
 }
 
 // UpdateDatabase 实现了 GeoIPService 接口的 UpdateDatabase 方法。
-// 它会下载最新的 GeoLite2-Country.mmdb 文件并重新加载数据库。
+// 它会下载最新的 GeoLite2-Country.mmdb 文件、在锁外校验有效性后原子替换并重新加载数据库。
+// review-2026-11-30 P2-4: never hold s.mu across network/disk I/O or leak the lock on error.
 func (s *MaxMindGeoIPService) UpdateDatabase() error {
-	s.mu.Lock() // 获取写锁，确保更新过程的互斥性
-
-	resp, err := http.Get(GeoIpUrl) // GeoIpUrl 是预定义的 MaxMind 数据库下载地址
+	resp, err := mmdbHTTPClient().Get(GeoIpUrl)
 	if err != nil {
 		return fmt.Errorf("failed to initiate MaxMind database download: %w", err)
 	}
@@ -143,25 +155,71 @@ func (s *MaxMindGeoIPService) UpdateDatabase() error {
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("failed to download MaxMind database: HTTP status %s", resp.Status)
 	}
+	if resp.ContentLength > maxMmdbDownloadBytes {
+		return fmt.Errorf("MaxMind database download exceeds %d bytes limit", maxMmdbDownloadBytes)
+	}
 
-	// 确保数据目录存在（NewMaxMindGeoIPService 已处理，但这里再次确保以防直接调用）
-	if err := os.MkdirAll(filepath.Dir(s.dbFilePath), 0o700); err != nil {
+	dir := filepath.Dir(s.dbFilePath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("failed to create data directory for MaxMind database update: %w", err)
 	}
 
-	out, err := os.OpenFile(s.dbFilePath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600) // 创建或覆盖本地数据库文件
+	tmpFile, err := os.CreateTemp(dir, ".geoip-*.mmdb.tmp")
 	if err != nil {
-		return fmt.Errorf("failed to create MaxMind database file at %s: %w", s.dbFilePath, err)
+		return fmt.Errorf("failed to create temporary MaxMind database file: %w", err)
 	}
-	defer out.Close()
+	tmpPath := tmpFile.Name()
+	cleanupTemp := true
+	defer func() {
+		if cleanupTemp {
+			_ = os.Remove(tmpPath)
+		}
+	}()
 
-	_, err = io.Copy(out, resp.Body) // 将下载内容写入文件
+	if err := tmpFile.Chmod(0o600); err != nil {
+		_ = tmpFile.Close()
+		return fmt.Errorf("failed to secure temporary MaxMind database file: %w", err)
+	}
+
+	written, err := io.Copy(tmpFile, io.LimitReader(resp.Body, maxMmdbDownloadBytes+1))
+	closeErr := tmpFile.Close()
 	if err != nil {
 		return fmt.Errorf("failed to write MaxMind database file: %w", err)
 	}
-	s.mu.Unlock() // initialize 方法需要在解锁后调用，以避免死锁
-	// 重新加载数据库以使用新下载的文件
-	return s.initialize()
+	if closeErr != nil {
+		return fmt.Errorf("failed to close temporary MaxMind database file: %w", closeErr)
+	}
+	if written > maxMmdbDownloadBytes {
+		return fmt.Errorf("MaxMind database download exceeds %d bytes limit", maxMmdbDownloadBytes)
+	}
+
+	// Validate downloaded file via maxminddb.Open before touching live reader/file.
+	newReader, err := maxminddb.Open(tmpPath)
+	if err != nil {
+		return fmt.Errorf("downloaded MaxMind database is invalid: %w", err)
+	}
+	keepReader := false
+	defer func() {
+		if !keepReader {
+			_ = newReader.Close()
+		}
+	}()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if err := os.Rename(tmpPath, s.dbFilePath); err != nil {
+		return fmt.Errorf("failed to replace MaxMind database file: %w", err)
+	}
+	cleanupTemp = false
+
+	oldReader := s.maxMindDBReader
+	s.maxMindDBReader = newReader
+	keepReader = true
+	if oldReader != nil {
+		_ = oldReader.Close()
+	}
+	return nil
 }
 
 // Close 实现了 GeoIPService 接口的 Close 方法。

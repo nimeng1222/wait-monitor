@@ -50,6 +50,11 @@ func DeleteLoadNotification(c *gin.Context) {
 		api.RespondErrorInternal(c, http.StatusBadRequest, "Invalid request body", err)
 		return
 	}
+	// review-2026-11-30: return 400 instead of 500 on empty ID slice.
+	if len(req.ID) == 0 {
+		api.RespondError(c, http.StatusBadRequest, "At least one notification ID is required")
+		return
+	}
 
 	if err := notification.DeleteLoadNotification(req.ID); err != nil {
 		api.RespondErrorInternal(c, http.StatusInternalServerError, "Request failed", err)
@@ -68,10 +73,15 @@ func EditLoadNotification(c *gin.Context) {
 		api.RespondError(c, http.StatusBadRequest, "Invalid request data")
 		return
 	}
+	// review-2026-11-30: return 400 on empty slice and validate Ratio (0 < Ratio <= 1).
+	if len(req.Notifications) == 0 {
+		api.RespondError(c, http.StatusBadRequest, "At least one notification is required")
+		return
+	}
 
 	// interval 校验（review-P1 #15）：EditLoadNotification 原先不校验 Interval，
 	// 传 0 会在 ReloadLoadNotificationSchedule → time.NewTicker(0) panic（utils/notifier/load.go:60）。
-	// 这里复用 AddLoadNotification 的同一规则（1-240 分钟），任何一条违规即整批拒绝，
+	// 这里复用 AddLoadNotification 的同一规则（1-240 分钟、0 < Ratio <= 1），任何一条违规即整批拒绝，
 	// 避免部分写入导致调度器状态不一致。
 	for _, n := range req.Notifications {
 		if n == nil {
@@ -80,6 +90,10 @@ func EditLoadNotification(c *gin.Context) {
 		}
 		if n.Interval > 4*60 || n.Interval <= 0 {
 			api.RespondError(c, http.StatusBadRequest, "Interval must be between 1 and 240 minutes")
+			return
+		}
+		if n.Ratio <= 0 || n.Ratio > 1 {
+			api.RespondError(c, http.StatusBadRequest, "Ratio must be between 0 and 1")
 			return
 		}
 	}

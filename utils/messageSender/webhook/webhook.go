@@ -21,11 +21,20 @@ func allowPrivateWebhook() bool {
 	return strings.EqualFold(os.Getenv("WAIT_ALLOW_PRIVATE_WEBHOOK"), "true")
 }
 
+// AllowPrivateWebhookEnabled reports whether WAIT_ALLOW_PRIVATE_WEBHOOK=true is active
+// (used for startup [DANGER] warning logging; review-2026-11-30 P3).
+func AllowPrivateWebhookEnabled() bool {
+	return allowPrivateWebhook()
+}
+
+const maxWebhookErrorBodyBytes = 64 << 10 // 64 KiB
+
 func newWebhookClient() *http.Client {
+	client := httpguard.NewCredentialClient(30 * time.Second) // review-2026-10-24 S05
 	if allowPrivateWebhook() {
-		return &http.Client{Timeout: 30 * time.Second}
+		client.Transport = http.DefaultTransport
 	}
-	return httpguard.NewSafeClient(30 * time.Second)
+	return client
 }
 
 type WebhookSender struct {
@@ -94,12 +103,14 @@ func (w *WebhookSender) SendTextMessage(message, title string) error {
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return fmt.Errorf("failed to send webhook request: %v", err)
+		// review-2026-11-30 P1-6: preserve error chain with %w so callers can classify timeouts/errors.
+		return fmt.Errorf("failed to send webhook request: %w", err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(resp.Body)
+		// review-2026-11-30 P2-2: bound error response body reads.
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxWebhookErrorBodyBytes))
 		return fmt.Errorf("webhook request failed with status %d: %s", resp.StatusCode, string(body))
 	}
 
@@ -130,7 +141,9 @@ func (w *WebhookSender) createPOSTRequest(message, title string) (*http.Request,
 }
 
 func (w *WebhookSender) createGETRequest(message, title string) (*http.Request, error) {
-	URL := w.replaceTemplate(w.Addition.URL, message, title)
+	// review-2026-11-30 P2-9: URL-escape placeholder values in GET URLs so message/title
+	// contents cannot inject extra query parameters or break URL parsing.
+	URL := w.replaceTemplate(w.Addition.URL, url.QueryEscape(message), url.QueryEscape(title))
 	u, err := url.Parse(URL)
 	if err != nil {
 		return nil, fmt.Errorf("invalid URL: %v", err)

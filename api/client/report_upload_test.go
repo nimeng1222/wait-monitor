@@ -252,22 +252,14 @@ func TestWebSocketReportRequiresInitialFrameBeforeDeadline(t *testing.T) {
 	reportHandshakeDeadline = 50 * time.Millisecond
 	t.Cleanup(func() { reportHandshakeDeadline = originalDeadline })
 
-	router := gin.New()
-	router.GET("/report", func(c *gin.Context) {
-		c.Set("client_uuid", "handshake-timeout-client")
-		WebSocketReport(c)
-	})
-	server := httptest.NewServer(router)
-	t.Cleanup(server.Close)
-
-	url := "ws" + strings.TrimPrefix(server.URL, "http") + "/report"
-	clientConn, _, err := websocket.DefaultDialer.Dial(url, nil)
-	if err != nil {
-		t.Fatalf("dial report websocket: %v", err)
-	}
-	t.Cleanup(func() { _ = clientConn.Close() })
+	server, _, token := newReportStreamFixture(t, nil)
+	clientConn := dialReportStream(t, server, token)
+	started := time.Now()
 	_ = clientConn.SetReadDeadline(time.Now().Add(time.Second))
 	if _, _, err := clientConn.ReadMessage(); err == nil {
 		t.Fatal("expected handshake timeout to close the connection")
+	}
+	if time.Since(started) < reportHandshakeDeadline/2 {
+		t.Fatal("valid pending stream was rejected before its initial-frame deadline")
 	}
 }

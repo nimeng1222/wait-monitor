@@ -42,6 +42,24 @@ When any of these switches is enabled, the server logs a `[DANGER]` warning at s
 | Risk    | This is the switch that disables SSRF protection. An admin-configurable webhook URL becomes a way to make the server issue requests into its own private network — including the cloud metadata endpoint, which on many providers hands out instance credentials. |
 | When to use | Only when the notification receiver genuinely lives on the same private network as the server, and the panel's admin surface is trusted. Prefer putting the receiver on a routable address instead. |
 
+### WAIT_OAUTH_ALLOW_PRIVATE_ENDPOINTS
+
+| Default | `false` |
+|---------|---------|
+| Source  | `utils/oauth/factory/http.go` |
+| Effect  | When `true`, outbound OAuth requests (AuthURL, TokenURL, UserInfoURL) may connect to private, loopback, or link-local addresses instead of enforcing `httpguard.PublicOnlyDialContext`. Logs `[DANGER]` at startup. |
+| Risk    | Disables SSRF protection for OAuth endpoints, allowing an admin-configured OAuth provider URL to reach internal network services or cloud metadata endpoints. |
+| When to use | Only when authenticating against a self-hosted internal IdP (for example an intranet Keycloak instance) on a private network. |
+
+### WAIT_DEBUG
+
+| Default | `false` |
+|---------|---------|
+| Source  | `cmd/server.go` |
+| Effect  | Accepts `1`, `true`, or `yes` (case-insensitive). Switches Gin from `ReleaseMode` to `DebugMode` and relaxes debug-only security checks such as allowing plaintext `http://` remote theme import (logs `[DANGER]` at startup). |
+| Risk    | Enables verbose debug output and weakens transport checks for remote theme imports. |
+| When to use | Local development and troubleshooting only; never enable in production. |
+
 ### WAIT_FORCE_SECURE_COOKIES
 
 | Default | auto-detected |
@@ -112,6 +130,20 @@ When any of these switches is enabled, the server logs a `[DANGER]` warning at s
 |---------|---------|
 | Source  | `ws/origin.go` |
 | Effect  | Comma-separated list of allowed origins for CORS and WebSocket Origin checks. |
+
+### WAIT_SECRET_ENCRYPTION_KEY
+
+| Default | `""` |
+|---------|---------|
+| Source  | `utils/secretstore/secretstore.go` |
+| Effect  | Standard Base64-encoded 32-byte key used for AES-GCM encryption of sensitive credentials stored in SQLite (such as OpenAI relay API keys, OIDC secrets, and notification provider secrets). When unset, the server automatically generates and reads a local key file at `WAIT_SECRET_KEY_FILE`. |
+
+### WAIT_SECRET_KEY_FILE
+
+| Default | `.wait-secrets.key` beside `WAIT_DB_FILE` (or `data/.wait-secrets.key` when in-memory) |
+|---------|---------|
+| Source  | `utils/secretstore/secretstore.go` |
+| Effect  | File path where the local 32-byte secret encryption key is stored when `WAIT_SECRET_ENCRYPTION_KEY` is unset. Excluded from database backups and sanitized exports. |
 
 ## CSRF Protection Coverage
 

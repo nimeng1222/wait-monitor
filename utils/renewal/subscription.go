@@ -20,7 +20,9 @@ func CheckAndAutoRenewSubscription(sub models.Subscription) {
 	}
 
 	renewalTime := sub.NextRenewalAt.ToTime()
-	if renewalTime.IsZero() {
+	// review-2026-11-30: guard year < 2 (e.g. non-UTC zero timestamps like 0001-01-01+08:00)
+	// against spinning through thousands/millions of billing-cycle iterations.
+	if renewalTime.IsZero() || renewalTime.Year() < 2 {
 		return
 	}
 
@@ -31,7 +33,11 @@ func CheckAndAutoRenewSubscription(sub models.Subscription) {
 
 	newRenewal := renewalTime
 	for !newRenewal.After(now) {
-		newRenewal = addBillingCycle(newRenewal, sub.BillingCycle)
+		next := addBillingCycle(newRenewal, sub.BillingCycle)
+		if !next.After(newRenewal) {
+			return
+		}
+		newRenewal = next
 	}
 
 	err := subscriptions.UpdateSubscriptionFields(sub.ID, subscriptions.SubscriptionUpdateInput{

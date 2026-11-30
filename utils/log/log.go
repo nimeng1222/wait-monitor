@@ -93,19 +93,19 @@ func (h *LogHandler) Handle(_ context.Context, r slog.Record) error {
 		}
 	case slog.LevelInfo:
 		if group != "" {
-			levelStr = Green(fmt.Sprintf("[INFO/%s]", group))
+			levelStr = Green("[INFO/%s]", group)
 		} else {
 			levelStr = Green("[INFO]")
 		}
 	case slog.LevelWarn:
 		if group != "" {
-			levelStr = Yellow(fmt.Sprintf("[WARN/%s]", group))
+			levelStr = Yellow("[WARN/%s]", group)
 		} else {
 			levelStr = Yellow("[WARN]")
 		}
 	case slog.LevelError:
 		if group != "" {
-			levelStr = Red(fmt.Sprintf("[ERROR/%s]", group))
+			levelStr = Red("[ERROR/%s]", group)
 		} else {
 			levelStr = Red("[ERROR]")
 		}
@@ -117,7 +117,7 @@ func (h *LogHandler) Handle(_ context.Context, r slog.Record) error {
 			timeStr,
 			levelStr,
 			r.Message,
-			Gray(fmt.Sprintf("(%s:%d)", file, line)))
+			Gray("(%s:%d)", file, line))
 	} else {
 		msg = fmt.Sprintf("%s %s %s",
 			timeStr,
@@ -127,7 +127,8 @@ func (h *LogHandler) Handle(_ context.Context, r slog.Record) error {
 
 	for _, a := range allAttrs {
 		if a.Key != "_group" { // 跳过内部使用的 _group 属性
-			msg += fmt.Sprintf(" %s=%s", Cyan(a.Key), Yellow(fmt.Sprintf("%v", a.Value)))
+			// review-2026-11-30 P3: pass literal %s format to color helpers to avoid format-string injection.
+			msg += fmt.Sprintf(" %s=%s", Cyan("%s", a.Key), Yellow("%s", fmt.Sprintf("%v", a.Value)))
 		}
 	}
 

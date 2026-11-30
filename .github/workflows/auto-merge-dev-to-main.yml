@@ -2,19 +2,22 @@ name: Auto Merge Dev to Main
 
 on:
   pull_request:
-    types: [opened, synchronize] # No longer need 'closed' trigger
+    types: [opened, synchronize, labeled] # No longer need 'closed' trigger
     branches:
       - main
     paths-ignore:
       - '**.md'
       - 'docs/**'
 
+permissions:
+  contents: read
+
 jobs:
   # Job to enable Auto-Merge for the PR
   auto-merge:
     runs-on: ubuntu-latest
-    # Only run for open PRs from dev to main
-    if: github.head_ref == 'dev' && github.base_ref == 'main' && !github.event.pull_request.draft && contains(join(github.event.pull_request.labels.*.name, ','), 'automerge-approved')
+    # Only run for open same-repo PRs from dev to main with exact automerge-approved label
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'dev' && github.base_ref == 'main' && !github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'automerge-approved')
 
     permissions:
       contents: write
@@ -28,6 +31,7 @@ jobs:
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           fetch-depth: 0 # Required for git history
+          persist-credentials: false
 
       - name: Configure Git
         run: |
@@ -36,31 +40,34 @@ jobs:
 
       - name: Get PR number
         id: get-pr
+        env:
+          PR_NUMBER: ${{ github.event.number }}
         run: |
-          echo "pr_number=${{ github.event.number }}" >> $GITHUB_OUTPUT
+          echo "pr_number=${PR_NUMBER}" >> "$GITHUB_OUTPUT"
 
       - name: Check for conflicts
         id: check-conflicts
         run: |
+          set -euo pipefail
           # Ensure local branches are up-to-date
           git fetch origin main
           git fetch origin dev
-          
-          # Use merge-base to find the common ancestor and check for conflicts
-          if git merge-tree $(git merge-base origin/main origin/dev) origin/main origin/dev | grep -q '<<<<<<<'; then
-            echo "has_conflicts=true" >> $GITHUB_OUTPUT
-            echo "❌ Merge conflicts detected"
-          else
-            echo "has_conflicts=false" >> $GITHUB_OUTPUT
+
+          if git merge-tree --write-tree origin/main origin/dev >/dev/null 2>&1; then
+            echo "has_conflicts=false" >> "$GITHUB_OUTPUT"
             echo "✅ No merge conflicts"
+          else
+            echo "has_conflicts=true" >> "$GITHUB_OUTPUT"
+            echo "❌ Merge conflicts detected"
           fi
 
       - name: Add conflict comment
         if: steps.check-conflicts.outputs.has_conflicts == 'true'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ steps.get-pr.outputs.pr_number }}
         run: |
-          gh pr comment ${{ steps.get-pr.outputs.pr_number }} \
+          gh pr comment "${PR_NUMBER}" \
             --body "❌ **Merge Conflict Detection**
 
             This PR has merge conflicts and cannot be automatically merged. Please resolve conflicts manually and push to the dev branch.
@@ -77,15 +84,16 @@ jobs:
         if: steps.check-conflicts.outputs.has_conflicts == 'false'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ steps.get-pr.outputs.pr_number }}
         run: |
           # Enable auto-merge using a merge commit
-          gh pr merge ${{ steps.get-pr.outputs.pr_number }} \
+          gh pr merge "${PR_NUMBER}" \
             --auto \
             --merge \
             --delete-branch=false
-          
+
           # Add success comment
-          gh pr comment ${{ steps.get-pr.outputs.pr_number }} \
+          gh pr comment "${PR_NUMBER}" \
             --body "✅ **Auto-merge Enabled**
 
             This PR has no merge conflicts and auto-merge has been enabled. It will be automatically merged to the main branch once all checks pass.
@@ -94,16 +102,20 @@ jobs:
             Branch retention: dev branch will be preserved"
 
       - name: Summary
+        env:
+          PR_NUMBER: ${{ steps.get-pr.outputs.pr_number }}
+          HAS_CONFLICTS: ${{ steps.check-conflicts.outputs.has_conflicts }}
+          REPO: ${{ github.repository }}
         run: |
-          echo "### 🤖 Auto-merge Summary" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "- 📝 Processing PR #${{ steps.get-pr.outputs.pr_number }} (dev → main)" >> $GITHUB_STEP_SUMMARY
-          
-          if [ "${{ steps.check-conflicts.outputs.has_conflicts }}" == "true" ]; then
-            echo "- ❌ Merge conflicts detected, manual resolution required" >> $GITHUB_STEP_SUMMARY
-          else
-            echo "- ✅ No merge conflicts, auto-merge enabled" >> $GITHUB_STEP_SUMMARY
-          fi
-          
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "**PR Link**: https://github.com/${{ github.repository }}/pull/${{ steps.get-pr.outputs.pr_number }}" >> $GITHUB_STEP_SUMMARY
+          {
+            echo "### 🤖 Auto-merge Summary"
+            echo ""
+            echo "- 📝 Processing PR #${PR_NUMBER} (dev → main)"
+            if [ "${HAS_CONFLICTS}" = "true" ]; then
+              echo "- ❌ Merge conflicts detected, manual resolution required"
+            else
+              echo "- ✅ No merge conflicts, auto-merge enabled"
+            fi
+            echo ""
+            echo "**PR Link**: https://github.com/${REPO}/pull/${PR_NUMBER}"
+          } >> "$GITHUB_STEP_SUMMARY"

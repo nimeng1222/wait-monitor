@@ -146,3 +146,74 @@ func TestRespondErrorInternalWithNilErrFallsBack(t *testing.T) {
 type errDummy struct{ msg string }
 
 func (e errDummy) Error() string { return e.msg }
+
+// TestTieredRequestBodyPoolsIsolatePublicFromAgentAndAdmin verifies review-2026-11-30 P1-4:
+// saturating the public request-body pool (and its per-IP cap) must not block
+// authenticated agent or admin request bodies.
+func TestTieredRequestBodyPoolsIsolatePublicFromAgentAndAdmin(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	origPublic := publicBodyPool
+	origAgent := agentBodyPool
+	origAdmin := adminBodyPool
+	publicBodyPool = newRequestBodyPool(2, 1)
+	agentBodyPool = newRequestBodyPool(2, 0)
+	adminBodyPool = newRequestBodyPool(2, 0)
+	t.Cleanup(func() {
+		publicBodyPool = origPublic
+		agentBodyPool = origAgent
+		adminBodyPool = origAdmin
+	})
+
+	// Occupy IP A's per-IP public slot (1/1).
+	releaseA, ok := publicBodyPool.acquire("198.51.100.1")
+	if !ok {
+		t.Fatal("failed to acquire first public slot for IP A")
+	}
+	defer releaseA()
+
+	router := gin.New()
+	router.POST("/public", LimitPublicRequestBody(1024), func(c *gin.Context) { c.Status(http.StatusNoContent) })
+	router.POST("/agent", LimitAgentRequestBody(1024), func(c *gin.Context) { c.Status(http.StatusNoContent) })
+	router.POST("/admin", LimitAdminRequestBody(1024), func(c *gin.Context) { c.Status(http.StatusNoContent) })
+
+	// Same IP A hits per-IP cap (429).
+	reqA := httptest.NewRequest(http.MethodPost, "/public", strings.NewReader("payload"))
+	reqA.RemoteAddr = "198.51.100.1:1234"
+	wA := httptest.NewRecorder()
+	router.ServeHTTP(wA, reqA)
+	if wA.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected same IP to hit public per-IP cap (429), got %d", wA.Code)
+	}
+
+	// Occupy remaining total public slot with IP B (2/2).
+	releaseB, ok := publicBodyPool.acquire("198.51.100.2")
+	if !ok {
+		t.Fatal("failed to acquire second public slot for IP B")
+	}
+	defer releaseB()
+
+	// IP C hits total public pool saturation (429).
+	reqC := httptest.NewRequest(http.MethodPost, "/public", strings.NewReader("payload"))
+	reqC.RemoteAddr = "198.51.100.3:1234"
+	wC := httptest.NewRecorder()
+	router.ServeHTTP(wC, reqC)
+	if wC.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected saturated public pool to return 429, got %d", wC.Code)
+	}
+
+	// Agent and admin routes still succeed despite public pool exhaustion.
+	reqAgent := httptest.NewRequest(http.MethodPost, "/agent", strings.NewReader("payload"))
+	wAgent := httptest.NewRecorder()
+	router.ServeHTTP(wAgent, reqAgent)
+	if wAgent.Code != http.StatusNoContent {
+		t.Fatalf("agent route blocked by public pool saturation: got %d", wAgent.Code)
+	}
+
+	reqAdmin := httptest.NewRequest(http.MethodPost, "/admin", strings.NewReader("payload"))
+	wAdmin := httptest.NewRecorder()
+	router.ServeHTTP(wAdmin, reqAdmin)
+	if wAdmin.Code != http.StatusNoContent {
+		t.Fatalf("admin route blocked by public pool saturation: got %d", wAdmin.Code)
+	}
+}

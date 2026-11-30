@@ -47,8 +47,12 @@ type Legacy struct {
 	EulaAccepted      bool   `json:"eula_accepted" default:"false"`
 	BaseScriptsURLKey string `json:"base_scripts_url" default:""`
 	// GeoIP 配置
-	GeoIpEnabled  bool   `json:"geo_ip_enabled" default:"true"`
-	GeoIpProvider string `json:"geo_ip_provider" default:"ipinfo"` // empty, mmdb, ip-api, geojs
+	// 外部查询需要单独授权，旧配置升级后也不会默认向第三方发送节点 IP。
+	// review-2026-10-24 S06
+	GeoIpEnabled               bool   `json:"geo_ip_enabled" default:"false"`
+	GeoIpProvider              string `json:"geo_ip_provider" default:"mmdb"` // empty, mmdb, ipinfo, geojs; legacy ip-api is disabled
+	GeoIpAllowExternal         bool   `json:"geo_ip_allow_external" default:"false"`
+	AllowExternalExchangeRates bool   `json:"allow_external_exchange_rates" default:"false"`
 	// OAuth 配置
 	OAuthEnabled         bool   `json:"o_auth_enabled" default:"false"`
 	OAuthProvider        string `json:"o_auth_provider" default:"github"`
@@ -85,6 +89,8 @@ const (
 	BaseScriptsURLKey             = "base_scripts_url"
 	GeoIpEnabledKey               = "geo_ip_enabled"
 	GeoIpProviderKey              = "geo_ip_provider"
+	GeoIpAllowExternalKey         = "geo_ip_allow_external"
+	AllowExternalExchangeRatesKey = "allow_external_exchange_rates"
 	OAuthEnabledKey               = "o_auth_enabled"
 	OAuthProviderKey              = "o_auth_provider"
 	DisablePasswordLoginKey       = "disable_password_login"
@@ -107,6 +113,9 @@ const (
 	// 与 public/public.go 的 temp_key cookie 逻辑。review-2026-07-26 P0-8
 	TemporyShareTokenKey         = "tempory_share_token"
 	TemporyShareTokenExpireAtKey = "tempory_share_token_expire_at"
+	// TemporyShareTokenActiveKey 是设置接口的**派生**只读字段：令牌本身只存
+	// 哈希且不回显（review-2026-10-25 D3），前端据它显示"是否已生成"。
+	TemporyShareTokenActiveKey = "tempory_share_token_active"
 )
 
 func (Legacy) TableName() string {

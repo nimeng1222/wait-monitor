@@ -1,6 +1,7 @@
 package cloudflare
 
 import (
+	"github.com/patrickmn/go-cache"
 	"github.com/wait/wait/utils/oauth/factory"
 )
 
@@ -12,6 +13,7 @@ func init() {
 
 type Cloudflare struct {
 	Addition
+	stateCache *cache.Cache
 }
 
 type Addition struct {

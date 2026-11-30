@@ -31,6 +31,7 @@ const clientCacheTTL = 30 * time.Second
 
 type clientCacheEntry struct {
 	clients []models.Client
+	byUUID  map[string]models.Client // review-2026-11-30 P2-15: O(1) lookup by UUID
 	err     error
 	expiry  time.Time
 }
@@ -51,16 +52,13 @@ func InvalidateClientCache() {
 	clientCacheMu.Unlock()
 }
 
-// GetAllClientBasicInfoCached 返回带 30s TTL 缓存的 client 列表。
-// 缓存命中时零 DB 开销；过期或第一次调用走 GetAllClientBasicInfo。
-// 错误也会被缓存 5 秒，避免 DB 短暂故障时每个调用方都重试打爆 DB。
-func GetAllClientBasicInfoCached() ([]models.Client, error) {
+// loadClientCacheEntry returns a fresh cached entry, singleflight-coalescing DB reloads.
+func loadClientCacheEntry() *clientCacheEntry {
 	clientCacheMu.RLock()
 	if clientCacheVal != nil && time.Now().Before(clientCacheVal.expiry) {
-		// 快路径：缓存有效，直接返回。注意 clients 是切片，调用方应视为只读。
-		c, e := clientCacheVal.clients, clientCacheVal.err
+		entry := clientCacheVal
 		clientCacheMu.RUnlock()
-		return c, e
+		return entry
 	}
 	clientCacheMu.RUnlock()
 
@@ -71,27 +69,55 @@ func GetAllClientBasicInfoCached() ([]models.Client, error) {
 
 	clientCacheMu.RLock()
 	if clientCacheVal != nil && time.Now().Before(clientCacheVal.expiry) {
-		c, e := clientCacheVal.clients, clientCacheVal.err
+		entry := clientCacheVal
 		clientCacheMu.RUnlock()
-		return c, e
+		return entry
 	}
 	clientCacheMu.RUnlock()
 
 	// 慢路径：重新查库。此时已持有 flight 锁，同一时刻只有一个查询在跑。
 	all, err := GetAllClientBasicInfo()
+	var byUUID map[string]models.Client
+	if err == nil {
+		byUUID = make(map[string]models.Client, len(all))
+		for _, c := range all {
+			byUUID[c.UUID] = c
+		}
+	}
 
-	clientCacheMu.Lock()
 	// 错误缓存短一点（5s），避免短暂 DB 故障被反复重试；成功缓存完整 TTL。
 	ttl := clientCacheTTL
 	if err != nil {
 		ttl = 5 * time.Second
 	}
-	clientCacheVal = &clientCacheEntry{
+	entry := &clientCacheEntry{
 		clients: all,
+		byUUID:  byUUID,
 		err:     err,
 		expiry:  time.Now().Add(ttl),
 	}
+	clientCacheMu.Lock()
+	clientCacheVal = entry
 	clientCacheMu.Unlock()
 
-	return all, err
+	return entry
+}
+
+// GetAllClientBasicInfoCached 返回带 30s TTL 缓存的 client 列表。
+// 缓存命中时零 DB 开销；过期或第一次调用走 GetAllClientBasicInfo。
+// 错误也会被缓存 5 秒，避免 DB 短暂故障时每个调用方都重试打爆 DB。
+func GetAllClientBasicInfoCached() ([]models.Client, error) {
+	entry := loadClientCacheEntry()
+	return entry.clients, entry.err
+}
+
+// GetClientBasicInfoCachedByUUID looks up one client in O(1) from the shared
+// 30s TTL client cache. review-2026-11-30 P2-15
+func GetClientBasicInfoCachedByUUID(uuid string) (models.Client, bool, error) {
+	entry := loadClientCacheEntry()
+	if entry.err != nil {
+		return models.Client{}, false, entry.err
+	}
+	c, ok := entry.byUUID[uuid]
+	return c, ok, nil
 }

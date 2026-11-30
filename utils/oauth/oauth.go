@@ -2,6 +2,7 @@ package oauth
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"sync"
@@ -10,6 +11,7 @@ import (
 	"github.com/wait/wait/database"
 	"github.com/wait/wait/database/models"
 	"github.com/wait/wait/utils/oauth/factory"
+	"gorm.io/gorm"
 )
 
 var (
@@ -75,9 +77,18 @@ func buildProvider(name string, configJson string) (factory.IOidcProvider, error
 
 func Initialize() error {
 	once.Do(func() {
+		// review-2026-11-30 P1-7: encrypt legacy plaintext oidc_providers rows on startup.
+		if err := database.MigrateLegacyOidcSecrets(); err != nil {
+			log.Printf("Failed to migrate legacy OIDC secrets: %v", err)
+		}
 		all := factory.GetAllOidcProviders()
 		for _, provider := range all {
 			if _, err := database.GetOidcConfigByName(provider.GetName()); err == nil {
+				continue
+			} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+				// review-2026-11-30 P1-7: never overwrite existing rows on decrypt or DB errors;
+				// only seed defaults when the row genuinely does not exist.
+				log.Printf("Skipping default OIDC config seed for provider %s: %v", provider.GetName(), err)
 				continue
 			}
 			// 如果数据库中没有该提供者的配置，则保存默认配置

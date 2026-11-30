@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -59,6 +60,49 @@ func TestSetDbReturnsErrorWhenMigrationFails(t *testing.T) {
 	}
 }
 
+func TestLegacyAPIKeyMigrationCannotUndoConcurrentRotation(t *testing.T) {
+	db := setupConfigTestDB(t)
+	const oldKey = "synthetic-legacy-key-before"
+	const newKey = "synthetic-admin-key-after"
+	if err := SetMany(map[string]any{ApiKeyKey: oldKey, ApiKeyHashKey: ""}); err != nil {
+		t.Fatal(err)
+	}
+	arrived, resume := make(chan struct{}), make(chan struct{})
+	var paused atomic.Bool
+	const callback = "security_legacy_api_key_migration_barrier"
+	if err := db.Callback().Query().After("gorm:query").Register(callback, func(tx *gorm.DB) {
+		if rows, ok := tx.Statement.Dest.(*[]ConfigItem); ok && len(*rows) == 2 && paused.CompareAndSwap(false, true) {
+			close(arrived)
+			<-resume
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Callback().Query().Remove(callback) })
+	finished := make(chan error, 1)
+	go func() { _, _, err := ValidateAPIKey(oldKey); finished <- err }()
+	select {
+	case <-arrived:
+	case <-time.After(2 * time.Second):
+		close(resume)
+		t.Fatal("legacy authentication barrier not reached")
+	}
+	err := StoreAPIKey(newKey)
+	close(resume)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := <-finished; err == nil {
+		t.Fatal("legacy auth succeeded after key rotation")
+	}
+	if valid, _, err := ValidateAPIKey(oldKey); err != nil || valid {
+		t.Fatalf("old key was restored: %v", err)
+	}
+	if valid, _, err := ValidateAPIKey(newKey); err != nil || !valid {
+		t.Fatalf("new key was overwritten: %v", err)
+	}
+}
+
 func setupConfigTestDB(t *testing.T) *gorm.DB {
 	t.Helper()
 
@@ -76,6 +120,38 @@ func setupConfigTestDB(t *testing.T) *gorm.DB {
 		clearConfigCache()
 	})
 	return gdb
+}
+
+func TestAPIKeyStreamAdmissionBypassesStaleConfigCache(t *testing.T) {
+	db := setupConfigTestDB(t)
+	const oldKey = "synthetic-old-admin-key"
+	if err := StoreAPIKey(oldKey); err != nil {
+		t.Fatal(err)
+	}
+	if valid, _, err := ValidateAPIKey(oldKey); err != nil || !valid {
+		t.Fatalf("invalid fixture: %v", err)
+	}
+	// Deliberately retain the cached old value while storage already has the
+	// new key, matching an in-flight read completing after invalidation.
+	value := fmt.Sprintf("%q", HashAPIKey("synthetic-new-admin-key"))
+	if err := db.Model(&ConfigItem{}).Where("key = ?", ApiKeyHashKey).Update("value", value).Error; err != nil {
+		t.Fatal(err)
+	}
+	if valid, err := APIKeyMatchesCurrent(oldKey); err != nil || valid {
+		t.Fatalf("stale API key authorized: valid=%t err=%v", valid, err)
+	}
+	if valid, _, err := ValidateAPIKey(oldKey); err != nil || valid {
+		t.Fatalf("HTTP auth accepted stale API key: valid=%t err=%v", valid, err)
+	}
+	if valid, err := APIKeyMatchesCurrent("synthetic-new-admin-key"); err != nil || !valid {
+		t.Fatalf("current API key rejected: %v", err)
+	}
+	if err := db.Model(&ConfigItem{}).Where("key = ?", ApiKeyHashKey).Update("value", `{broken`).Error; err != nil {
+		t.Fatal(err)
+	}
+	if valid, err := APIKeyMatchesCurrent(oldKey); err == nil || valid {
+		t.Fatal("corrupt credential storage did not fail closed")
+	}
 }
 
 func TestGetAsPersistsDefaultOnlyWhenConfigIsMissing(t *testing.T) {

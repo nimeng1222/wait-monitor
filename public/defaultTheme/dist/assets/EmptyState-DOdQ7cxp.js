@@ -1,1 +1,0 @@
-import"./rolldown-runtime-Bh1tDfsg.js";import{Nt as e,Pt as t}from"./vendor-bMMhN7x4.js";import{t as n}from"./cn-Cl33jpgV.js";t();var r=e();function i({children:e,className:t}){return(0,r.jsx)(`div`,{className:n(`rounded-2xl border border-dashed border-border/60 px-4 py-12 text-center text-sm text-muted-foreground`,t),children:e})}export{i as t};

@@ -29,8 +29,18 @@ func TestIsForbiddenIP(t *testing.T) {
 		{"multicast", "224.0.0.1", true},
 		{"ipv4-mapped loopback", "::ffff:127.0.0.1", true},
 		{"ipv4-mapped private", "::ffff:192.168.1.1", true},
-		{"public v4", "203.0.113.10", false},
-		{"public v6", "2001:db8::1", false},
+		{"shared metadata", "100.100.100.200", true},
+		{"shared lower boundary", "100.64.0.0", true},
+		{"shared upper boundary", "100.127.255.255", true},
+		{"mapped shared metadata", "::ffff:100.100.100.200", true},
+		{"reserved IPv4", "240.0.0.1", true},
+		{"benchmarking", "198.18.0.1", true},
+		{"documentation IPv4", "203.0.113.10", true},
+		{"documentation IPv6", "2001:db8::1", true},
+		{"NAT64 metadata", "64:ff9b::a9fe:a9fe", true},
+		{"6to4 private", "2002:a00:1::1", true},
+		{"public v4", "8.8.8.8", false},
+		{"public v6", "2606:4700:4700::1111", false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -45,6 +55,44 @@ func TestIsForbiddenIP(t *testing.T) {
 				t.Fatalf("IsForbiddenIP(%q) = %v, want %v", tc.ip, got, tc.forbidden)
 			}
 		})
+	}
+}
+
+// review-2026-10-24 S04: the real dial gate must reject these targets before
+// any socket is opened; a cancelled context must not be the rejection reason.
+func TestPublicOnlyDialRejectsSpecialPurposeAddresses(t *testing.T) {
+	for _, host := range []string{"100.100.100.200", "::ffff:100.100.100.200", "198.18.0.1", "64:ff9b::a9fe:a9fe"} {
+		conn, err := PublicOnlyDialContext(context.Background(), "tcp", net.JoinHostPort(host, "80"))
+		if conn != nil {
+			conn.Close()
+			t.Fatal("forbidden target returned a connection")
+		}
+		if err == nil || err.Error() != "requests to private/internal addresses are not allowed" {
+			t.Fatalf("target %s was not rejected by the address gate: %v", host, err)
+		}
+	}
+}
+
+func TestCredentialClientRedirectPolicy(t *testing.T) {
+	client := NewCredentialClient(time.Second)
+	from, _ := http.NewRequest("GET", "https://notify.example/start", nil)
+	from.Header.Set("X-API-Key", "synthetic-secret")
+	for _, tc := range []struct {
+		target  string
+		allowed bool
+	}{
+		{"https://notify.example/next", true},
+		{"https://NOTIFY.example:443/next", true},
+		{"http://notify.example/next", false},
+		{"https://other.example/next", false},
+		{"https://notify.example:8443/next", false},
+		{"https://sub.notify.example/next", false},
+		{"https://user:password@notify.example/next", false},
+	} {
+		next, _ := http.NewRequest("GET", tc.target, nil)
+		if err := client.CheckRedirect(next, []*http.Request{from}); (err == nil) != tc.allowed {
+			t.Errorf("redirect to %s: allowed=%t, err=%v", tc.target, tc.allowed, err)
+		}
 	}
 }
 

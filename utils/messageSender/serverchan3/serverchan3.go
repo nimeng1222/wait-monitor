@@ -6,11 +6,24 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
+	"github.com/wait/wait/utils/httpguard"
 	"github.com/wait/wait/utils/messageSender/factory"
 )
+
+const maxServerChan3ErrorBodyBytes = 64 << 10
+
+func newServerChan3Client() *http.Client {
+	// review-2026-11-30 P2-1/P2-2: SSRF protection + credential redirect guard.
+	client := httpguard.NewCredentialClient(30 * time.Second)
+	if strings.EqualFold(os.Getenv("WAIT_ALLOW_PRIVATE_WEBHOOK"), "true") {
+		client.Transport = http.DefaultTransport
+	}
+	return client
+}
 
 // ServerChan3Sender 为 Server酱³ 推送实现
 type ServerChan3Sender struct {
@@ -72,23 +85,24 @@ func (s *ServerChan3Sender) SendTextMessage(message, title string) error {
 		return fmt.Errorf("组装 JSON 失败: %v", err)
 	}
 
-	client := &http.Client{Timeout: 30 * time.Second}
+	client := newServerChan3Client()
 	req, err := http.NewRequest("POST", apiURL, bytes.NewBuffer(bodyBytes))
 	if err != nil {
-		return fmt.Errorf("创建请求失败: %v", err)
+		return fmt.Errorf("创建请求失败: %w", err)
 	}
 	// 固定设置 Content-Type
 	req.Header.Set("Content-Type", "application/json")
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return fmt.Errorf("发送请求失败: %v", err)
+		// review-2026-11-30 P1-6: preserve error chain with %w.
+		return fmt.Errorf("发送请求失败: %w", err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		// 读取响应体用于错误信息打印
-		b, _ := io.ReadAll(resp.Body)
+		// 读取响应体用于错误信息打印（review-2026-11-30 P2-2: bound read size）
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, maxServerChan3ErrorBodyBytes))
 		msg := strings.TrimSpace(string(b))
 		if msg == "" {
 			return fmt.Errorf("接口返回非 2xx 状态码: %d", resp.StatusCode)

@@ -2,6 +2,7 @@ package renewal
 
 import (
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/wait/wait/database/auditlog"
@@ -12,21 +13,29 @@ import (
 	"github.com/wait/wait/ws"
 )
 
-func CheckAndAutoRenewal(client models.Client) {
-	// 自动续费检查
-	//type renewedClient struct {
-	//	Name          string
-	//	NewExpireTime time.Time
-	//}
-	//var renewedClients []renewedClient
+// renewalClientLocks serializes auto-renewal attempts per client UUID so
+// concurrent online events and daily expiry sweeps cannot double-renew.
+// review-2026-11-30
+var renewalClientLocks sync.Map
 
-	if !client.AutoRenewal {
+func renewalLockForClient(uuid string) *sync.Mutex {
+	val, _ := renewalClientLocks.LoadOrStore(uuid, &sync.Mutex{})
+	return val.(*sync.Mutex)
+}
+
+func CheckAndAutoRenewal(client models.Client) {
+	if !client.AutoRenewal || client.UUID == "" {
 		return
 	}
-	// 不在线则不续费
-	if _, ok := ws.GetConnectedClient(client.UUID); !ok {
+	// review-2026-11-30: use ws.IsOnline so HTTP POST agents (tracked via
+	// presenceOnly) are eligible for auto-renewal, not just WebSocket agents.
+	if !ws.IsOnline(client.UUID) {
 		return
 	}
+
+	mu := renewalLockForClient(client.UUID)
+	mu.Lock()
+	defer mu.Unlock()
 
 	clientExpireTime := client.ExpiredAt.ToTime()
 	checkTime := time.Now()
@@ -63,23 +72,16 @@ func CheckAndAutoRenewal(client models.Client) {
 				return
 			}
 
-			// 更新客户端过期时间
-			updates := map[string]interface{}{
-				"uuid":          client.UUID,
-				"purchase_date": models.FromTime(baseTime),
-				"expired_at":    models.FromTime(newExpireTime),
-			}
-
-			err := clients.SaveClient(updates)
+			// review-2026-11-30: optimistic conditional update on expired_at prevents
+			// double-renewal even when callers hold stale copies of models.Client.
+			renewed, err := clients.RenewClientIfExpiryMatches(client.UUID, clientExpireTime, baseTime, newExpireTime)
 			if err != nil {
 				auditlog.EventLog("renewal", fmt.Sprintf("Failed to renew client %s (%s): %v", client.Name, client.UUID, err))
 				return
 			}
-
-			//renewedClients = append(renewedClients, renewedClient{
-			//	Name:          client.Name,
-			//	NewExpireTime: newExpireTime,
-			//})
+			if !renewed {
+				return
+			}
 
 			auditlog.EventLog("renewal", fmt.Sprintf("Auto-renewed client: %s until %s",
 				client.Name, newExpireTime.Format("2006-01-02")))
@@ -94,19 +96,4 @@ func CheckAndAutoRenewal(client models.Client) {
 			})
 		}
 	}
-
-	// 发送续费通知
-	// if len(renewedClients) > 0 {
-	// 	message := ""
-	// 	for _, clientInfo := range renewedClients {
-	// 		message += fmt.Sprintf("• %s until %s\n", clientInfo.Name, clientInfo.NewExpireTime.Format("2006-01-02"))
-	// 	}
-	// 	messageSender.SendEvent(models.EventMessage{
-	// 		Event:   messageevent.Renew,
-	// 		Clients: []models.Client{client},
-	// 		Time:    time.Now(),
-	// 		Emoji:   "🔄",
-	// 		Message: message,
-	// 	})
-	// }
 }

@@ -3,9 +3,11 @@ package cloudflare
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/coreos/go-oidc/v3/oidc"
 	"github.com/gin-gonic/gin"
+	"github.com/patrickmn/go-cache"
 	"github.com/wait/wait/utils"
 	"github.com/wait/wait/utils/oauth/factory"
 )
@@ -21,6 +23,10 @@ func (c *Cloudflare) GetConfiguration() factory.Configuration {
 func (c *Cloudflare) GetAuthorizationURL(redirectURI string) (string, string) {
 	// 生成 state
 	state := utils.GenerateRandomString(32) // review-fix S-L3：原 8 字符熵偏低，提到 32
+	// review-2026-11-30 P1-5: persist one-time server-side state matching GitHub/Generic.
+	if c.stateCache != nil {
+		c.stateCache.Set(state, true, cache.DefaultExpiration)
+	}
 	// 将 state 作为参数附加到回调 URL
 	sep := "?"
 	if strings.Contains(redirectURI, "?") {
@@ -31,6 +37,18 @@ func (c *Cloudflare) GetAuthorizationURL(redirectURI string) (string, string) {
 }
 
 func (c *Cloudflare) OnCallback(ctx *gin.Context, state string, query map[string]string, callbackURI string) (factory.OidcCallback, error) {
+	// review-2026-11-30 P1-5: validate and consume server-side one-time state.
+	if c.stateCache == nil {
+		return factory.OidcCallback{}, fmt.Errorf("state cache not initialized")
+	}
+	if state == "" {
+		return factory.OidcCallback{}, fmt.Errorf("invalid state")
+	}
+	if _, ok := c.stateCache.Get(state); !ok {
+		return factory.OidcCallback{}, fmt.Errorf("invalid state")
+	}
+	c.stateCache.Delete(state)
+
 	// 从请求头中获取 Cloudflare Access JWT
 	accessJWT := ctx.GetHeader("Cf-Access-Jwt-Assertion")
 	if accessJWT == "" {
@@ -71,9 +89,14 @@ func (c *Cloudflare) OnCallback(ctx *gin.Context, state string, query map[string
 	if err := idToken.Claims(&claims); err != nil {
 		return factory.OidcCallback{}, fmt.Errorf("failed to extract claims from token: %w", err)
 	}
+	// review-2026-11-30 P1-5: reject empty subject claims before building sso_id.
+	sub := strings.TrimSpace(claims.Sub)
+	if sub == "" {
+		return factory.OidcCallback{}, fmt.Errorf("empty sub claim in Cloudflare Access token")
+	}
 
 	// 使用 sub 作为用户 ID
-	return factory.OidcCallback{UserId: claims.Sub}, nil
+	return factory.OidcCallback{UserId: sub}, nil
 }
 
 func (c *Cloudflare) Init() error {
@@ -83,12 +106,14 @@ func (c *Cloudflare) Init() error {
 	if c.Addition.PolicyAUD == "" {
 		return fmt.Errorf("policy_aud is required")
 	}
-
+	c.stateCache = cache.New(5*time.Minute, 10*time.Minute)
 	return nil
 }
 
 func (c *Cloudflare) Destroy() error {
-	// Cloudflare Access 提供商不需要特殊的清理操作
+	if c.stateCache != nil {
+		c.stateCache.Flush()
+	}
 	return nil
 }
 

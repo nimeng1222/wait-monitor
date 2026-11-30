@@ -62,6 +62,15 @@ func TestOAuthSetsStateCookieWithHttpOnlyAndLaxSameSite(t *testing.T) {
 
 func TestOAuthCallbackRejectsMismatchedStateAndClearsCookie(t *testing.T) {
 	gin.SetMode(gin.TestMode)
+	_ = dbcore.GetDBInstance()
+
+	originalOAuthEnabled, _ := config.GetAs[bool](config.OAuthEnabledKey, false)
+	defer func() {
+		_ = config.Set(config.OAuthEnabledKey, originalOAuthEnabled)
+	}()
+	if err := config.Set(config.OAuthEnabledKey, true); err != nil {
+		t.Fatalf("failed to enable oauth: %v", err)
+	}
 
 	router := gin.New()
 	router.GET("/api/oauth_callback", OAuthCallback)
@@ -93,5 +102,62 @@ func TestOAuthCallbackRejectsMismatchedStateAndClearsCookie(t *testing.T) {
 	}
 	if clearedCookie.SameSite != http.SameSiteLaxMode {
 		t.Fatalf("expected cleared oauth_state cookie to keep lax same-site, got %#v", clearedCookie)
+	}
+}
+
+// TestOAuthCallbackRejectsWhenOAuthDisabled verifies review-2026-11-30 P1-5:
+// /api/oauth_callback must refuse requests when o_auth_enabled=false.
+func TestOAuthCallbackRejectsWhenOAuthDisabled(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	_ = dbcore.GetDBInstance()
+
+	originalOAuthEnabled, _ := config.GetAs[bool](config.OAuthEnabledKey, false)
+	defer func() {
+		_ = config.Set(config.OAuthEnabledKey, originalOAuthEnabled)
+	}()
+	if err := config.Set(config.OAuthEnabledKey, false); err != nil {
+		t.Fatalf("failed to disable oauth: %v", err)
+	}
+
+	router := gin.New()
+	router.GET("/api/oauth_callback", OAuthCallback)
+
+	req, _ := http.NewRequest(http.MethodGet, "/api/oauth_callback?state=s1", nil)
+	req.AddCookie(&http.Cookie{Name: "oauth_state", Value: "s1"})
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("expected disabled OAuth callback to return 403, got %d: %s", w.Code, w.Body.String())
+	}
+}
+
+// TestOAuthCallbackRejectsUnboundBindingToken verifies review-2026-11-30 P2-7:
+// a binding_external_account cookie whose token was not bound to the callback's
+// oauth_state must be rejected before calling the OAuth provider.
+func TestOAuthCallbackRejectsUnboundBindingToken(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	_ = dbcore.GetDBInstance()
+
+	originalOAuthEnabled, _ := config.GetAs[bool](config.OAuthEnabledKey, false)
+	defer func() {
+		_ = config.Set(config.OAuthEnabledKey, originalOAuthEnabled)
+	}()
+	if err := config.Set(config.OAuthEnabledKey, true); err != nil {
+		t.Fatalf("failed to enable oauth: %v", err)
+	}
+
+	router := gin.New()
+	router.GET("/api/oauth_callback", OAuthCallback)
+
+	linkBindingTokenToOAuthState("bind-token-1", "state-from-victim-flow")
+	req, _ := http.NewRequest(http.MethodGet, "/api/oauth_callback?state=different-state", nil)
+	req.AddCookie(&http.Cookie{Name: "oauth_state", Value: "different-state"})
+	req.AddCookie(&http.Cookie{Name: "binding_external_account", Value: "bind-token-1"})
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("expected mismatched binding state to return 400, got %d: %s", w.Code, w.Body.String())
 	}
 }

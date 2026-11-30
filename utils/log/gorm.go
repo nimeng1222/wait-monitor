@@ -40,6 +40,13 @@ func (l *GormLogger) LogMode(level gormlogger.LogLevel) gormlogger.Interface {
 	return &newlogger
 }
 
+// ParamsFilter prevents GORM from interpolating credentials into SQL before
+// Trace is called. Diagnostic output below also omits SQL literals and raw
+// driver errors, which may echo secret values. review-2026-10-24 S03
+func (l *GormLogger) ParamsFilter(_ context.Context, sql string, _ ...interface{}) (string, []interface{}) {
+	return sql, nil
+}
+
 func (l *GormLogger) Info(ctx context.Context, msg string, data ...interface{}) {
 	if l.LogLevel >= gormlogger.Info {
 		slog.InfoContext(ctx, fmt.Sprintf(msg, data...))
@@ -64,7 +71,7 @@ func (l *GormLogger) Trace(ctx context.Context, begin time.Time, fc func() (stri
 	}
 
 	elapsed := time.Since(begin)
-	sql, rows := fc()
+	_, rows := fc()
 
 	fileWithLineNum := utils.FileWithLineNum()
 
@@ -72,22 +79,28 @@ func (l *GormLogger) Trace(ctx context.Context, begin time.Time, fc func() (stri
 
 	switch {
 	case err != nil && l.LogLevel >= gormlogger.Error && (!errors.Is(err, gorm.ErrRecordNotFound) || !l.IgnoreRecordNotFoundError):
-		msg := fmt.Sprintf("[%.3fms] [rows:%d] %s | ERROR: %v %s",
-			float64(elapsed.Nanoseconds())/1e6, rows, sql, err, Gray("(%s)", fileWithLineNum))
+		msg := fmt.Sprintf("[%.3fms] [rows:%d] database query failed (%T) %s",
+			float64(elapsed.Nanoseconds())/1e6, rows, err, Gray("(%s)", fileWithLineNum))
 		r := slog.NewRecord(time.Now(), slog.LevelError, msg, 0)
 		r.AddAttrs(slog.String("_group", "GORM"))
-		handler.Handle(ctx, r)
+		if handler.Enabled(ctx, r.Level) {
+			_ = handler.Handle(ctx, r)
+		}
 	case elapsed > l.SlowThreshold && l.SlowThreshold != 0 && l.LogLevel >= gormlogger.Warn:
-		msg := fmt.Sprintf("[%.3fms] [rows:%d] %s | SLOW QUERY %s",
-			float64(elapsed.Nanoseconds())/1e6, rows, sql, Gray("(%s)", fileWithLineNum))
+		msg := fmt.Sprintf("[%.3fms] [rows:%d] slow database query %s",
+			float64(elapsed.Nanoseconds())/1e6, rows, Gray("(%s)", fileWithLineNum))
 		r := slog.NewRecord(time.Now(), slog.LevelWarn, msg, 0)
 		r.AddAttrs(slog.String("_group", "GORM"))
-		handler.Handle(ctx, r)
+		if handler.Enabled(ctx, r.Level) {
+			_ = handler.Handle(ctx, r)
+		}
 	case l.LogLevel >= gormlogger.Info:
-		msg := fmt.Sprintf("[%.3fms] [rows:%d] %s %s",
-			float64(elapsed.Nanoseconds())/1e6, rows, sql, Gray("(%s)", fileWithLineNum))
+		msg := fmt.Sprintf("[%.3fms] [rows:%d] database query %s",
+			float64(elapsed.Nanoseconds())/1e6, rows, Gray("(%s)", fileWithLineNum))
 		r := slog.NewRecord(time.Now(), slog.LevelDebug, msg, 0)
 		r.AddAttrs(slog.String("_group", "GORM"))
-		handler.Handle(ctx, r)
+		if handler.Enabled(ctx, r.Level) {
+			_ = handler.Handle(ctx, r)
+		}
 	}
 }

@@ -21,6 +21,7 @@ import (
 // LoadNotificationService 管理定时器和任务
 type LoadNotificationService struct {
 	mu         sync.Mutex
+	baseCtx    context.Context
 	tickers    map[int]*time.Ticker
 	tasks      map[int][]models.LoadNotification
 	cancelFunc context.CancelFunc // 取消当前所有 Reload 启动的 goroutine（audit-H3：替换原 stopChan，避免泄漏与 close panic）
@@ -31,7 +32,34 @@ var LoadNotificationManager = &LoadNotificationService{
 	tasks:   make(map[int][]models.LoadNotification),
 }
 
-var loadGetClientsByUUIDs = clients.GetClientsByUUIDs
+var (
+	loadGetClientsByUUIDs  = clients.GetClientsByUUIDs
+	loadGetRecordsFn       = getRecordsForClient
+	loadRecordIncidentFn   = dmonitoring.RecordExternalIncident
+)
+
+// SetBaseContext binds load scheduler reloads to the server shutdown context.
+// review-2026-11-30
+func (m *LoadNotificationService) SetBaseContext(ctx context.Context) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.baseCtx = ctx
+}
+
+// Stop cancels all active load notification timers and goroutines. review-2026-11-30
+func (m *LoadNotificationService) Stop() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, ticker := range m.tickers {
+		ticker.Stop()
+	}
+	if m.cancelFunc != nil {
+		m.cancelFunc()
+		m.cancelFunc = nil
+	}
+	m.tickers = make(map[int]*time.Ticker)
+	m.tasks = make(map[int][]models.LoadNotification)
+}
 
 // Reload 重载时间表
 func (m *LoadNotificationService) Reload(loadNotifications []models.LoadNotification) error {
@@ -44,9 +72,18 @@ func (m *LoadNotificationService) Reload(loadNotifications []models.LoadNotifica
 	}
 	if m.cancelFunc != nil {
 		m.cancelFunc()
+		m.cancelFunc = nil
 	}
 	m.tickers = make(map[int]*time.Ticker)
 	m.tasks = make(map[int][]models.LoadNotification)
+
+	parent := m.baseCtx
+	if parent == nil {
+		parent = context.Background()
+	}
+	if parent.Err() != nil {
+		return nil
+	}
 
 	// 按Interval分组任务
 	taskGroups := make(map[int][]models.LoadNotification)
@@ -54,8 +91,8 @@ func (m *LoadNotificationService) Reload(loadNotifications []models.LoadNotifica
 		taskGroups[task.Interval] = append(taskGroups[task.Interval], task)
 	}
 
-	// 本轮所有 goroutine 共享同一个 ctx，下一次 Reload 或 Stop 通过 cancel 退出。
-	ctx, cancel := context.WithCancel(context.Background())
+	// 本轮所有 goroutine 共享同一个 ctx，下一次 Reload 或 Stop 或父 ctx 取消时退出。
+	ctx, cancel := context.WithCancel(parent)
 	m.cancelFunc = cancel
 
 	// 为每个唯一的Interval创建定时器
@@ -106,10 +143,14 @@ func executeLoadNotificationTask(task models.LoadNotification) {
 	windowStart := now.Add(-time.Duration(task.Interval) * time.Minute)
 	clientInfo := loadClientInfoMap(task.Clients)
 	overloadClients := make([]string, 0)
+	erroredClients := make(map[string]struct{})
 	for _, clientUUID := range task.Clients {
 		// 获取客户端在时间窗口内的记录
-		records, err := getRecordsForClient(clientUUID, windowStart, now)
+		records, err := loadGetRecordsFn(clientUUID, windowStart, now)
 		if err != nil {
+			// review-2026-11-30: track errored UUIDs so a transient record-read
+			// failure does not falsely resolve an active overload incident.
+			erroredClients[clientUUID] = struct{}{}
 			continue
 		}
 
@@ -119,7 +160,7 @@ func executeLoadNotificationTask(task models.LoadNotification) {
 		}
 
 	}
-	sendLoadNotification(overloadClients, task, clientInfo, !shouldSkipNotification(task))
+	sendLoadNotification(overloadClients, erroredClients, task, clientInfo, !shouldSkipNotification(task))
 }
 
 // shouldSkipNotification 检查是否应该跳过通知（冷却期检查）
@@ -159,11 +200,6 @@ func checkMetricThreshold(records []models.Record, task models.LoadNotification,
 		return false
 	}
 
-	minRequiredRecords := int(float32(len(evaluable)) * task.Ratio)
-	if minRequiredRecords == 0 {
-		minRequiredRecords = 1
-	}
-
 	exceededCount := 0
 
 	for _, record := range evaluable {
@@ -173,7 +209,11 @@ func checkMetricThreshold(records []models.Record, task models.LoadNotification,
 		}
 	}
 
-	return exceededCount >= minRequiredRecords
+	// Compare proportions in the same float32 domain as Ratio: truncating a
+	// required count admits too few samples, while float64+Ceil makes 4/5 fail
+	// for the stored float32 value of 0.8. Require at least one exceeded sample
+	// for legacy zero-ratio rows. review-2026-10-23 R07
+	return exceededCount > 0 && float32(exceededCount)/float32(len(evaluable)) >= task.Ratio
 }
 
 // metricSampleAvailable reports whether a record carries a usable value for
@@ -257,7 +297,7 @@ func loadClientInfoMap(clientUUIDs []string) map[string]models.Client {
 }
 
 // sendLoadNotification 发送负载通知
-func sendLoadNotification(clientUUIDs []string, task models.LoadNotification, clientInfo map[string]models.Client, notificationAllowed bool) {
+func sendLoadNotification(clientUUIDs []string, erroredClients map[string]struct{}, task models.LoadNotification, clientInfo map[string]models.Client, notificationAllowed bool) {
 	ex_clients := []models.Client{}
 	incidentIDs := make([]uint, 0, len(clientUUIDs))
 	overloaded := make(map[string]struct{}, len(clientUUIDs))
@@ -265,6 +305,9 @@ func sendLoadNotification(clientUUIDs []string, task models.LoadNotification, cl
 		overloaded[clientUUID] = struct{}{}
 	}
 	for _, clientUUID := range task.Clients {
+		if _, failed := erroredClients[clientUUID]; failed {
+			continue
+		}
 		client, ok := clientInfo[clientUUID]
 		if !ok {
 			continue
@@ -272,7 +315,7 @@ func sendLoadNotification(clientUUIDs []string, task models.LoadNotification, cl
 		_, active := overloaded[clientUUID]
 		fingerprint := fmt.Sprintf("load:%d:%s", task.Id, clientUUID)
 		message := task.Name
-		transition, err := dmonitoring.RecordExternalIncident(fingerprint, "load", fmt.Sprintf("%d", task.Id), clientUUID,
+		transition, err := loadRecordIncidentFn(fingerprint, "load", fmt.Sprintf("%d", task.Id), clientUUID,
 			task.Name+" on "+client.Name, message, "warning", active, time.Now())
 		if err != nil {
 			log.Printf("Failed to update load incident %s: %v", fingerprint, err)
@@ -318,7 +361,8 @@ func sendLoadNotification(clientUUIDs []string, task models.LoadNotification, cl
 // updateLastNotified 更新最后通知时间
 func updateLastNotified(taskId uint, notifyTime time.Time) {
 	db := dbcore.GetDBInstance()
-	if err := db.Model(&models.LoadNotification{}).Where("id = ?", taskId).Update("last_notified", notifyTime).Error; err != nil {
+	// review-2026-11-30 P1-8: bind LocalTime instead of raw time.Time.
+	if err := db.Model(&models.LoadNotification{}).Where("id = ?", taskId).Update("last_notified", models.FromTime(notifyTime)).Error; err != nil {
 		log.Printf("Failed to update last_notified for task %d: %v", taskId, err)
 	}
 }
@@ -335,4 +379,16 @@ func firstIncidentID(ids []uint) uint {
 // ReloadLoadNotificationSchedule 加载或重载时间表
 func ReloadLoadNotificationSchedule(loadNotifications []models.LoadNotification) error {
 	return LoadNotificationManager.Reload(loadNotifications)
+}
+
+// SetLoadNotificationContext binds load notification reloads to the shutdown context.
+// review-2026-11-30
+func SetLoadNotificationContext(ctx context.Context) {
+	LoadNotificationManager.SetBaseContext(ctx)
+}
+
+// StopLoadNotificationSchedule stops all running load notification goroutines.
+// review-2026-11-30
+func StopLoadNotificationSchedule() {
+	LoadNotificationManager.Stop()
 }

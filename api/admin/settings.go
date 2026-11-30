@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/wait/wait/api"
 	"github.com/wait/wait/config"
@@ -25,12 +26,15 @@ var allowedSettingsKeys = map[string]struct{}{
 	config.ThemeKey:                      {},
 	config.PrivateSiteKey:                {},
 	config.ApiKeyKey:                     {},
+	api.APIKeyScopeKey:                   {}, // review-2026-11-30 D1
 	config.AutoDiscoveryKeyKey:           {},
 	config.ScriptDomainKey:               {},
 	config.EulaAcceptedKey:               {},
 	config.BaseScriptsURLKey:             {},
 	config.GeoIpEnabledKey:               {},
 	config.GeoIpProviderKey:              {},
+	config.GeoIpAllowExternalKey:         {},
+	config.AllowExternalExchangeRatesKey: {},
 	config.OAuthEnabledKey:               {},
 	config.OAuthProviderKey:              {},
 	config.DisablePasswordLoginKey:       {},
@@ -59,6 +63,24 @@ func validateSettingsUpdate(cfg map[string]interface{}) error {
 		sort.Strings(unknownKeys)
 		return fmt.Errorf("unknown settings keys: %s", strings.Join(unknownKeys, ", "))
 	}
+	for _, key := range []string{config.GeoIpEnabledKey, config.GeoIpAllowExternalKey, config.AllowExternalExchangeRatesKey} {
+		if value, exists := cfg[key]; exists {
+			if _, ok := value.(bool); !ok {
+				return fmt.Errorf("%s must be a boolean", key)
+			}
+		}
+	}
+	if value, exists := cfg[config.GeoIpProviderKey]; exists {
+		provider, ok := value.(string)
+		if !ok {
+			return fmt.Errorf("%s must be a string", config.GeoIpProviderKey)
+		}
+		switch provider {
+		case "", "empty", "mmdb", "ipinfo", "geojs":
+		default:
+			return fmt.Errorf("unsupported GeoIP provider; use local MMDB or an HTTPS provider")
+		}
+	}
 	for _, key := range []string{config.CustomHeadKey, config.CustomBodyKey} {
 		raw, exists := cfg[key]
 		if !exists {
@@ -76,6 +98,17 @@ func validateSettingsUpdate(cfg map[string]interface{}) error {
 		}
 	}
 
+	if value, exists := cfg[api.APIKeyScopeKey]; exists {
+		scope, ok := value.(string)
+		if !ok {
+			return fmt.Errorf("%s must be a string", api.APIKeyScopeKey)
+		}
+		switch strings.ToLower(strings.TrimSpace(scope)) {
+		case "", api.APIKeyScopeFull, api.APIKeyScopeReadOnly:
+		default:
+			return fmt.Errorf("%s must be %q or %q", api.APIKeyScopeKey, api.APIKeyScopeFull, api.APIKeyScopeReadOnly)
+		}
+	}
 	if err := validateThemeSetting(cfg); err != nil {
 		return err
 	}
@@ -190,6 +223,18 @@ func GetSettings(c *gin.Context) {
 	}
 	delete(cst, config.ApiKeyHashKey)
 	cst[config.ApiKeyKey] = ""
+
+	// 分享令牌不回显（review-2026-10-25 D3）：库里只有哈希，明文仅在创建响应
+	// 中出现一次；设置页改用派生字段判断"是否已生成/是否过期"。
+	delete(cst, config.TemporyShareTokenKey)
+	shareActive := false
+	if stored, err := config.GetAs[string](config.TemporyShareTokenKey, ""); err == nil && stored != "" {
+		if expiresAt, err := config.GetAs[int64](config.TemporyShareTokenExpireAtKey, 0); err == nil {
+			shareActive = expiresAt > time.Now().Unix()
+		}
+	}
+	cst[config.TemporyShareTokenActiveKey] = shareActive
+
 	api.RespondSuccess(c, cst)
 }
 

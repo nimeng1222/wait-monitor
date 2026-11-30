@@ -6,11 +6,24 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
+	"github.com/wait/wait/utils/httpguard"
 	"github.com/wait/wait/utils/messageSender/factory"
 )
+
+const maxServerChanTurboErrorBodyBytes = 64 << 10
+
+func newServerChanTurboClient() *http.Client {
+	// review-2026-11-30 P2-1/P2-2: SSRF protection + credential redirect guard.
+	client := httpguard.NewCredentialClient(30 * time.Second)
+	if strings.EqualFold(os.Getenv("WAIT_ALLOW_PRIVATE_WEBHOOK"), "true") {
+		client.Transport = http.DefaultTransport
+	}
+	return client
+}
 
 // ServerChanTurboSender 为 Server酱 Turbo 推送实现
 type ServerChanTurboSender struct {
@@ -65,22 +78,24 @@ func (s *ServerChanTurboSender) SendTextMessage(message, title string) error {
 		return fmt.Errorf("serverchanturbo: 组装 JSON 失败: %v", err)
 	}
 
-	client := &http.Client{Timeout: 30 * time.Second}
+	client := newServerChanTurboClient()
 	req, err := http.NewRequest("POST", apiURL, bytes.NewBuffer(bodyBytes))
 	if err != nil {
-		return fmt.Errorf("serverchanturbo: 创建请求失败: %v", err)
+		return fmt.Errorf("serverchanturbo: 创建请求失败: %w", err)
 	}
 	// 使用 JSON 传递参数，需要设置 Content-Type
 	req.Header.Set("Content-Type", "application/json")
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return fmt.Errorf("serverchanturbo: 发送请求失败: %v", err)
+		// review-2026-11-30 P1-6: preserve error chain with %w.
+		return fmt.Errorf("serverchanturbo: 发送请求失败: %w", err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		b, _ := io.ReadAll(resp.Body)
+		// review-2026-11-30 P2-2: bound error response body reads.
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, maxServerChanTurboErrorBodyBytes))
 		msg := strings.TrimSpace(string(b))
 		if msg == "" {
 			return fmt.Errorf("serverchanturbo: 接口返回非 2xx 状态码: %d", resp.StatusCode)

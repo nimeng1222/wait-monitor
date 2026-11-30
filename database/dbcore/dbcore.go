@@ -10,7 +10,9 @@ import (
 	"log"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -30,13 +32,64 @@ const (
 	backupRestoreMaxTotalSize = 512 << 20
 	backupMarkupFileName      = "wait-backup-markup"
 	backupDatabaseFileName    = "wait.db"
+	backupFaviconFileName     = "favicon.ico"
+	secretKeyFileName         = ".wait-secrets.key"
 )
 
 var (
 	ErrBackupArchiveMissingMarkup = errors.New("invalid backup file: missing wait-backup-markup")
 	ErrBackupArchiveMissingDB     = errors.New("invalid backup file: missing wait.db")
 	ErrRestoreRollbackFailed      = errors.New("backup restore rollback failed")
+	validBackupThemeShortPattern  = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 )
+
+// isAllowedBackupEntryPath enforces a strict allowlist for files extracted into ./data/
+// during backup restore (review-2026-11-30 P1-3). Only wait.db, wait-backup-markup,
+// favicon.ico, and theme/<validShort>/... are permitted; host-impacting files such as
+// cloudflared binaries, .wait-secrets.key, initial-admin-credentials.json, and backup.zip
+// are unconditionally rejected.
+func isAllowedBackupEntryPath(rawName string, isDir bool) (string, bool) {
+	if strings.ContainsRune(rawName, '\x00') || strings.ContainsRune(rawName, '\\') {
+		return "", false
+	}
+	trimmed := strings.TrimSpace(rawName)
+	if trimmed == "" {
+		return "", false
+	}
+	clean := path.Clean(trimmed)
+	if clean == "." || clean == ".." || strings.HasPrefix(clean, "/") || strings.HasPrefix(clean, "../") {
+		return "", false
+	}
+	switch clean {
+	case backupDatabaseFileName, backupMarkupFileName, backupFaviconFileName:
+		if isDir {
+			return "", false
+		}
+		return clean, true
+	case "theme":
+		if !isDir {
+			return "", false
+		}
+		return clean, true
+	default:
+		if !strings.HasPrefix(clean, "theme/") {
+			return "", false
+		}
+		rest := strings.TrimPrefix(clean, "theme/")
+		parts := strings.Split(rest, "/")
+		if len(parts) == 0 {
+			return "", false
+		}
+		short := parts[0]
+		if short == "" || short == "." || short == ".." || !validBackupThemeShortPattern.MatchString(short) {
+			return "", false
+		}
+		if len(parts) == 1 && !isDir {
+			return "", false
+		}
+		return clean, true
+	}
+}
 
 func validateBackupArchiveEntries(files []*zip.File) error {
 	hasMarkup := false
@@ -81,8 +134,12 @@ func ValidateBackupArchive(zipPath string) error {
 	var total uint64
 	seen := make(map[string]bool)
 	for _, f := range zr.File {
-		name := filepath.ToSlash(filepath.Clean(f.Name))
-		if name == "." || strings.HasPrefix(name, "../") || filepath.IsAbs(name) || seen[name] || f.Mode()&os.ModeSymlink != 0 {
+		if f.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("invalid backup path %q", f.Name)
+		}
+		// review-2026-11-30 P1-3: enforce strict relative-path allowlist inside ./data/.
+		name, allowed := isAllowedBackupEntryPath(f.Name, f.FileInfo().IsDir())
+		if !allowed || seen[name] {
 			return fmt.Errorf("invalid backup path %q", f.Name)
 		}
 		seen[name] = true
@@ -233,6 +290,12 @@ func stageBackupRestore(backupZipPath, dataDir, backupDir string) (*pendingBacku
 		_ = os.RemoveAll(restoreTmpDir)
 		return nil, fmt.Errorf("validate backup database: %w", err)
 	}
+	// review-2026-11-30 P1-3: backups exclude .wait-secrets.key, so carry the live
+	// encryption key forward into the staged directory before swapping ./data.
+	if err := preserveExistingSecretKey(dataDir, restoreTmpDir); err != nil {
+		_ = os.RemoveAll(restoreTmpDir)
+		return nil, fmt.Errorf("preserve secret key: %w", err)
+	}
 
 	if err := os.MkdirAll(backupDir, 0o700); err != nil {
 		_ = os.RemoveAll(restoreTmpDir)
@@ -258,6 +321,26 @@ func stageBackupRestore(backupZipPath, dataDir, backupDir string) (*pendingBacku
 	log.Printf("[restore] staged validated backup; current data remains at %s until initialization succeeds", oldDir)
 	log.Printf("[restore] pre-restore safety backup retained at %s", safetyBackupPath)
 	return &pendingBackupRestore{dataDir: dataDir, oldDir: oldDir}, nil
+}
+
+func preserveExistingSecretKey(dataDir, restoreTmpDir string) error {
+	srcPath := filepath.Join(dataDir, secretKeyFileName)
+	info, err := os.Lstat(srcPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return nil
+	}
+	keyBytes, err := os.ReadFile(srcPath)
+	if err != nil {
+		return err
+	}
+	dstPath := filepath.Join(restoreTmpDir, secretKeyFileName)
+	return os.WriteFile(dstPath, keyBytes, 0o600)
 }
 
 func (p *pendingBackupRestore) commit() {
@@ -415,14 +498,24 @@ func unzipToDirWithLimits(zipPath, dstDir string, maxEntries int, maxFileSize, m
 	absDst, _ := filepath.Abs(dstDir)
 	entryCount := 0
 	var totalExtracted int64
+	seen := make(map[string]bool)
 
 	for _, f := range zr.File {
 		entryCount++
 		if entryCount > maxEntries {
 			return fmt.Errorf("zip contains too many entries: %d > %d", entryCount, maxEntries)
 		}
+		if f.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("illegal symlink in zip: %s", f.Name)
+		}
+		// review-2026-11-30 P1-3: enforce the same strict ./data/ allowlist at extraction time.
+		cleanSlash, allowed := isAllowedBackupEntryPath(f.Name, f.FileInfo().IsDir())
+		if !allowed || seen[cleanSlash] {
+			return fmt.Errorf("illegal file path in zip: %s", f.Name)
+		}
+		seen[cleanSlash] = true
 		// 构造目标路径并做路径遍历保护
-		cleanName := filepath.Clean(f.Name)
+		cleanName := filepath.FromSlash(cleanSlash)
 		targetPath := filepath.Join(absDst, cleanName)
 		if !strings.HasPrefix(targetPath, absDst+string(os.PathSeparator)) && targetPath != absDst {
 			return fmt.Errorf("illegal file path in zip: %s", f.Name)

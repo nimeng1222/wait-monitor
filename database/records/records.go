@@ -39,11 +39,16 @@ func DeleteAll() error {
 	return db.Exec("DELETE FROM records").Error
 }
 
+// maxClientHistoryRowsPerTier bounds per-tier reads in GetRecordsByClientAndTime
+// and GetGPURecordsByClientAndTime to prevent unbounded OOM reads. review-2026-11-30
+var maxClientHistoryRowsPerTier = 50000
+
 // GetGPURecordsByClientAndTime 获取GPU记录数据
 func GetGPURecordsByClientAndTime(uuid string, start, end time.Time) ([]models.GPURecord, error) {
 	db := dbcore.GetDBInstance()
 
 	fourHoursAgo := time.Now().Add(-4*time.Hour - time.Minute)
+	endParam := models.FromTime(end)
 
 	var recentRecords []models.GPURecord
 	recentStart := start
@@ -51,8 +56,10 @@ func GetGPURecordsByClientAndTime(uuid string, start, end time.Time) ([]models.G
 		if recentStart.Before(fourHoursAgo) {
 			recentStart = fourHoursAgo
 		}
-		err := db.Where("client = ? AND time >= ? AND time <= ?", uuid, recentStart, end).
-			Order("time ASC, device_id ASC, device_index ASC").Find(&recentRecords).Error
+		// review-2026-11-30 P1-8: bind LocalTime parameters so SQLite compares matching format/TZ,
+		// and bound rows per tier (ORDER BY time DESC + Limit) before merge sorts ascending.
+		err := db.Where("client = ? AND time >= ? AND time <= ?", uuid, models.FromTime(recentStart), endParam).
+			Order("time DESC, device_id ASC, device_index ASC").Limit(maxClientHistoryRowsPerTier).Find(&recentRecords).Error
 		if err != nil {
 			log.Printf("Error fetching recent GPU records for client %s between %s and %s: %v", uuid, recentStart, end, err)
 			return nil, err
@@ -60,8 +67,8 @@ func GetGPURecordsByClientAndTime(uuid string, start, end time.Time) ([]models.G
 	}
 
 	var longTermRecords []models.GPURecord
-	err := db.Table("gpu_records_long_term").Where("client = ? AND time >= ? AND time <= ?", uuid, start, end).
-		Order("time ASC, device_id ASC, device_index ASC").Find(&longTermRecords).Error
+	err := db.Table("gpu_records_long_term").Where("client = ? AND time >= ? AND time <= ?", uuid, models.FromTime(start), endParam).
+		Order("time DESC, device_id ASC, device_index ASC").Limit(maxClientHistoryRowsPerTier).Find(&longTermRecords).Error
 	if err != nil {
 		// review Low：同 GetRecordsByClientAndTime，不再静默返回 partial data。
 		log.Printf("Error fetching long-term GPU records for client %s between %s and %s: %v", uuid, start, end, err)
@@ -109,7 +116,8 @@ func getFirstRecordAtOrAfterDB(db *gorm.DB, uuid string, start, end time.Time) (
 
 	queryFirst := func(table string) error {
 		var record models.Record
-		query := db.Where("client = ? AND time >= ? AND time <= ?", uuid, start, end).Order("time ASC").Limit(1)
+		// review-2026-11-30 P1-8: wrap LocalTime bounds for SQLite comparison accuracy.
+		query := db.Where("client = ? AND time >= ? AND time <= ?", uuid, models.FromTime(start), models.FromTime(end)).Order("time ASC").Limit(1)
 		if table != "" {
 			query = query.Table(table)
 		}
@@ -193,10 +201,11 @@ func deleteByTimeInBatches(db *gorm.DB, label, tableName string, model interface
 		table, table,
 	)
 
+	beforeParam := models.FromTime(before) // review-2026-11-30 P1-8
 	for {
 		var affected int64
 		err := db.Transaction(func(tx *gorm.DB) error {
-			r := tx.Exec(stmt, before, recordDeletionBatchSize)
+			r := tx.Exec(stmt, beforeParam, recordDeletionBatchSize)
 			affected = r.RowsAffected
 			return r.Error
 		})
@@ -228,6 +237,7 @@ func GetRecordsByClientAndTime(uuid string, start, end time.Time) ([]models.Reco
 	db := dbcore.GetDBInstance()
 
 	fourHoursAgo := time.Now().Add(-4*time.Hour - time.Minute)
+	endParam := models.FromTime(end)
 
 	var recentRecords []models.Record
 	recentStart := start
@@ -235,7 +245,9 @@ func GetRecordsByClientAndTime(uuid string, start, end time.Time) ([]models.Reco
 		if recentStart.Before(fourHoursAgo) {
 			recentStart = fourHoursAgo
 		}
-		err := db.Where("client = ? AND time >= ? AND time <= ?", uuid, recentStart, end).Order("time ASC").Find(&recentRecords).Error
+		// review-2026-11-30 P1-8: bind LocalTime parameters and bound per-tier row reads.
+		err := db.Where("client = ? AND time >= ? AND time <= ?", uuid, models.FromTime(recentStart), endParam).
+			Order("time DESC").Limit(maxClientHistoryRowsPerTier).Find(&recentRecords).Error
 		if err != nil {
 			log.Printf("Error fetching recent records for client %s between %s and %s: %v", uuid, recentStart, end, err)
 			return nil, err
@@ -243,7 +255,8 @@ func GetRecordsByClientAndTime(uuid string, start, end time.Time) ([]models.Reco
 	}
 
 	var long_term []models.Record
-	err := db.Table("records_long_term").Where("client = ? AND time >= ? AND time <= ?", uuid, start, end).Order("time ASC").Find(&long_term).Error
+	err := db.Table("records_long_term").Where("client = ? AND time >= ? AND time <= ?", uuid, models.FromTime(start), endParam).
+		Order("time DESC").Limit(maxClientHistoryRowsPerTier).Find(&long_term).Error
 	if err != nil {
 		// review Low：原实现返回 (recentRecords, nil) 静默吞错，调用方拿到残缺历史
 		// 曲线却显示成"正常"，比直接 500 更糟（用户无法判断完整性）。改为返回 error，
@@ -349,7 +362,8 @@ func getLoadRecordsCombinedStreamContext(ctx context.Context, callerDB *gorm.DB,
 
 	// Process recent records with 15-min bucket aggregation via streaming
 	if recentHasData && scanRemaining > 0 {
-		query := db.Table("records").Select(recordSelectColumns).Where("time >= ? AND time <= ?", recentStart, end).Order("time DESC").Limit(scanRemaining)
+		// review-2026-11-30 P1-8: bind LocalTime values so non-UTC queries match stored format.
+		query := db.Table("records").Select(recordSelectColumns).Where("time >= ? AND time <= ?", models.FromTime(recentStart), models.FromTime(end)).Order("time DESC").Limit(scanRemaining)
 		if uuid != "" {
 			query = query.Where("client = ?", uuid)
 		}
@@ -418,7 +432,8 @@ func getLoadRecordsCombinedStreamContext(ctx context.Context, callerDB *gorm.DB,
 	}
 
 	// Stream long-term records directly
-	query := db.Table("records_long_term").Select(recordSelectColumns).Where("time >= ? AND time <= ?", start, end).Order("time DESC").Limit(scanRemaining)
+	// review-2026-11-30 P1-8: bind LocalTime values so non-UTC queries match stored format.
+	query := db.Table("records_long_term").Select(recordSelectColumns).Where("time >= ? AND time <= ?", models.FromTime(start), models.FromTime(end)).Order("time DESC").Limit(scanRemaining)
 	if uuid != "" {
 		query = query.Where("client = ?", uuid)
 	}
@@ -506,7 +521,7 @@ func CompactRecord() error {
 }
 
 const recordCompactionWriteBatchSize = 256 // flush to DB after this many compacted records
-const recordCompactionReadPageSize = 4096  // raw records per keyset page
+var recordCompactionReadPageSize = 4096    // raw records per keyset page (var for pagination tests)
 
 type recordGroupData struct {
 	Cpu            []float32
@@ -744,15 +759,18 @@ func migrateOldRecords(db *gorm.DB) error {
 	}
 
 	for {
+		// review-2026-11-30 P1-8: bind LocalTime values for both compressBefore and
+		// keyset cursor lastTime so SQLite string comparison matches stored fixed-width
+		// fractional timestamps and never double-counts boundary rows.
 		query := db.Table("records").
-			Where("time < ?", compressBefore).
+			Where("time < ?", models.FromTime(compressBefore)).
 			Order("client ASC").
 			Order("time ASC")
 
 		if lastClient != "" {
 			query = query.Where(
 				"client > ? OR (client = ? AND time > ?)",
-				lastClient, lastClient, lastTime,
+				lastClient, lastClient, models.FromTime(lastTime),
 			)
 		}
 
@@ -895,8 +913,11 @@ func migrateGPURecords(db *gorm.DB) error {
 	}
 
 	for {
+		// review-2026-11-30 P1-8: bind LocalTime values for both compressBefore and
+		// keyset cursor lastTime so boundary rows with trailing fractional zeros are
+		// never double-counted across pages.
 		query := db.Table("gpu_records").
-			Where("time < ?", compressBefore).
+			Where("time < ?", models.FromTime(compressBefore)).
 			Order("client ASC").
 			Order("device_id ASC").
 			Order("device_index ASC").
@@ -913,7 +934,7 @@ func migrateGPURecords(db *gorm.DB) error {
 				lastClient, lastDeviceID,
 				lastClient, lastDeviceID, lastDeviceIndex,
 				lastClient, lastDeviceID, lastDeviceIndex, lastDeviceName,
-				lastClient, lastDeviceID, lastDeviceIndex, lastDeviceName, lastTime,
+				lastClient, lastDeviceID, lastDeviceIndex, lastDeviceName, models.FromTime(lastTime),
 			)
 		}
 

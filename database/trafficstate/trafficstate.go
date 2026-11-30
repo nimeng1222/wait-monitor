@@ -15,9 +15,9 @@
 // 兼容性：上报不带 bootId（老版本 agent）时不建状态，走 records
 // 基线法（窗口起点后第一条记录为基线），与历史行为完全一致。
 //
-// 状态转换由上报接入点（api/client）与读路径（jsonRpc 广播/RPC、notifier
-// 告警）共同驱动；转换对同一条上报幂等（重复应用增量为 0），per-uuid 分片锁
-// 保证同一节点的转换串行。review-2026-10-05
+// 状态转换只由上报接入点（api/client）驱动。读路径不应用其持有的快照，
+// 报告时间水位还会拒绝乱序/重复的接入；per-uuid 分片锁保证转换串行。
+// review-2026-10-23 R03
 package trafficstate
 
 import (
@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"log"
+	"strings"
 	"sync"
 	"time"
 
@@ -49,6 +50,117 @@ func nodeLock(uuid string) *sync.Mutex {
 	h := fnv.New32a()
 	_, _ = h.Write([]byte(uuid))
 	return &nodeLocks[h.Sum32()%nodeLockShards]
+}
+
+// ─── 内存态 + 批量落库（review-2026-10-25 N01/N02）─────────────────────────
+//
+// 上报以每节点每秒 1 条的频率到达。如果每条都做一次 SELECT + UPDATE，写压力
+// 随节点数线性放大（N 节点 = 2N 语句/秒），全部挤在单连接 SQLite 上，还会让
+// 推送快照的读查询排队。因此状态机的主存储放在内存：
+//
+//   - 上报（SyncReport）只更新内存条目，per-node 锁保证转换串行；
+//   - 读路径（CycleUsage）内存命中即返回，不再每帧每节点查库；
+//   - 后台 ticker 每 10s 调用 FlushDirty，用单个事务批量 upsert 脏条目。
+//
+// 正确性依据：原始计数是绝对值，落库间隔内进程崩溃最多丢"最后一次 flush 之后
+// 的入账"，但下一条上报会从持久化基线继续算增量（LastReportAt 水位保证乱序/
+// 重复上报不会重复入账），总量不丢不重。
+type memEntry struct {
+	state models.TrafficState
+	dirty bool
+}
+
+var (
+	// flushMu serializes FlushDirty and Delete so concurrent flushes do not race
+	// and a FlushDirty snapshot can never resurrect a deleted client's row.
+	// Lock hierarchy: flushMu -> nodeLock(uuid) -> memMu.
+	// review-2026-11-30 P2-5 P2-6
+	flushMu sync.Mutex
+	memMu   sync.Mutex
+	memMap  = make(map[string]*memEntry)
+)
+
+// ResetMemoryForTest 清空内存态。仅测试使用：每个用例独立内存库，
+// 全局内存条目必须随之作废，避免跨用例污染（跨包测试同样需要调用）。
+func ResetMemoryForTest() {
+	flushMu.Lock()
+	defer flushMu.Unlock()
+	memMu.Lock()
+	memMap = make(map[string]*memEntry)
+	memMu.Unlock()
+	legacyBaselineCache.Flush()
+}
+
+// Delete atomically removes a client's in-memory and persisted traffic state.
+// Acquiring flushMu then nodeLock(uuid) prevents any concurrent FlushDirty from
+// resurrecting the deleted row. review-2026-11-30 P2-6
+func Delete(uuid string) error {
+	if uuid == "" {
+		return nil
+	}
+	flushMu.Lock()
+	defer flushMu.Unlock()
+
+	mu := nodeLock(uuid)
+	mu.Lock()
+	defer mu.Unlock()
+
+	memMu.Lock()
+	delete(memMap, uuid)
+	memMu.Unlock()
+
+	prefix := uuid + ":"
+	for k := range legacyBaselineCache.Items() {
+		if strings.HasPrefix(k, prefix) {
+			legacyBaselineCache.Delete(k)
+		}
+	}
+
+	db := dbcore.GetDBInstance()
+	if db == nil {
+		return nil
+	}
+	if !db.Migrator().HasTable(&models.TrafficState{}) {
+		return nil
+	}
+	return db.Where("client_uuid = ?", uuid).Delete(&models.TrafficState{}).Error
+}
+
+// loadEntryLocked 返回节点的内存态条目；未命中时从数据库加载一次
+// （行不存在时得到零值条目，由调用方决定 firstState 还是 advance）。
+// 调用方必须持有该 uuid 的 nodeLock，保证同一节点的加载与状态转换串行；
+// 条目字段（state/dirty）的读写同样只在持有该锁时进行。
+func loadEntryLocked(uuid string) (*memEntry, error) {
+	memMu.Lock()
+	if entry, ok := memMap[uuid]; ok {
+		memMu.Unlock()
+		return entry, nil
+	}
+	memMu.Unlock()
+
+	db := dbcore.GetDBInstance()
+	if db == nil {
+		return nil, errors.New("trafficstate: db unavailable")
+	}
+	var state models.TrafficState
+	// 用 Find+RowsAffected 而不是 First：新节点首条上报查不到行是常态，
+	// 不应触发 GORM 的 not-found 错误日志。
+	res := db.Limit(1).Find(&state, "client_uuid = ?", uuid)
+	if res.Error != nil {
+		return nil, res.Error
+	}
+
+	entry := &memEntry{state: state}
+	memMu.Lock()
+	if existing, ok := memMap[uuid]; ok {
+		// 防御：同 uuid 的加载理论上已被 nodeLock 串行化，命中说明有
+		// 未持锁的写入路径，返回先到的条目保持单一事实源。
+		memMu.Unlock()
+		return existing, nil
+	}
+	memMap[uuid] = entry
+	memMu.Unlock()
+	return entry, nil
 }
 
 // daysInMonth 返回某月天数（app 时区）。自 api/jsonRpc 迁入。review-2026-10-05
@@ -83,11 +195,17 @@ func ResetWindow(client models.Client, now time.Time) (time.Time, time.Time, boo
 			return time.Time{}, time.Time{}, false
 		}
 		day := purchaseDate.In(models.GetAppLocation()).Day()
-		start := monthlyAnchor(now.Year(), now.Month(), day)
+		// Shift from a month boundary: AddDate on the 29th–31st can normalize
+		// into the following month instead of selecting the intended month.
+		// review-2026-10-23 R05
+		month := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, models.GetAppLocation())
+		start := monthlyAnchor(month.Year(), month.Month(), day)
 		if start.After(now) {
-			start = monthlyAnchor(now.AddDate(0, -1, 0).Year(), now.AddDate(0, -1, 0).Month(), day)
+			month = month.AddDate(0, -1, 0)
+			start = monthlyAnchor(month.Year(), month.Month(), day)
 		}
-		end := monthlyAnchor(start.AddDate(0, 1, 0).Year(), start.AddDate(0, 1, 0).Month(), day)
+		nextMonth := month.AddDate(0, 1, 0)
+		end := monthlyAnchor(nextMonth.Year(), nextMonth.Month(), day)
 		return start, end, true
 	default:
 		return time.Time{}, time.Time{}, false
@@ -106,8 +224,10 @@ func subtractCounter(current, baseline int64) int64 {
 	return current - baseline
 }
 
-// CycleUsage 返回该节点"当前周期已用流量"(up, down)，并确保状态机已同步到
-// rep 这条上报（幂等）。供 RPC/广播快照与流量告警共用，保证口径一致。
+// CycleUsage 返回该节点当前已入账的周期流量。带 bootId 的读路径读内存态
+// （未命中时从库加载一次并缓存），不能用旧快照重放计数、切换 boot 或反向
+// 滚动月份。内存优先使仪表盘快照构建不再"每帧每节点一次查询"。
+// review-2026-10-23 R03、review-2026-10-25 N02
 //
 //   - rep 为 nil → (0, 0)。
 //   - rep 不带 bootId → 老 agent 兼容路径（records 基线法），与历史行为一致。
@@ -120,33 +240,31 @@ func CycleUsage(uuid string, client models.Client, rep *common.Report) (int64, i
 	if rep.Network.BootID == "" {
 		return legacyCycleUsage(uuid, client, rep)
 	}
-	state, err := applyReport(dbcore.GetDBInstance(), uuid, client, rep)
+	mu := nodeLock(uuid)
+	mu.Lock()
+	defer mu.Unlock()
+	entry, err := loadEntryLocked(uuid)
 	if err != nil {
-		// 状态机不可用时降级为原始累计，监控与告警不中断（宁可偏差也不丢帧）。
-		log.Printf("[trafficstate] sync failed for %s, degrading to raw counters: %v", uuid, err)
-		return rep.Network.TotalUp, rep.Network.TotalDown
+		log.Printf("[trafficstate] read failed for %s: %v", uuid, err)
+		return 0, 0
 	}
-	return state.CycleUp, state.CycleDown
+	return entry.state.CycleUp, entry.state.CycleDown
 }
 
-// SyncReport 供上报接入点调用：把一条已通过准入的上报应用到状态机。
+// SyncReport 供上报接入点调用：把一条已通过准入的上报应用到内存状态机。
+// 不产生数据库往返；持久化由 FlushDirty 批量完成。
 // 错误只记日志不向上传播 —— 状态机故障不得阻断上报接收。
 func SyncReport(uuid string, client models.Client, rep *common.Report) {
 	if rep == nil || rep.Network.BootID == "" {
 		return
 	}
-	if _, err := applyReport(dbcore.GetDBInstance(), uuid, client, rep); err != nil {
+	if err := ingest(uuid, client, rep); err != nil {
 		log.Printf("[trafficstate] ingest sync failed for %s: %v", uuid, err)
 	}
 }
 
-// applyReport 把一条带 bootId 的上报应用到流量状态并落库，返回最新状态。
-// 对同一条上报重复调用是安全的（第二次相对状态的增量为 0，无重复入账）。
-func applyReport(db *gorm.DB, uuid string, client models.Client, rep *common.Report) (models.TrafficState, error) {
-	var state models.TrafficState
-	if db == nil {
-		return state, errors.New("trafficstate: db unavailable")
-	}
+// ingest 把一条上报应用到内存态（调用方可见语义与旧 applyReport 完全一致）。
+func ingest(uuid string, client models.Client, rep *common.Report) error {
 	now := rep.UpdatedAt
 	if now.IsZero() {
 		now = time.Now()
@@ -154,29 +272,107 @@ func applyReport(db *gorm.DB, uuid string, client models.Client, rep *common.Rep
 	rawUp, rawDown := rep.Network.TotalUp, rep.Network.TotalDown
 	bootID := rep.Network.BootID
 	if rawUp < 0 || rawDown < 0 {
-		return state, fmt.Errorf("%w: negative raw counters", common.ErrInvalidReport)
+		return fmt.Errorf("%w: negative raw counters", common.ErrInvalidReport)
 	}
 
 	mu := nodeLock(uuid)
 	mu.Lock()
 	defer mu.Unlock()
 
-	// 用 Find+RowsAffected 而不是 First：新节点首条上报查不到行是常态，
-	// 不应每条都触发 GORM 的 not-found 错误日志。
-	res := db.Limit(1).Find(&state, "client_uuid = ?", uuid)
-	if res.Error != nil {
-		return models.TrafficState{}, res.Error
+	entry, err := loadEntryLocked(uuid)
+	if err != nil {
+		return err
 	}
-	if res.RowsAffected == 0 {
-		state = firstState(uuid, client, bootID, rawUp, rawDown, now)
+	state := &entry.state
+	if state.ClientUUID == "" {
+		*state = firstState(uuid, client, bootID, rawUp, rawDown, now)
 	} else {
-		advanceState(&state, client, bootID, rawUp, rawDown, now)
+		// Server-assigned report time orders arrivals even when old boot/month
+		// snapshots are delayed behind a newer report. Equal timestamps are
+		// duplicates; an existing pre-migration row starts with a zero watermark.
+		// review-2026-10-23 R03
+		if state.LastReportAt != 0 && now.UnixNano() <= state.LastReportAt {
+			return nil
+		}
+		advanceState(state, client, bootID, rawUp, rawDown, now)
+	}
+	state.LastReportAt = now.UnixNano()
+	entry.dirty = true
+	return nil
+}
+
+// FlushDirty 把内存中的脏状态批量落库（单事务）。
+//
+// 锁序：先取 per-node 锁做快照复制，释放后再开事务 —— 绝不在持有 nodeLock
+// 时等待数据库连接，也不在事务内取 nodeLock，避免与 ingest 的
+// （nodeLock → DB 读）路径形成死锁。
+//
+// 落库失败时保持 dirty，下轮重试；成功清除脏标记前比对 LastReportAt 水位，
+// 落库期间到达的新上报不会被误清。
+func FlushDirty() error {
+	// review-2026-11-30 P2-5: serialize flushes (and coordinate with Delete).
+	flushMu.Lock()
+	defer flushMu.Unlock()
+
+	memMu.Lock()
+	if len(memMap) == 0 {
+		memMu.Unlock()
+		return nil
+	}
+	uuids := make([]string, 0, len(memMap))
+	for uuid := range memMap {
+		uuids = append(uuids, uuid)
+	}
+	memMu.Unlock()
+
+	type pendingState struct {
+		uuid  string
+		state models.TrafficState
+	}
+	batch := make([]pendingState, 0, len(uuids))
+	for _, uuid := range uuids {
+		// dirty/state 的读写都只在持有 per-node 锁时进行（见 memEntry 注释）。
+		mu := nodeLock(uuid)
+		mu.Lock()
+		memMu.Lock()
+		entry := memMap[uuid]
+		if entry != nil && entry.dirty {
+			batch = append(batch, pendingState{uuid: uuid, state: entry.state})
+		}
+		memMu.Unlock()
+		mu.Unlock()
+	}
+	if len(batch) == 0 {
+		return nil
 	}
 
-	if err := saveState(db, &state); err != nil {
-		return models.TrafficState{}, err
+	db := dbcore.GetDBInstance()
+	if db == nil {
+		return errors.New("trafficstate: db unavailable")
 	}
-	return state, nil
+	if err := db.Transaction(func(tx *gorm.DB) error {
+		for i := range batch {
+			if err := saveState(tx, &batch[i].state); err != nil {
+				return fmt.Errorf("save traffic state for %s: %w", batch[i].uuid, err)
+			}
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+
+	for i := range batch {
+		mu := nodeLock(batch[i].uuid)
+		mu.Lock()
+		memMu.Lock()
+		if entry := memMap[batch[i].uuid]; entry != nil && entry.dirty &&
+			entry.state.LastReportAt == batch[i].state.LastReportAt {
+			entry.dirty = false
+		}
+		memMu.Unlock()
+		mu.Unlock()
+	}
+	return nil
 }
 
 // firstState 构造节点的初始状态。周期已用量尝试用 records 基线桥接：节点
@@ -208,20 +404,21 @@ func firstState(uuid string, client models.Client, bootID string, rawUp, rawDown
 // advanceState 把一条新上报应用到既有状态（见包注释的三种情形）。
 func advanceState(state *models.TrafficState, client models.Client, bootID string, rawUp, rawDown int64, now time.Time) {
 	bootChanged := bootID != "" && state.BootID != bootID
-	switch {
-	case bootChanged:
+	if bootChanged {
 		// 重启：旧计数的最后读数已入账（Baseline=最近一次已入账读数），重启
 		// 瞬间与上次观测之间的增量不可观测、按丢失处理；基线对齐新读数，
 		// 周期已用量保持不变 —— 不丢已入账部分，也不会重复入账。
 		state.BootID = bootID
 		state.BaselineUp, state.BaselineDown = rawUp, rawDown
-	case rawUp < state.BaselineUp || rawDown < state.BaselineDown:
-		// 同 boot 下计数回退（网卡计数器溢出/重置）：只对齐基线，已入账
-		// 用量不动，绝不产生负数或把回退当新增量。
-		state.BaselineUp, state.BaselineDown = rawUp, rawDown
-	default:
-		state.CycleUp += rawUp - state.BaselineUp
-		state.CycleDown += rawDown - state.BaselineDown
+	} else {
+		// review-2026-11-30: handle up/down counter regressions independently so a
+		// single-direction wrap/reset does not discard the other direction's valid delta.
+		if rawUp >= state.BaselineUp {
+			state.CycleUp += rawUp - state.BaselineUp
+		}
+		if rawDown >= state.BaselineDown {
+			state.CycleDown += rawDown - state.BaselineDown
+		}
 		state.BaselineUp, state.BaselineDown = rawUp, rawDown
 	}
 
@@ -231,7 +428,20 @@ func advanceState(state *models.TrafficState, client models.Client, bootID strin
 		// 未配置结算窗口：HasCycle 保持不变（保持生命周期累计）。
 		return
 	}
-	if !state.HasCycle || !state.CycleStart.ToTime().Equal(start) {
+	if !state.HasCycle {
+		// review-2026-11-30 P2-15: when adopting a cycle window for the first time
+		// on an existing unwindowed state, bridge from records baseline if present.
+		state.CycleStart = models.FromTime(start)
+		state.HasCycle = true
+		state.CycleUp, state.CycleDown = 0, 0
+		if baseline, found, err := recordsdb.GetFirstRecordAtOrAfter(state.ClientUUID, start, now); err == nil && found {
+			state.CycleUp = subtractCounter(rawUp, baseline.NetTotalUp)
+			state.CycleDown = subtractCounter(rawDown, baseline.NetTotalDown)
+		}
+		state.BaselineUp, state.BaselineDown = rawUp, rawDown
+		return
+	}
+	if !state.CycleStart.ToTime().Equal(start) {
 		state.CycleStart = models.FromTime(start)
 		state.HasCycle = true
 		state.CycleUp, state.CycleDown = 0, 0

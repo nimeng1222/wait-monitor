@@ -1,6 +1,7 @@
 package public
 
 import (
+	"net/http"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -13,7 +14,8 @@ import (
 func GetPublicSettings(c *gin.Context) {
 	p, e := database.GetPublicInfo()
 	if e != nil {
-		api.RespondError(c, 500, e.Error())
+		// review-2026-11-30 P2-5: avoid leaking internal error strings in public responses.
+		api.RespondErrorInternal(c, http.StatusInternalServerError, "Failed to get public settings", e)
 		return
 	}
 	// 临时访问许可
@@ -32,7 +34,8 @@ func GetPublicSettings(c *gin.Context) {
 			return false
 		}
 
-		if !sharetoken.Matches(tempKey, allowTempKey) {
+		// 存储值可能是哈希（新格式）或历史明文令牌（review-2026-10-25 D3）。
+		if !sharetoken.MatchesStored(tempKey, allowTempKey) {
 			return false
 		}
 		now := time.Now().Unix()

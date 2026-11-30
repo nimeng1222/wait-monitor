@@ -3,6 +3,7 @@ package cmd
 import (
 	"context"
 	"log"
+	"sync"
 	"time"
 
 	"github.com/wait/wait/api"
@@ -10,17 +11,36 @@ import (
 	"github.com/wait/wait/database/accounts"
 	"github.com/wait/wait/database/auditlog"
 	"github.com/wait/wait/database/dbcore"
+	dmonitoring "github.com/wait/wait/database/monitoring"
 	d_notification "github.com/wait/wait/database/notification"
 	"github.com/wait/wait/database/records"
 	"github.com/wait/wait/database/tasks"
+	"github.com/wait/wait/database/trafficstate"
+	"github.com/wait/wait/utils"
 	"github.com/wait/wait/utils/messageSender"
 	"github.com/wait/wait/utils/notifier"
 	"github.com/wait/wait/utils/synthetic"
 )
 
+// trafficFlushWG tracks the periodic traffic-state flush goroutine so graceful
+// shutdown can wait for it to stop before running the final synchronous flush
+// after HTTP requests finish draining. review-2026-11-30 P2-5
+var trafficFlushWG sync.WaitGroup
+
+func waitTrafficFlush() {
+	trafficFlushWG.Wait()
+}
+
 // DoScheduledWork runs all periodic background tasks.
 // Extracted from server.go to reduce startup/routing complexity.
 func DoScheduledWork(ctx context.Context) {
+	// review-2026-11-30 P2-12/P2-14: bind shutdown ctx so ping and load
+	// notification scheduler loops exit cleanly on shutdown.
+	utils.SetPingScheduleContext(ctx)
+	defer utils.StopPingSchedule()
+	notifier.SetLoadNotificationContext(ctx)
+	defer notifier.StopLoadNotificationSchedule()
+
 	tasks.ReloadPingSchedule()
 	d_notification.ReloadLoadNotificationSchedule()
 	go synthetic.Run(ctx)
@@ -38,6 +58,15 @@ func DoScheduledWork(ctx context.Context) {
 	// api.Records 由 drain 做分钟裁剪；将重清理隔离后也能避免缓存触及全局硬上限，
 	// 或历史图表因过时样本被裁掉而出现缺口（review-P0 #1 / review-2026-08-16 P1-9）。
 	go runHeavyCleanup(ctx)
+
+	// 流量状态机内存态定期批量落库（review-2026-10-25 N01 / review-2026-11-30 P2-5）：
+	// 上报只更新内存，这里每 10s 用一个事务把脏条目 upsert；受 trafficFlushWG 跟踪，
+	// 退出时由 listenAndServe 在 srv.Shutdown 排空在途请求后再做确定性收尾落库。
+	trafficFlushWG.Add(1)
+	go func() {
+		defer trafficFlushWG.Done()
+		runTrafficFlush(ctx)
+	}()
 
 	minute := time.NewTicker(60 * time.Second)
 	defer minute.Stop()
@@ -71,6 +100,26 @@ func DoScheduledWork(ctx context.Context) {
 				}
 			}
 			go notifier.CheckTraffic()
+		}
+	}
+}
+
+// runTrafficFlush 定期把流量状态机的内存态脏条目批量落库
+// （review-2026-10-25 N01 / review-2026-11-30 P2-5）。10s 窗口内进程崩溃最多丢一次
+// flush 的入账，原始计数是绝对值，下一条上报会从持久化基线续算，总量不丢不重。
+// 正常优雅关闭时，本协程响应 ctx.Done() 退出，由 listenAndServe 在 srv.Shutdown
+// 排空所有在途请求后统一执行同步收尾 FlushDirty，避免与在途请求并发竞态。
+func runTrafficFlush(ctx context.Context) {
+	ticker := time.NewTicker(10 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if err := trafficstate.FlushDirty(); err != nil {
+				log.Printf("[scheduled] traffic flush failed: %v", err)
+			}
 		}
 	}
 }
@@ -120,6 +169,10 @@ func runHeavyCleanupOnce(ctx context.Context) {
 		log.Printf("[scheduled] DeletePingRecordsBefore failed: %v", err)
 	}
 	auditlog.RemoveOldLogs()
+	// review-2026-11-30 N14: batched retention pruning for old resolved incidents & events (>90d).
+	if err := dmonitoring.PruneResolvedIncidents(ctx); err != nil {
+		log.Printf("[scheduled] PruneResolvedIncidents failed: %v", err)
+	}
 	// 清理过期 session（review-P1 #12）。历史只在被访问时删，长期运行会堆积。
 	if err := accounts.DeleteExpiredSessions(); err != nil {
 		log.Printf("[scheduled] DeleteExpiredSessions failed: %v", err)

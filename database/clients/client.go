@@ -16,6 +16,7 @@ import (
 	"github.com/wait/wait/common"
 	"github.com/wait/wait/database/dbcore"
 	"github.com/wait/wait/database/models"
+	"github.com/wait/wait/database/trafficstate"
 	"github.com/wait/wait/utils"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -31,7 +32,12 @@ import (
 
 const tokenHashPrefix = "sha256:"
 
-var tokenMigrationOnce sync.Once
+var (
+	// review-2026-11-30: allow migrateLegacyClientTokens to retry if an earlier
+	// DB query or update failed instead of permanently latching via sync.Once.
+	tokenMigrationMu   sync.Mutex
+	tokenMigrationDone bool
+)
 
 // tokenStorageValue 返回 token 的存储值：已哈希则原样，否则计算 sha256 哈希。
 func tokenStorageValue(token string) string {
@@ -68,19 +74,29 @@ func TokenMatches(stored, presented string) bool {
 }
 
 // migrateLegacyClientTokens 一次性将存量明文 token 迁移为哈希（幂等）。
+// review-2026-11-30: retries on transient DB errors until every row succeeds.
 func migrateLegacyClientTokens(db *gorm.DB) {
-	tokenMigrationOnce.Do(func() {
-		var clients []models.Client
-		if err := db.Select("uuid, token").Find(&clients).Error; err != nil {
-			return
+	tokenMigrationMu.Lock()
+	defer tokenMigrationMu.Unlock()
+	if tokenMigrationDone || db == nil {
+		return
+	}
+	var clients []models.Client
+	if err := db.Select("uuid, token").Find(&clients).Error; err != nil {
+		return
+	}
+	allSucceeded := true
+	for _, c := range clients {
+		if c.Token == "" || strings.HasPrefix(c.Token, tokenHashPrefix) {
+			continue
 		}
-		for _, c := range clients {
-			if c.Token == "" || strings.HasPrefix(c.Token, tokenHashPrefix) {
-				continue
-			}
-			_ = db.Model(&models.Client{}).Where("uuid = ?", c.UUID).Update("token", tokenStorageValue(c.Token)).Error
+		if err := db.Model(&models.Client{}).Where("uuid = ?", c.UUID).Update("token", tokenStorageValue(c.Token)).Error; err != nil {
+			allSucceeded = false
 		}
-	})
+	}
+	if allSucceeded {
+		tokenMigrationDone = true
+	}
 }
 
 const (
@@ -122,13 +138,57 @@ func DeleteClientConfig(clientUuid string) error {
 	}
 	return nil
 }
+const clientCleanupBatchSize = 1000
+
+// deleteClientRowsInBatches deletes rows matching client = clientUuid in bounded
+// batches using SQLite rowid subqueries (never GORM .Limit() on DELETE).
+// review-2026-11-30 P2-6
+func deleteClientRowsInBatches(db *gorm.DB, tableName, clientUUID string) error {
+	if !db.Migrator().HasTable(tableName) {
+		return nil
+	}
+	stmt := fmt.Sprintf(`DELETE FROM "%s" WHERE rowid IN (SELECT rowid FROM "%s" WHERE client = ? LIMIT ?)`, tableName, tableName)
+	for {
+		var affected int64
+		err := db.Transaction(func(tx *gorm.DB) error {
+			r := tx.Exec(stmt, clientUUID, clientCleanupBatchSize)
+			affected = r.RowsAffected
+			return r.Error
+		})
+		if err != nil {
+			return err
+		}
+		if affected < clientCleanupBatchSize {
+			return nil
+		}
+	}
+}
+
 func DeleteClient(clientUuid string) error {
 	db := dbcore.GetDBInstance()
 	err := db.Delete(&models.Client{}, "uuid = ?", clientUuid).Error
 	if err != nil {
 		return err
 	}
+	invalidateTokenCacheByClientUUID(clientUuid) // review-2026-10-24 S02
 	InvalidateClientCache()
+
+	// review-2026-11-30 P2-6: remove dependent persisted and in-memory state for the
+	// deleted client so FlushDirty cannot resurrect traffic_states and orphan rows
+	// do not linger across monitoring tables.
+	if err := trafficstate.Delete(clientUuid); err != nil {
+		return err
+	}
+	if db.Migrator().HasTable(&models.OfflineNotification{}) {
+		if err := db.Where("client = ?", clientUuid).Delete(&models.OfflineNotification{}).Error; err != nil {
+			return err
+		}
+	}
+	for _, table := range []string{"records", "records_long_term", "gpu_records", "gpu_records_long_term", "ping_records"} {
+		if err := deleteClientRowsInBatches(db, table, clientUuid); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -173,7 +233,7 @@ func UpdateOrInsertBasicInfo(cbi common.ClientInfo) error {
 	updates["swap_total"] = cbi.SwapTotal
 	updates["disk_total"] = cbi.DiskTotal
 	updates["version"] = cbi.Version
-	updates["updated_at"] = time.Now()
+	updates["updated_at"] = models.Now() // review-2026-11-30 P1-8
 
 	// 转换为更新Client表
 	client := models.Client{
@@ -199,7 +259,7 @@ func UpdateOrInsertBasicInfo(cbi common.ClientInfo) error {
 		"swap_total": cbi.SwapTotal,
 		"disk_total": cbi.DiskTotal,
 		"version":    cbi.Version,
-		"updated_at": time.Now(),
+		"updated_at": models.Now(), // review-2026-11-30 P1-8
 	}).Error
 
 	if err != nil {
@@ -356,7 +416,7 @@ func SaveClientInfo(update map[string]interface{}) error {
 	if len(filtered) == 0 {
 		return fmt.Errorf("no updatable fields provided")
 	}
-	filtered["updated_at"] = time.Now()
+	filtered["updated_at"] = models.Now() // review-2026-11-30 P1-8
 
 	err := db.Model(&models.Client{}).Where("uuid = ?", clientUUID).Updates(filtered).Error
 	if err != nil {
@@ -814,7 +874,7 @@ func SaveClient(updates map[string]interface{}) error {
 		}
 	}
 
-	updates["updated_at"] = time.Now()
+	updates["updated_at"] = models.Now() // review-2026-11-30 P1-8
 
 	// admin 重置 token 时存哈希而非明文（audit-M1）。invalidateTokenCache 仍用明文作键。
 	plainTokenForCache := ""
@@ -837,4 +897,29 @@ func SaveClient(updates map[string]interface{}) error {
 	}
 	InvalidateClientCache()
 	return nil
+}
+
+// RenewClientIfExpiryMatches performs an optimistic conditional renewal update
+// matching expectedExpiredAt so concurrent callers cannot double-renew one client.
+// review-2026-11-30
+func RenewClientIfExpiryMatches(clientUUID string, expectedExpiredAt, newPurchaseDate, newExpiredAt time.Time) (bool, error) {
+	if clientUUID == "" {
+		return false, fmt.Errorf("invalid client UUID")
+	}
+	db := dbcore.GetDBInstance()
+	result := db.Model(&models.Client{}).
+		Where("uuid = ? AND expired_at = ?", clientUUID, models.FromTime(expectedExpiredAt)).
+		Updates(map[string]interface{}{
+			"purchase_date": models.FromTime(newPurchaseDate),
+			"expired_at":    models.FromTime(newExpiredAt),
+			"updated_at":    models.Now(),
+		})
+	if result.Error != nil {
+		return false, result.Error
+	}
+	if result.RowsAffected == 0 {
+		return false, nil
+	}
+	InvalidateClientCache()
+	return true, nil
 }

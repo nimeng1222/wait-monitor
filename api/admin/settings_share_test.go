@@ -94,8 +94,15 @@ func TestCreateShareTokenGeneratesPersistsAndAudits(t *testing.T) {
 	}
 	storedToken, _ := config.GetAs[string](config.TemporyShareTokenKey, "")
 	storedExpiry, _ := config.GetAs[int64](config.TemporyShareTokenExpireAtKey, 0)
-	if storedToken != fixedToken || storedExpiry != fixedNow.Add(time.Hour).Unix() {
-		t.Fatalf("stored token state = (%q, %d)", storedToken, storedExpiry)
+	// 库里必须是哈希而不是明文令牌（review-2026-10-25 D3）。
+	if storedToken == fixedToken || !strings.HasPrefix(storedToken, sharetoken.HashPrefix) {
+		t.Fatalf("stored share token is not hashed: %q", storedToken)
+	}
+	if !sharetoken.MatchesStored(fixedToken, storedToken) {
+		t.Fatal("stored hash does not validate the issued token")
+	}
+	if storedExpiry != fixedNow.Add(time.Hour).Unix() {
+		t.Fatalf("stored expiry = %d", storedExpiry)
 	}
 	if auditMessage != "generated temporary share token" {
 		t.Fatalf("audit message = %q", auditMessage)
@@ -174,5 +181,65 @@ func TestThemeSettingAcceptsValidNames(t *testing.T) {
 func TestThemeSettingRejectsNonString(t *testing.T) {
 	if err := validateSettingsUpdate(map[string]interface{}{config.ThemeKey: 42}); err == nil {
 		t.Error("a non-string theme must be rejected")
+	}
+}
+
+// 设置接口不得回显分享令牌，只返回派生的"是否已生成且未过期"布尔值，
+// 令牌明文仅在创建响应里出现一次（review-2026-10-25 D3）。
+func TestGetSettingsHidesShareTokenAndReportsActiveState(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	preserveShareSettings(t)
+
+	token, err := sharetoken.Generate()
+	if err != nil {
+		t.Fatalf("generate token: %v", err)
+	}
+	hashed, err := sharetoken.Hash(token)
+	if err != nil {
+		t.Fatalf("hash token: %v", err)
+	}
+	if err := config.SetMany(map[string]any{
+		config.TemporyShareTokenKey:         hashed,
+		config.TemporyShareTokenExpireAtKey: time.Now().Add(time.Hour).Unix(),
+	}); err != nil {
+		t.Fatalf("seed share settings: %v", err)
+	}
+
+	router := gin.New()
+	router.GET("/settings", GetSettings)
+	render := func() (string, map[string]any) {
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/settings", nil))
+		if w.Code != http.StatusOK {
+			t.Fatalf("status = %d: %s", w.Code, w.Body.String())
+		}
+		var envelope struct {
+			Data map[string]any `json:"data"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &envelope); err != nil {
+			t.Fatalf("decode response: %v", err)
+		}
+		return w.Body.String(), envelope.Data
+	}
+
+	body, data := render()
+	if strings.Contains(body, token) || strings.Contains(body, hashed) {
+		t.Fatal("settings response leaked the share token or its hash")
+	}
+	if _, present := data[config.TemporyShareTokenKey]; present {
+		t.Fatal("raw share token key must not be part of the settings payload")
+	}
+	if active, _ := data[config.TemporyShareTokenActiveKey].(bool); !active {
+		t.Fatalf("active flag = %v, want true while not expired", data[config.TemporyShareTokenActiveKey])
+	}
+
+	// 过期后 active 必须变 false（但过期时间字段仍可读，用于展示）。
+	if err := config.SetMany(map[string]any{
+		config.TemporyShareTokenExpireAtKey: time.Now().Add(-time.Minute).Unix(),
+	}); err != nil {
+		t.Fatalf("expire share settings: %v", err)
+	}
+	if _, data := render(); data[config.TemporyShareTokenActiveKey] != false {
+		t.Fatalf("expired token reported active: %v", data[config.TemporyShareTokenActiveKey])
 	}
 }

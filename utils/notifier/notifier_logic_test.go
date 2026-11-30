@@ -1,6 +1,7 @@
 package notifier
 
 import (
+	"math"
 	"runtime"
 	"testing"
 	"time"
@@ -138,6 +139,44 @@ func TestCheckMetricThreshold(t *testing.T) {
 	records[4].Cpu = 50
 	if checkMetricThreshold(records, models.LoadNotification{Metric: "cpu", Threshold: 80, Ratio: 0.8}, client) {
 		t.Fatal("expected threshold NOT met when only 2 of 5 records exceed")
+	}
+}
+
+// Fractional windows must meet the actual ratio, including float32 boundaries.
+// review-2026-10-23 R07
+func TestCheckMetricThresholdRatioBoundaries(t *testing.T) {
+	cases := []struct {
+		name            string
+		total, exceeded int
+		ratio           float32
+		want            bool
+	}{
+		{"half is below eighty percent", 2, 1, .8, false},
+		{"four fifths equals eighty percent", 5, 4, .8, true},
+		{"two thirds below eighty percent", 3, 2, .8, false},
+		{"one third equals stored third", 3, 1, float32(1.0 / 3), true},
+		{"exact half", 2, 1, .5, true},
+		{"all samples", 3, 3, 1, true},
+		{"not all samples", 3, 2, 1, false},
+		{"just above four fifths", 5, 4, math.Nextafter32(.8, 1), false},
+		{"just below four fifths", 5, 4, math.Nextafter32(.8, 0), true},
+		{"zero ratio still needs an exceedance", 2, 0, 0, false},
+		{"zero ratio with exceedance", 2, 1, 0, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			records := make([]models.Record, tc.total)
+			for i := 0; i < tc.exceeded; i++ {
+				records[i].Cpu = 90
+			}
+			got := checkMetricThreshold(records, models.LoadNotification{Metric: "cpu", Threshold: 80, Ratio: tc.ratio}, models.Client{})
+			if got != tc.want {
+				t.Fatalf("%d/%d >= %g: got %v want %v", tc.exceeded, tc.total, tc.ratio, got, tc.want)
+			}
+		})
+	}
+	if checkMetricThreshold([]models.Record{{TempStatus: "ok", Temp: 90}, {TempStatus: "ok", Temp: 10}, {TempStatus: "missing"}}, models.LoadNotification{Metric: "temp", Threshold: 80, Ratio: .8}, models.Client{}) {
+		t.Fatal("only half the usable temperature samples exceeded the threshold")
 	}
 }
 

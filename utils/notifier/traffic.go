@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"math"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	cache "github.com/patrickmn/go-cache"
@@ -17,8 +18,23 @@ import (
 )
 
 // trafficCache 用于记录每个客户端已触发的阈值步进，避免重复提醒
-// key: "traffic:"+clientUUID, value: int 步进百分比（例如 80, 85, 90 ... 100）
+// key: "traffic:"+clientUUID (or "traffic:"+clientUUID+":"+windowStartUnix), value: int 步进百分比（例如 80, 85, 90 ... 100）
 var trafficCache = cache.New(30*24*time.Hour, time.Hour) // 30天缓存，1小时清理
+
+// checkTrafficRunning prevents overlapping CheckTraffic invocations from
+// issuing duplicate notifications. review-2026-11-30
+var checkTrafficRunning atomic.Bool
+
+func clearTrafficCacheForClient(clientUUID string) {
+	baseKey := "traffic:" + clientUUID
+	prefix := baseKey + ":"
+	trafficCache.Delete(baseKey)
+	for k := range trafficCache.Items() {
+		if strings.HasPrefix(k, prefix) {
+			trafficCache.Delete(k)
+		}
+	}
+}
 
 // 可测试接缝（项目约定：包级函数变量 + 测试替换后 t.Cleanup 还原）。
 // review-2026-10-05
@@ -39,6 +55,12 @@ var (
 // 基线、重启后清零重报），与 dashboard 显示的"当周期已用"不一致，属既有缺
 // 陷，本次一并修正。
 func CheckTraffic() {
+	// review-2026-11-30: guard against overlapping scheduled runs.
+	if !checkTrafficRunning.CompareAndSwap(false, true) {
+		return
+	}
+	defer checkTrafficRunning.Store(false)
+
 	// 获取最新上报与客户端配置
 	reports := ws.GetLatestReport()
 	if len(reports) == 0 {
@@ -63,7 +85,8 @@ func CheckTraffic() {
 		baseStep = 100
 	}
 
-	allClients, err := clients.GetAllClientBasicInfo()
+	// review-2026-11-30: use the 30s TTL client cache instead of full-table scan every minute.
+	allClients, err := clients.GetAllClientBasicInfoCached()
 	if err != nil {
 		return
 	}
@@ -78,15 +101,31 @@ func CheckTraffic() {
 			continue
 		}
 
+		// review-2026-11-30: scope trafficCache key by billing cycle window start so
+		// cycle rollovers never suppress alerts at the same step.
+		key := "traffic:" + c.UUID
+		now := r.UpdatedAt
+		if now.IsZero() {
+			now = time.Now()
+		}
+		if start, _, hasWindow := trafficstate.ResetWindow(c, now); hasWindow {
+			key = fmt.Sprintf("traffic:%s:%d", c.UUID, start.Unix())
+		}
+
 		// 计算不同类型的使用值：与 dashboard 一致的"当周期已用"口径。
 		cycleUp, cycleDown := trafficstate.CycleUsage(c.UUID, c, r)
 		used := computeUsedByType(strings.ToLower(c.TrafficLimitType), cycleUp, cycleDown)
 		if used <= 0 {
+			trafficCache.Delete(key)
+			trafficCache.Delete("traffic:" + c.UUID)
 			continue
 		}
 
 		pct := float64(used) / float64(c.TrafficLimit) * 100.0
 		if pct < startThreshold {
+			// review-2026-11-30: reset cached threshold step once usage drops below startThreshold.
+			trafficCache.Delete(key)
+			trafficCache.Delete("traffic:" + c.UUID)
 			continue
 		}
 
@@ -95,11 +134,7 @@ func CheckTraffic() {
 		if curStep < baseStep {
 			curStep = baseStep
 		}
-		// if curStep > 100 {
-		// 	curStep = 100
-		// }
 
-		key := "traffic:" + c.UUID
 		last, _ := trafficCache.Get(key)
 		lastStep, _ := last.(int)
 
@@ -109,11 +144,10 @@ func CheckTraffic() {
 		}
 
 		if curStep > lastStep { // 只在进入新步进时提醒一次
-			trafficCache.SetDefault(key, curStep)
-
 			msg := fmt.Sprintf("used %d%% (%s / %s), type=%s", curStep, humanBytes(used), humanBytes(c.TrafficLimit), strings.ToLower(c.TrafficLimitType))
-			// 发送通知（内部会检查 NotificationEnabled）
-			_ = sendEventFn(models.EventMessage{
+			// review-2026-11-30: update trafficCache ONLY after sendEventFn succeeds
+			// so transient send failures are retried on the next check instead of lost.
+			if err := sendEventFn(models.EventMessage{
 				Event:     "Traffic",
 				Clients:   []models.Client{c},
 				Time:      time.Now(),
@@ -121,7 +155,11 @@ func CheckTraffic() {
 				Message:   msg,
 				Source:    models.NotificationRouteSourceTraffic,
 				DedupeKey: "traffic:" + c.UUID,
-			})
+			}); err != nil {
+				slog.Warn("failed to send traffic limit notification", "client_uuid", c.UUID, "step", curStep, "error", err)
+				continue
+			}
+			trafficCache.SetDefault(key, curStep)
 		}
 	}
 }

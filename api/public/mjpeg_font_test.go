@@ -3,7 +3,9 @@ package public
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/wait/wait/database/dbcore"
 )
@@ -20,7 +22,7 @@ func TestEmbeddedFontInitializes(t *testing.T) {
 	initFont()
 
 	fontMutex.RLock()
-	ready, ferr := fontReady, fontError
+	ready, ferr, loadedFont := fontReady, fontError, parsedFont
 	fontMutex.RUnlock()
 
 	if ferr != nil {
@@ -29,8 +31,16 @@ func TestEmbeddedFontInitializes(t *testing.T) {
 	if !ready {
 		t.Fatal("fontReady should be true after initFont")
 	}
-	if fontFace == nil || fontFaceBold == nil {
-		t.Fatal("font faces should be non-nil after initFont")
+	if loadedFont == nil {
+		t.Fatal("parsedFont should be non-nil after initFont")
+	}
+	normal, bold, cleanup, err := newRenderFontFaces(loadedFont)
+	if err != nil {
+		t.Fatalf("newRenderFontFaces failed: %v", err)
+	}
+	defer cleanup()
+	if normal == nil || bold == nil {
+		t.Fatal("render font faces should be non-nil")
 	}
 }
 
@@ -40,7 +50,7 @@ func TestEmbeddedFontInitializes(t *testing.T) {
 // 而不是半初始化的 face。
 func TestLoadFontFromBytesRejectsCorruptData(t *testing.T) {
 	fontMutex.RLock()
-	faceBefore := fontFace
+	fontBefore := parsedFont
 	fontMutex.RUnlock()
 
 	if err := loadFontFromBytes([]byte("this is not a font")); err == nil {
@@ -52,10 +62,10 @@ func TestLoadFontFromBytesRejectsCorruptData(t *testing.T) {
 	}
 
 	fontMutex.RLock()
-	faceAfter := fontFace
+	fontAfter := parsedFont
 	fontMutex.RUnlock()
-	if faceBefore != faceAfter {
-		t.Error("global font face must not change when parsing fails")
+	if fontBefore != fontAfter {
+		t.Error("global parsedFont must not change when parsing fails")
 	}
 }
 
@@ -67,13 +77,13 @@ func TestRenderFrameFallsBackToBasicFontWhenFontUnavailable(t *testing.T) {
 	_ = dbcore.GetDBInstance()
 
 	fontMutex.Lock()
-	prevReady, prevErr, prevFace, prevBold := fontReady, fontError, fontFace, fontFaceBold
+	prevReady, prevErr, prevFont := fontReady, fontError, parsedFont
 	fontReady, fontError = false, errors.New("font parse failed")
-	fontFace, fontFaceBold = nil, nil
+	parsedFont = nil
 	fontMutex.Unlock()
 	t.Cleanup(func() {
 		fontMutex.Lock()
-		fontReady, fontError, fontFace, fontFaceBold = prevReady, prevErr, prevFace, prevBold
+		fontReady, fontError, parsedFont = prevReady, prevErr, prevFont
 		fontMutex.Unlock()
 	})
 
@@ -84,4 +94,48 @@ func TestRenderFrameFallsBackToBasicFontWhenFontUnavailable(t *testing.T) {
 	if img.Bounds().Empty() {
 		t.Fatal("fallback frame must not be empty")
 	}
+}
+
+// TestRenderFrameBytesConcurrentDistinctKeysIsRaceFree 验证 review-2026-11-30 P1-1：
+// 多个不同 lang / tz_offset 键并发渲染并触发缓存写入与清理时，不得触发
+// frameCache 并发读写或 opentype.Face 内部缓冲的数据竞争。
+func TestRenderFrameBytesConcurrentDistinctKeysIsRaceFree(t *testing.T) {
+	_ = dbcore.GetDBInstance()
+	initFont()
+
+	prevTTL := frameCacheTTLDuration
+	frameCacheTTLDuration = time.Nanosecond
+	t.Cleanup(func() {
+		frameCacheTTLDuration = prevTTL
+		frameCacheMu.Lock()
+		clearFrameCacheLocked()
+		frameCacheMu.Unlock()
+	})
+
+	frameCacheMu.Lock()
+	clearFrameCacheLocked()
+	frameCacheMu.Unlock()
+
+	langs := []string{"en", "zh"}
+	offsets := []int{-8, 0, 8, 12}
+
+	var wg sync.WaitGroup
+	for _, lang := range langs {
+		for _, off := range offsets {
+			lang := lang
+			offset := off
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for i := 0; i < 3; i++ {
+					data, ok := renderFrameBytes(context.Background(), lang, &offset)
+					if !ok || len(data) == 0 {
+						t.Errorf("renderFrameBytes(%s, %d) failed", lang, offset)
+						return
+					}
+				}
+			}()
+		}
+	}
+	wg.Wait()
 }

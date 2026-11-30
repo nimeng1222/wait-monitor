@@ -9,6 +9,7 @@ import (
 	"github.com/wait/wait/database/dbcore"
 	"github.com/wait/wait/database/models"
 	logutil "github.com/wait/wait/utils/log"
+	"gorm.io/gorm"
 )
 
 // audit log 历史是「每条调用同步 db.Create」，被挂在 IdentityMiddleware 的 API key
@@ -70,6 +71,7 @@ func startAuditWorker() {
 func runAuditWorker(queue chan auditEntry, stop <-chan struct{}, done chan<- struct{}) {
 	defer close(done)
 	batch := make([]auditEntry, 0, auditFlushBatch)
+	indexEnsured := false
 	flush := func() {
 		if len(batch) == 0 {
 			return
@@ -90,6 +92,10 @@ func runAuditWorker(queue chan auditEntry, stop <-chan struct{}, done chan<- str
 			// DB 还没初始化好（启动早期），直接丢弃避免无限堆积。
 			batch = batch[:0]
 			return
+		}
+		if !indexEnsured {
+			ensureLogTimeIndex(db)
+			indexEnsured = true
 		}
 		if err := db.Create(&logs).Error; err != nil {
 			logutil.Error("AUDIT", "failed to persist audit log batch",
@@ -206,14 +212,49 @@ func EventLog(eventType, message string) {
 	Log("", "", message, eventType)
 }
 
-// Delete logs older than 30 days
+const auditLogDeletionBatchSize = 500
+
+func ensureLogTimeIndex(db *gorm.DB) {
+	if db == nil {
+		return
+	}
+	// review-2026-11-30 N13: ensure index exists even on pre-existing databases
+	// where AutoMigrate may not have run yet with the new tag.
+	_ = db.Exec("CREATE INDEX IF NOT EXISTS idx_logs_time ON logs (time)").Error
+}
+
+// Delete logs older than 30 days in bounded batches using LocalTime binding.
+// review-2026-11-30 P1-8 N13
 func RemoveOldLogs() {
-	db := dbcore.GetDBInstance()
-	threshold := time.Now().AddDate(0, 0, -30)
-	if err := db.Where("time < ?", threshold).Delete(&models.Log{}).Error; err != nil {
-		logutil.Error("AUDIT", "failed to remove old audit logs",
-			slog.String("threshold", threshold.Format(time.RFC3339)),
-			slog.String("error", err.Error()),
-		)
+	removeOldLogsInDB(dbcore.GetDBInstance(), time.Now().AddDate(0, 0, -30))
+}
+
+func removeOldLogsInDB(db *gorm.DB, threshold time.Time) {
+	if db == nil {
+		return
+	}
+	ensureLogTimeIndex(db)
+	cutoff := models.FromTime(threshold)
+	for {
+		var affected int64
+		err := db.Transaction(func(tx *gorm.DB) error {
+			// Never use GORM .Limit() on DELETE: SQLite driver silently drops LIMIT.
+			r := tx.Exec(
+				`DELETE FROM logs WHERE rowid IN (SELECT rowid FROM logs WHERE time < ? LIMIT ?)`,
+				cutoff, auditLogDeletionBatchSize,
+			)
+			affected = r.RowsAffected
+			return r.Error
+		})
+		if err != nil {
+			logutil.Error("AUDIT", "failed to remove old audit logs",
+				slog.String("threshold", threshold.Format(time.RFC3339)),
+				slog.String("error", err.Error()),
+			)
+			return
+		}
+		if affected < auditLogDeletionBatchSize {
+			return
+		}
 	}
 }

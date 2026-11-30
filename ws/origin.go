@@ -1,6 +1,7 @@
 package ws
 
 import (
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -20,12 +21,94 @@ func OriginCheckDisabled() bool {
 	return strings.EqualFold(strings.TrimSpace(os.Getenv("WAIT_WS_DISABLE_ORIGIN")), "true")
 }
 
-func originMatchesHost(origin, host string) bool {
+func isTrustedProxyPeer(remoteAddr string) bool {
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("WAIT_TRUST_PROXY_HEADERS")), "true") {
+		return true
+	}
+	remoteAddr = strings.TrimSpace(remoteAddr)
+	if remoteAddr == "" {
+		return false
+	}
+	host := remoteAddr
+	if parsedHost, _, err := net.SplitHostPort(remoteAddr); err == nil {
+		host = parsedHost
+	}
+	host = strings.Trim(host, "[]")
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return false
+	}
+	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified()
+}
+
+func requestOriginScheme(r *http.Request) string {
+	if r == nil {
+		return "http"
+	}
+	if r.TLS != nil {
+		return "https"
+	}
+	if isTrustedProxyPeer(r.RemoteAddr) {
+		if proto := strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Proto"), ",")[0]); strings.EqualFold(proto, "https") {
+			return "https"
+		} else if strings.EqualFold(proto, "http") {
+			return "http"
+		}
+		if proto := strings.TrimSpace(r.Header.Get("X-Forwarded-Protocol")); strings.EqualFold(proto, "https") {
+			return "https"
+		} else if strings.EqualFold(proto, "http") {
+			return "http"
+		}
+		if strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Ssl")), "on") {
+			return "https"
+		}
+		if proto := strings.TrimSpace(r.Header.Get("X-Url-Scheme")); strings.EqualFold(proto, "https") {
+			return "https"
+		} else if strings.EqualFold(proto, "http") {
+			return "http"
+		}
+	}
+	return "http"
+}
+
+// originMatchesRequest enforces exact host AND scheme alignment and rejects empty
+// hosts (preventing Origin: null matching an empty Host header; review-2026-11-30 P2-6).
+func originMatchesRequest(origin string, r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	host := strings.TrimSpace(r.Host)
+	if host == "" {
+		return false
+	}
 	originURL, err := url.Parse(origin)
 	if err != nil {
 		return false
 	}
-	return originURL.Host == host
+	scheme := strings.ToLower(originURL.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return false
+	}
+	if originURL.Host == "" || !strings.EqualFold(originURL.Host, host) {
+		return false
+	}
+	return scheme == requestOriginScheme(r)
+}
+
+func originMatchesHost(origin, host string) bool {
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return false
+	}
+	originURL, err := url.Parse(origin)
+	if err != nil {
+		return false
+	}
+	scheme := strings.ToLower(originURL.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return false
+	}
+	return originURL.Host != "" && strings.EqualFold(originURL.Host, host)
 }
 
 // OriginInCORSAllowlist returns whether the origin is explicitly allowlisted
@@ -54,7 +137,7 @@ func CheckOriginWithCORS(r *http.Request, allowCors bool) bool {
 	if origin == "" {
 		return false
 	}
-	if originMatchesHost(origin, r.Host) {
+	if originMatchesRequest(origin, r) {
 		return true
 	}
 	if !allowCors {

@@ -27,7 +27,12 @@ const (
 	sessionManagementPrefix = "sid:"
 )
 
-var sessionMigrationOnce sync.Once
+var (
+	// review-2026-11-30 P2-6: track legacy session migration with a mutex + bool
+	// instead of sync.Once so transient DB errors on startup can be retried.
+	sessionMigrationMu   sync.Mutex
+	sessionMigrationDone bool
+)
 
 func sessionStorageValue(session string) string {
 	if session == "" {
@@ -62,18 +67,27 @@ func sessionManagementIDFromStored(storedSession string) string {
 }
 
 func migrateLegacySessions(db *gorm.DB) {
-	sessionMigrationOnce.Do(func() {
-		var sessions []models.Session
-		if err := db.Find(&sessions).Error; err != nil {
-			return
+	sessionMigrationMu.Lock()
+	defer sessionMigrationMu.Unlock()
+	if sessionMigrationDone {
+		return
+	}
+	var sessions []models.Session
+	if err := db.Find(&sessions).Error; err != nil {
+		return
+	}
+	allMigrated := true
+	for _, sessionRecord := range sessions {
+		if sessionRecord.Session == "" || strings.HasPrefix(sessionRecord.Session, sessionHashPrefix) {
+			continue
 		}
-		for _, sessionRecord := range sessions {
-			if sessionRecord.Session == "" || strings.HasPrefix(sessionRecord.Session, sessionHashPrefix) {
-				continue
-			}
-			_ = db.Model(&models.Session{}).Where("session = ?", sessionRecord.Session).Update("session", sessionStorageValue(sessionRecord.Session)).Error
+		if err := db.Model(&models.Session{}).Where("session = ?", sessionRecord.Session).Update("session", sessionStorageValue(sessionRecord.Session)).Error; err != nil {
+			allMigrated = false
 		}
-	})
+	}
+	if allMigrated {
+		sessionMigrationDone = true
+	}
 }
 
 func lookupSessionRecord(db *gorm.DB, session string) (models.Session, error) {
@@ -203,6 +217,11 @@ func GetUserBySession(session string) (models.User, error) {
 	sessionRecord, err := lookupSessionRecord(db, session)
 	if err != nil {
 		return models.User{}, err
+	}
+	// review-2026-11-30 P2-6: enforce session expiration consistently with GetSession.
+	if time.Now().After(sessionRecord.Expires.ToTime()) {
+		_ = DeleteSession(session)
+		return models.User{}, errors.New("session expired")
 	}
 	migrateLegacySessionRecord(db, session, &sessionRecord)
 	return GetUserByUUID(sessionRecord.UUID)

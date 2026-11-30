@@ -9,6 +9,7 @@ import (
 	"gorm.io/gorm"
 
 	"github.com/wait/wait/common"
+	"github.com/wait/wait/database/clients"
 	"github.com/wait/wait/database/dbcore"
 	"github.com/wait/wait/database/models"
 	"github.com/wait/wait/database/trafficstate"
@@ -28,6 +29,9 @@ func TestCheckTrafficUsesCycleUsageBasis(t *testing.T) {
 	}
 	restoreDB := dbcore.OverrideDBForTest(db)
 	defer restoreDB()
+	// 状态机主存储在内存：换库必须清空全局内存态（review-2026-10-25 N01）。
+	trafficstate.ResetMemoryForTest()
+	t.Cleanup(trafficstate.ResetMemoryForTest)
 
 	const uuid = "alert-cycle-basis-client"
 	// 注意：TrafficLimit >= 1 MiB 才按字节原样使用（更小的值会被
@@ -44,6 +48,8 @@ func TestCheckTrafficUsesCycleUsageBasis(t *testing.T) {
 	if err := db.Create(&client).Error; err != nil {
 		t.Fatalf("seed client: %v", err)
 	}
+	clients.InvalidateClientCache()
+	t.Cleanup(clients.InvalidateClientCache)
 
 	// 驱动真实状态机：boot-1 两次上报累计入账 1200/600 MiB；随后重启
 	// （boot-2），最新上报的原始计数只剩几百字节，周期用量仍应为 1800 MiB。
@@ -123,6 +129,9 @@ func TestCheckTrafficSkipsBelowStartThreshold(t *testing.T) {
 	}
 	restoreDB := dbcore.OverrideDBForTest(db)
 	defer restoreDB()
+	// 状态机主存储在内存：换库必须清空全局内存态（review-2026-10-25 N01）。
+	trafficstate.ResetMemoryForTest()
+	t.Cleanup(trafficstate.ResetMemoryForTest)
 
 	const uuid = "alert-below-threshold-client"
 	const mib = int64(1024 * 1024)
@@ -137,6 +146,8 @@ func TestCheckTrafficSkipsBelowStartThreshold(t *testing.T) {
 	if err := db.Create(&client).Error; err != nil {
 		t.Fatalf("seed client: %v", err)
 	}
+	clients.InvalidateClientCache()
+	t.Cleanup(clients.InvalidateClientCache)
 
 	now := time.Now()
 	trafficstate.SyncReport(uuid, client, &common.Report{

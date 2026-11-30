@@ -424,7 +424,18 @@ func getRecords(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpc
 				"p99_p50_ratio": ratio,
 			}
 			if params.UUID == "" && taskId != -1 { // retain existing behavior of exposing clients only when filtering by task
-				info["clients"] = t.Clients
+				if isAdmin {
+					info["clients"] = t.Clients
+				} else {
+					// review-2026-11-30 P2-3: filter hidden node UUIDs out of task client list for non-admin callers.
+					visibleClients := make([]string, 0, len(t.Clients))
+					for _, clientUUID := range t.Clients {
+						if !hidden[clientUUID] {
+							visibleClients = append(visibleClients, clientUUID)
+						}
+					}
+					info["clients"] = visibleClients
+				}
 			}
 			toList = append(toList, info)
 		}

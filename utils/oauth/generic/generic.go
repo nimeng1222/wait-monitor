@@ -13,6 +13,8 @@ import (
 	"github.com/wait/wait/utils/oauth/factory"
 )
 
+var genericHTTPClient = factory.HTTPClient
+
 func (g *Generic) GetName() string {
 	return "generic"
 }
@@ -70,7 +72,7 @@ func (g *Generic) OnCallback(ctx *gin.Context, state string, query map[string]st
 	requestCtx := ctx.Request.Context()
 	requestCtx, cancel := factory.RequestContext(requestCtx)
 	defer cancel()
-	client := factory.HTTPClient()
+	client := genericHTTPClient()
 	req, err := http.NewRequestWithContext(requestCtx, http.MethodPost, g.Addition.TokenURL, strings.NewReader(data.Encode()))
 	if err != nil {
 		return factory.OidcCallback{}, fmt.Errorf("failed to prepare access token request")
@@ -113,11 +115,16 @@ func (g *Generic) OnCallback(ctx *gin.Context, state string, query map[string]st
 	}
 
 	userId, ok := user[g.Addition.UserIDField]
-	if !ok {
+	if !ok || userId == nil {
 		return factory.OidcCallback{}, fmt.Errorf("user id field '%s' not found in user info response", g.Addition.UserIDField)
 	}
+	// review-2026-11-30 P1-5: reject empty/whitespace user IDs before building sso_id.
+	formattedUserID := strings.TrimSpace(fmt.Sprintf("%v", userId))
+	if formattedUserID == "" {
+		return factory.OidcCallback{}, fmt.Errorf("empty user id field '%s' in user info response", g.Addition.UserIDField)
+	}
 
-	return factory.OidcCallback{UserId: fmt.Sprintf("%v", userId)}, nil
+	return factory.OidcCallback{UserId: formattedUserID}, nil
 }
 func (g *Generic) Init() error {
 	for name, rawURL := range map[string]string{

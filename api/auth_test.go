@@ -323,3 +323,63 @@ func TestDeriveAPIKeyAuditUUID(t *testing.T) {
 		t.Fatalf("whitespace-padded key should derive same uuid after trim")
 	}
 }
+
+// TestRequireAPIKeyPolicyBlocksHighRiskRoutesAndHonorsReadOnlyScope verifies review-2026-11-30 D1.
+func TestRequireAPIKeyPolicyBlocksHighRiskRoutesAndHonorsReadOnlyScope(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	_ = dbcore.GetDBInstance()
+	origScope, _ := config.GetAs[string](APIKeyScopeKey, APIKeyScopeFull)
+	t.Cleanup(func() { _ = config.Set(APIKeyScopeKey, origScope) })
+
+	router := gin.New()
+	router.Use(func(c *gin.Context) {
+		if c.GetHeader("X-Test-Auth") == "apikey" {
+			c.Set("role", RoleAdmin)
+			c.Set("api_key", "test-key")
+		} else {
+			c.Set("role", RoleAdmin)
+			c.Set("session", "test-session")
+		}
+		c.Next()
+	})
+	adminGroup := router.Group("/api/admin", RequireAPIKeyPolicy())
+	adminGroup.POST("/upload/backup", func(c *gin.Context) { c.Status(http.StatusOK) })
+	adminGroup.POST("/settings/message-sender", func(c *gin.Context) { c.Status(http.StatusOK) })
+	adminGroup.POST("/settings/oidc", func(c *gin.Context) { c.Status(http.StatusOK) })
+	adminGroup.GET("/client/list", func(c *gin.Context) { c.Status(http.StatusOK) })
+	adminGroup.POST("/client/add", func(c *gin.Context) { c.Status(http.StatusOK) })
+
+	doReq := func(method, path, auth string) int {
+		req := httptest.NewRequest(method, path, nil)
+		req.Header.Set("X-Test-Auth", auth)
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		return w.Code
+	}
+
+	// Default full scope: high-risk routes still blocked for API key, allowed for session.
+	_ = config.Set(APIKeyScopeKey, APIKeyScopeFull)
+	for _, p := range []string{"/api/admin/upload/backup", "/api/admin/settings/message-sender", "/api/admin/settings/oidc"} {
+		if code := doReq(http.MethodPost, p, "apikey"); code != http.StatusForbidden {
+			t.Fatalf("API key allowed on high-risk route %s: got %d, want 403", p, code)
+		}
+		if code := doReq(http.MethodPost, p, "session"); code != http.StatusOK {
+			t.Fatalf("interactive session blocked on %s: got %d, want 200", p, code)
+		}
+	}
+	if code := doReq(http.MethodPost, "/api/admin/client/add", "apikey"); code != http.StatusOK {
+		t.Fatalf("full-scope API key should still allow ordinary mutations, got %d", code)
+	}
+
+	// Read-only scope: GET allowed, POST rejected with 403 for API key.
+	_ = config.Set(APIKeyScopeKey, APIKeyScopeReadOnly)
+	if code := doReq(http.MethodGet, "/api/admin/client/list", "apikey"); code != http.StatusOK {
+		t.Fatalf("readonly API key should allow GET, got %d", code)
+	}
+	if code := doReq(http.MethodPost, "/api/admin/client/add", "apikey"); code != http.StatusForbidden {
+		t.Fatalf("readonly API key should reject POST, got %d", code)
+	}
+	if code := doReq(http.MethodPost, "/api/admin/client/add", "session"); code != http.StatusOK {
+		t.Fatalf("interactive session must not be restricted by api_key_scope, got %d", code)
+	}
+}

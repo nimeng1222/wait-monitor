@@ -12,6 +12,7 @@ import (
 	"github.com/wait/wait/cmd/flags"
 	"github.com/wait/wait/database"
 	"github.com/wait/wait/database/dbcore"
+	"github.com/wait/wait/database/models"
 )
 
 func setupChannelRouteTest(t *testing.T) {
@@ -85,6 +86,55 @@ func TestSetNotificationChannelRejectsInvalidInput(t *testing.T) {
 		})
 	}
 }
+
+// New disabled routes must stay disabled, including rule overrides; omission
+// still defaults to enabled and updates retain explicit false. R06.
+func TestNotificationRouteEnabledCreationAndUpdates(t *testing.T) {
+	setupChannelRouteTest(t)
+	cases := []struct {
+		name, source, rule string
+		enabled            *bool
+		want               bool
+	}{
+		{name: "disabled source", source: "offline", enabled: boolPointer(false), want: false},
+		{name: "disabled rule", source: "load", rule: "42", enabled: boolPointer(false), want: false},
+		{name: "omitted defaults enabled", source: "traffic", want: true},
+		{name: "enabled source", source: "expire", enabled: boolPointer(true), want: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w := channelRequest(t, http.MethodPut, "/api/admin/notification/channels/"+tc.source, notificationRouteInput{RuleID: tc.rule, Enabled: tc.enabled, Providers: []string{"telegram"}})
+			if w.Code != http.StatusOK {
+				t.Fatalf("create: %d %s", w.Code, w.Body.String())
+			}
+			var response struct {
+				Data models.NotificationRoute `json:"data"`
+			}
+			if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
+				t.Fatal(err)
+			}
+			var stored models.NotificationRoute
+			if err := dbcore.GetDBInstance().Where("source = ? AND rule_id = ?", tc.source, tc.rule).First(&stored).Error; err != nil {
+				t.Fatal(err)
+			}
+			if response.Data.Enabled != tc.want || stored.Enabled != tc.want {
+				t.Fatalf("enabled: response=%v stored=%v want=%v", response.Data.Enabled, stored.Enabled, tc.want)
+			}
+			w = channelRequest(t, http.MethodPut, "/api/admin/notification/channels/"+tc.source, notificationRouteInput{RuleID: tc.rule, Enabled: boolPointer(false)})
+			if w.Code != http.StatusOK {
+				t.Fatalf("update: %d %s", w.Code, w.Body.String())
+			}
+			if err := dbcore.GetDBInstance().First(&stored, stored.Id).Error; err != nil {
+				t.Fatal(err)
+			}
+			if stored.Enabled {
+				t.Fatal("update enabled a disabled route")
+			}
+		})
+	}
+}
+
+func boolPointer(value bool) *bool { return &value }
 
 func TestSetNotificationChannelPersistsOrderedRoute(t *testing.T) {
 	setupChannelRouteTest(t)

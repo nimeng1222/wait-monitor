@@ -19,12 +19,13 @@ import (
 	"github.com/wait/wait/config"
 	database "github.com/wait/wait/database"
 	"github.com/wait/wait/database/auditlog"
-	"github.com/wait/wait/utils"
 	"github.com/wait/wait/utils/cloudflared"
 	"github.com/wait/wait/utils/geoip"
 	logutil "github.com/wait/wait/utils/log"
 	"github.com/wait/wait/utils/messageSender"
+	"github.com/wait/wait/utils/messageSender/webhook"
 	"github.com/wait/wait/utils/oauth"
+	oauthfactory "github.com/wait/wait/utils/oauth/factory"
 	"github.com/wait/wait/ws"
 )
 
@@ -58,6 +59,18 @@ func initGeoIPAsync() {
 	}()
 }
 
+// debugModeEnabled 只认显式环境变量（WAIT_DEBUG=1/true）。调试模式会放宽
+// 部分安全策略（如允许通过明文 http 导入主题），因此绝不能从"构建时是否
+// 注入版本号"之类的间接信号推导。review-2026-10-25 N07
+func debugModeEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("WAIT_DEBUG"))) {
+	case "1", "true", "yes":
+		return true
+	default:
+		return false
+	}
+}
+
 func RunServer() error {
 	if err := os.MkdirAll("./data/theme", 0o700); err != nil {
 		return fmt.Errorf("failed to create theme directory: %w", err)
@@ -65,7 +78,13 @@ func RunServer() error {
 	if err := InitDatabase(); err != nil {
 		return err
 	}
-	if utils.VersionHash != "unknown" {
+	// gin 模式只由显式环境变量决定，不再由构建元数据（VersionHash）推导：
+	// 无 ldflags 的源码构建曾默认落在 DebugMode，从而静默放开"http 主题导入"
+	// 等仅调试可用的弱化策略。安全默认值不能依赖发布链路是否注入版本号。
+	// 开发调试请显式设置 WAIT_DEBUG=1。review-2026-10-25 N07
+	if debugModeEnabled() {
+		gin.SetMode(gin.DebugMode)
+	} else {
 		gin.SetMode(gin.ReleaseMode)
 	}
 	conf, err := config.GetManyAs[config.Legacy]()
@@ -133,18 +152,20 @@ func subscribeConfigChanges() {
 			oidcProvider, err := database.GetOidcConfigByName(t)
 			if err != nil {
 				log.Printf("Failed to get OIDC provider config: %v", err)
-			} else {
+			} else if oidcProvider != nil {
+				// review-2026-11-30 P1-7: only call LoadProvider when oidcProvider lookup succeeded
+				// to prevent a nil-pointer dereference panic on config/decrypt errors.
 				log.Printf("Using %s as OIDC provider", oidcProvider.Name)
-			}
-			if err := oauth.LoadProvider(oidcProvider.Name, oidcProvider.Addition); err != nil {
-				auditlog.EventLog("error", fmt.Sprintf("Failed to load OIDC provider: %v", err))
+				if err := oauth.LoadProvider(oidcProvider.Name, oidcProvider.Addition); err != nil {
+					auditlog.EventLog("error", fmt.Sprintf("Failed to load OIDC provider: %v", err))
+				}
 			}
 		}
 
 		if ok, t := config.IsChangedT[bool](event, config.AllowCorsKey); ok {
 			DynamicCorsEnabled.Store(t)
 		}
-		if event.IsChanged(config.GeoIpProviderKey) || event.IsChanged(config.GeoIpEnabledKey) {
+		if event.IsChanged(config.GeoIpProviderKey) || event.IsChanged(config.GeoIpEnabledKey) || event.IsChanged(config.GeoIpAllowExternalKey) {
 			initGeoIPAsync()
 		}
 		if event.IsChanged(config.NotificationMethodKey) {
@@ -162,5 +183,15 @@ func logDangerousSecurityOverrides() {
 	}
 	if admin.InsecureThemeImportEnabled() {
 		log.Printf("[DANGER] WAIT_THEME_ALLOW_INSECURE_HTTP=true or debug mode enabled; remote theme import/update may fetch over plaintext HTTP")
+	}
+	if oauthfactory.AllowPrivateOAuthEndpoints() {
+		log.Printf("[DANGER] WAIT_OAUTH_ALLOW_PRIVATE_ENDPOINTS=true; OAuth endpoints may reach private/loopback addresses")
+	}
+	// review-2026-11-30 P3: also log [DANGER] for private webhook and legacy client token transport overrides.
+	if webhook.AllowPrivateWebhookEnabled() {
+		log.Printf("[DANGER] WAIT_ALLOW_PRIVATE_WEBHOOK=true; notification webhooks may reach private/loopback addresses")
+	}
+	if api.LegacyClientTokenTransportEnabled() {
+		log.Printf("[DANGER] WAIT_ALLOW_LEGACY_CLIENT_TOKEN_TRANSPORT=true; agent endpoints may accept tokens via URL query or request body")
 	}
 }

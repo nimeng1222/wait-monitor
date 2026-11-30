@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/wait/wait/utils/httpguard"
 )
 
 func TestCreateUploadedThemeTempZipUsesUnique0600Files(t *testing.T) {
@@ -214,12 +216,28 @@ func TestReadThemeConfigFileRejectsOversizedPayload(t *testing.T) {
 }
 
 func TestResolvePublicHostRejectsLoopback(t *testing.T) {
-	_, err := resolvePublicHost(context.Background(), "127.0.0.1")
+	_, err := httpguard.PublicOnlyDialContext(context.Background(), "tcp", "127.0.0.1:443")
 	if err == nil {
 		t.Fatal("expected loopback address to be rejected")
 	}
 	if !strings.Contains(err.Error(), "private/internal") {
 		t.Fatalf("expected private/internal address error, got %v", err)
+	}
+}
+
+func TestGetGitHubReleaseDownloadURLRejectsInvalidOwnerOrRepo(t *testing.T) {
+	cases := [][2]string{
+		{"../evil", "repo"},
+		{"owner", "../../etc"},
+		{"owner/sub", "repo"},
+		{"owner?x=1", "repo"},
+		{"", "repo"},
+		{"owner", ""},
+	}
+	for _, tc := range cases {
+		if _, err := getGitHubReleaseDownloadURL(tc[0], tc[1]); err == nil {
+			t.Fatalf("expected invalid GitHub owner/repo (%q, %q) to be rejected", tc[0], tc[1])
+		}
 	}
 }
 

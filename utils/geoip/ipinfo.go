@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net"
 	"net/http"
-	"time"
 )
 
 // IPInfoService 使用 ipinfo.io 服务实现 GeoIPService 接口。
@@ -32,9 +31,7 @@ type ipInfoResponse struct {
 // NewIPInfoService 创建并返回一个 IPInfoService 的新实例。
 func NewIPInfoService() (*IPInfoService, error) {
 	return &IPInfoService{
-		Client: &http.Client{
-			Timeout: 5 * time.Second,
-		},
+		Client: newGeoIPHTTPClient(),
 	}, nil
 }
 
@@ -46,6 +43,9 @@ func (s *IPInfoService) Name() string {
 // GetGeoInfo 使用 ipinfo.io 服务检索给定 IP 地址的地理位置信息。
 // 免费额度主要提供国家信息。
 func (s *IPInfoService) GetGeoInfo(ip net.IP) (*GeoInfo, error) {
+	if err := requireExternalGeoIP(ip); err != nil { // review-2026-10-24 S06
+		return nil, err
+	}
 	// IPinfo 免费额度不需要 API token 就可以查询基本的 IP 信息。
 	// API URL: https://ipinfo.io/json (查询自身IP) 或 https://ipinfo.io/YOUR_IP/json
 	apiURL := fmt.Sprintf("https://ipinfo.io/%s/json", ip.String())

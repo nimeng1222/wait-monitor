@@ -13,20 +13,27 @@ import (
 	"github.com/wait/wait/utils/messageSender/factory"
 )
 
-var initializeOnce sync.Once
+var (
+	initializeMu   sync.Mutex
+	initializeOnce sync.Once
+)
 
 // Initialize loads every channel the running configuration references: the
 // legacy notification_method provider plus all providers used by notification
 // routes. Missing channels are logged, never fatal.
+// review-2026-11-30: serialize initialization and run MigrateProviderCredentials
+// synchronously before RegisterProviderInstance so startup migration cannot race
+// with concurrent provider registration or credential reads.
 func Initialize() {
-	go func() {
-		initializeOnce.Do(func() {
-			if _, err := MigrateProviderCredentials(); err != nil {
-				log.Printf("message sender credential migration failed: %v", err)
-			}
-			LoadRouteProviders()
-		})
-	}()
+	initializeMu.Lock()
+	defer initializeMu.Unlock()
+
+	initializeOnce.Do(func() {
+		if _, err := MigrateProviderCredentials(); err != nil {
+			log.Printf("message sender credential migration failed: %v", err)
+		}
+		LoadRouteProviders()
+	})
 
 	NotificationMethod, _ := config.GetAs[string](config.NotificationMethodKey, "none")
 	if NotificationMethod == "" || NotificationMethod == "none" {

@@ -4,12 +4,27 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
+	"time"
 
+	"github.com/wait/wait/utils/httpguard"
 	"github.com/wait/wait/utils/messageSender/factory"
 )
+
+const maxBarkResponseBytes = 64 << 10
+
+func newBarkClient() *http.Client {
+	// review-2026-11-30 P2-1/P2-2: SSRF protection + timeout via httpguard.NewCredentialClient.
+	client := httpguard.NewCredentialClient(30 * time.Second)
+	if strings.EqualFold(os.Getenv("WAIT_ALLOW_PRIVATE_WEBHOOK"), "true") {
+		client.Transport = http.DefaultTransport
+	}
+	return client
+}
 
 type BarkSender struct {
 	Addition
@@ -83,9 +98,16 @@ func (b *BarkSender) SendTextMessage(message, title string) error {
 	requestURL := fmt.Sprintf("%s/push", serverURL)
 
 	// 发送 HTTP POST 请求
-	resp, err := http.Post(requestURL, "application/json", bytes.NewBuffer(jsonData))
+	req, err := http.NewRequest(http.MethodPost, requestURL, bytes.NewBuffer(jsonData))
 	if err != nil {
-		return fmt.Errorf("failed to send request: %v", err)
+		return fmt.Errorf("failed to create request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := newBarkClient().Do(req)
+	if err != nil {
+		// review-2026-11-30 P1-6: preserve error chain with %w.
+		return fmt.Errorf("failed to send request: %w", err)
 	}
 	defer resp.Body.Close()
 
@@ -101,7 +123,7 @@ func (b *BarkSender) SendTextMessage(message, title string) error {
 		Data    interface{} `json:"data"`
 	}
 
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxBarkResponseBytes)).Decode(&result); err != nil {
 		// 如果解析失败，认为发送成功（某些 Bark 服务器可能返回纯文本）
 		return nil
 	}

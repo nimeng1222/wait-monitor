@@ -178,6 +178,9 @@ func GetClients(c *gin.Context) {
 	defer conn.Close()
 	authorized, releaseAuthorization := NewStreamAuthorization(c, func() { _ = conn.Close() })
 	defer releaseAuthorization()
+	if !authorized() { // review-2026-10-24 S02
+		return
+	}
 
 	// 单帧读上限：gorilla 的 readLimit 默认是 0（不限），而这是一个未认证即可
 	// 建立的连接——不设上限时，攻击者持续推送一个巨型帧就能让 ReadMessage 在

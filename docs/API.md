@@ -1,6 +1,6 @@
 # Wait API Reference
 
-Generated from `cmd/server_routes.go` at build time. Covers HTTP endpoints and JSON-RPC methods.
+Reference for HTTP endpoints and JSON-RPC methods registered in `cmd/server_routes.go` and `cmd/server.go` (manually maintained; check `cmd/server_routes.go` as the source of truth).
 
 ---
 
@@ -34,13 +34,16 @@ Accessible without authentication (subject to Private Site setting).
 
 | Method | Path | Description |
 |--------|------|-------------|
+| GET | `/ping` | Health check (`200` when healthy, `503` if database is unhealthy; registered in `cmd/server.go`) |
 | GET | `/api/clients` | List all client nodes (publicly visible fields only) |
 | GET | `/api/nodes` | Get node information for public display |
 | GET | `/api/public` | Get public site settings (theme, sitename, etc.) |
+| GET | `/api/public/incidents/summary` | Get public incident summary |
 | GET | `/api/version` | Get server version and build hash |
 | GET | `/api/recent/:uuid` | Get recent records for a client node |
 | GET | `/api/records/load` | Get performance records by client UUID |
 | GET | `/api/records/ping` | Get ping records |
+| GET | `/api/records/ping/batch` | Batch query ping records |
 | GET | `/api/task/ping` | Get public ping task list |
 | GET | `/api/mjpeg_live` | Live MJPEG stream for a node |
 
@@ -86,6 +89,7 @@ Authentication: `Authorization: Token <client_token>` header on all routes.
 | POST | `/api/clients/task/result` | Upload task execution result (legacy: remote exec was removed; the endpoint is kept for older agents and answers 404 when no matching row exists) |
 | GET | `/api/clients/ping/tasks` | Get assigned ping monitoring tasks |
 | POST | `/api/clients/ping/result` | Upload ping result |
+| GET | `/api/clients/report-features` | Capability negotiation reporting optional fields supported by the server (e.g. `host_temp`) |
 
 ---
 
@@ -112,6 +116,8 @@ Authentication: Admin role required. CSRF required on all mutations.
 |--------|------|-------------|
 | GET | `/settings/` | Get all settings |
 | POST | `/settings/` | Update settings |
+| POST | `/settings/share-token` | Create or rotate the private-site share token |
+| DELETE | `/settings/share-token` | Revoke the private-site share token |
 | GET | `/settings/oidc` | Get OIDC provider config |
 | POST | `/settings/oidc` | Set OIDC provider |
 | GET | `/settings/message-sender` | Get message sender config |
@@ -202,6 +208,9 @@ Authentication: Admin role required. CSRF required on all mutations.
 | POST | `/notification/load/add` | Add load notification |
 | POST | `/notification/load/delete` | Delete load notification |
 | POST | `/notification/load/edit` | Edit load notification |
+| GET | `/notification/channels/` | List notification channel routing, fallback, and escalation rules |
+| PUT | `/notification/channels/:source` | Create or update notification channel routing rule for `:source` |
+| DELETE | `/notification/channels/:source` | Delete notification channel routing rule for `:source` |
 
 ### Ping Tasks
 
@@ -217,6 +226,22 @@ Authentication: Admin role required. CSRF required on all mutations.
 
 | Method | Path | Description |
 |--------|------|-------------|
+| GET | `/monitoring/checks` | List service monitoring checks |
+| POST | `/monitoring/checks` | Create a service monitoring check |
+| POST | `/monitoring/checks/:id` | Update a service monitoring check |
+| POST | `/monitoring/checks/:id/delete` | Delete a service monitoring check |
+| POST | `/monitoring/checks/:id/run` | Trigger an immediate run for a check |
+| GET | `/monitoring/checks/:id/results` | List execution results for a check |
+| GET | `/monitoring/incidents` | List monitoring incidents |
+| GET | `/monitoring/incidents/summary` | Get admin incident summary |
+| GET | `/monitoring/incidents/:id` | Get monitoring incident detail |
+| POST | `/monitoring/incidents/:id/acknowledge` | Acknowledge an incident |
+| POST | `/monitoring/incidents/:id/mute` | Mute notifications for an incident |
+| POST | `/monitoring/incidents/:id/unmute` | Unmute notifications for an incident |
+| GET | `/monitoring/maintenance` | List maintenance windows |
+| POST | `/monitoring/maintenance` | Create a maintenance window |
+| POST | `/monitoring/maintenance/:id` | Update a maintenance window |
+| POST | `/monitoring/maintenance/:id/delete` | Delete a maintenance window |
 | GET | `/monitoring/openai/relays` | List OpenAI-compatible relay settings and model checks; API keys are never returned |
 | POST | `/monitoring/openai/relays` | Create a relay and its model checks |
 | POST | `/monitoring/openai/relays/:id` | Update relay settings and synchronize model checks; a blank API key preserves the current key |

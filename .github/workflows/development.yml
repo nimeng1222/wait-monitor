@@ -6,6 +6,8 @@ on:
       - dev
   workflow_dispatch:
 
+permissions: {}
+
 jobs:
   build-binaries:
     runs-on: ubuntu-latest
@@ -15,6 +17,8 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       #- name: Create dummy index.html
       #  run: |
@@ -29,14 +33,15 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
-          go-version: "1.26.6"
+          go-version: "1.26.11"
 
       - name: Build application
         env:
           GOOS: linux
           GOARCH: amd64
+          VERSION_SHA: ${{ github.sha }}
         run: |
-          VERSION_SHA="${{ github.sha }}"
+          set -euo pipefail
           go build -ldflags "-X github.com/wait/wait/utils.CurrentVersion=dev -X github.com/wait/wait/utils.VersionHash=${VERSION_SHA}" -o wait .
 
       - name: Upload binary as artifact
@@ -88,10 +93,15 @@ jobs:
 
       - name: Deploy to production
         run: |
+          set -euo pipefail
+          if [ -z "${PRODUCTION_SERVER}" ]; then
+            echo "Missing variable PRODUCTION_SERVER" >&2
+            exit 1
+          fi
           chmod +x wait
-          ssh root@${{ env.PRODUCTION_SERVER }} 'mkdir -p /opt/wait/'
-          ssh root@${{ env.PRODUCTION_SERVER }} 'systemctl stop wait.service || true'
-          ssh root@${{ env.PRODUCTION_SERVER }} 'rm -f /opt/wait/wait.old'
-          ssh root@${{ env.PRODUCTION_SERVER }} 'mv /opt/wait/wait /opt/wait/wait.old || true'
-          scp wait root@${{ env.PRODUCTION_SERVER }}:/opt/wait/wait
-          ssh root@${{ env.PRODUCTION_SERVER }} 'systemctl start wait.service'
+          ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -- "root@${PRODUCTION_SERVER}" 'mkdir -p /opt/wait-monitor'
+          ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -- "root@${PRODUCTION_SERVER}" 'systemctl stop wait-monitor.service || true'
+          ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -- "root@${PRODUCTION_SERVER}" 'rm -f /opt/wait-monitor/wait-monitor.old'
+          ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -- "root@${PRODUCTION_SERVER}" 'mv /opt/wait-monitor/wait-monitor /opt/wait-monitor/wait-monitor.old || true'
+          scp -o BatchMode=yes -o StrictHostKeyChecking=yes -- wait "root@${PRODUCTION_SERVER}:/opt/wait-monitor/wait-monitor"
+          ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -- "root@${PRODUCTION_SERVER}" 'systemctl start wait-monitor.service'

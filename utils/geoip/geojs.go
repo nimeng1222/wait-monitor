@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net"
 	"net/http"
-	"time"
 )
 
 // GeoJSService 使用 geojs.io 服务实现 GeoIPService 接口。
@@ -26,9 +25,7 @@ type geoJSResponse struct {
 // NewGeoJSService 创建并返回一个 GeoJSService 的新实例。
 func NewGeoJSService() (*GeoJSService, error) {
 	return &GeoJSService{
-		Client: &http.Client{
-			Timeout: 5 * time.Second, // 设置一个合理的超时时间
-		},
+		Client: newGeoIPHTTPClient(),
 	}, nil
 }
 
@@ -39,6 +36,9 @@ func (s *GeoJSService) Name() string {
 
 // GetGeoInfo 使用 geojs.io 服务检索给定 IP 地址的地理位置信息。
 func (s *GeoJSService) GetGeoInfo(ip net.IP) (*GeoInfo, error) {
+	if err := requireExternalGeoIP(ip); err != nil { // review-2026-10-24 S06
+		return nil, err
+	}
 	// GeoJS 的 API 端点
 	apiURL := fmt.Sprintf("https://get.geojs.io/v1/ip/geo/%s.json", ip.String())
 

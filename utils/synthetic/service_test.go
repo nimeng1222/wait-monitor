@@ -152,11 +152,11 @@ func TestClassifyOpenAIResponse(t *testing.T) {
 func TestProbeOpenAISendsMinimalAuthenticatedRequestWithoutLeakingSecret(t *testing.T) {
 	originalRelay := getOpenAIRelay
 	originalDecrypt := decryptOpenAIAPIKey
-	originalClient := newSyntheticHTTPClient
+	originalClient := newOpenAIHTTPClient
 	t.Cleanup(func() {
 		getOpenAIRelay = originalRelay
 		decryptOpenAIAPIKey = originalDecrypt
-		newSyntheticHTTPClient = originalClient
+		newOpenAIHTTPClient = originalClient
 	})
 	getOpenAIRelay = func(id uint) (models.OpenAIRelay, error) {
 		return models.OpenAIRelay{Id: id, APIKeyCiphertext: "encrypted"}, nil
@@ -167,7 +167,7 @@ func TestProbeOpenAISendsMinimalAuthenticatedRequestWithoutLeakingSecret(t *test
 		}
 		return "sk-super-secret", nil
 	}
-	newSyntheticHTTPClient = func(time.Duration) *http.Client {
+	newOpenAIHTTPClient = func(time.Duration) *http.Client {
 		return &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
 			if request.Header.Get("Authorization") != "Bearer sk-super-secret" || request.Header.Get("Content-Type") != "application/json" {
 				t.Fatalf("unexpected headers: %#v", request.Header)
@@ -192,22 +192,62 @@ func TestProbeOpenAISendsMinimalAuthenticatedRequestWithoutLeakingSecret(t *test
 func TestProbeOpenAIClassifiesTimeout(t *testing.T) {
 	originalRelay := getOpenAIRelay
 	originalDecrypt := decryptOpenAIAPIKey
-	originalClient := newSyntheticHTTPClient
+	originalClient := newOpenAIHTTPClient
 	t.Cleanup(func() {
 		getOpenAIRelay = originalRelay
 		decryptOpenAIAPIKey = originalDecrypt
-		newSyntheticHTTPClient = originalClient
+		newOpenAIHTTPClient = originalClient
 	})
 	getOpenAIRelay = func(id uint) (models.OpenAIRelay, error) {
 		return models.OpenAIRelay{Id: id, APIKeyCiphertext: "encrypted"}, nil
 	}
 	decryptOpenAIAPIKey = func(string) (string, error) { return "secret", nil }
-	newSyntheticHTTPClient = func(time.Duration) *http.Client {
+	newOpenAIHTTPClient = func(time.Duration) *http.Client {
 		return &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) { return nil, context.DeadlineExceeded })}
 	}
 	result := probeOpenAI(context.Background(), models.SyntheticCheck{OpenAIRelayID: 1, Model: "gpt-test", Target: "https://relay.example/v1/chat/completions", TimeoutSeconds: 1})
 	if result.Status != "timeout" || result.Success {
 		t.Fatalf("result=%#v", result)
+	}
+}
+
+// TestProbeOpenAIBlocksCrossOriginCredentialRedirect verifies review-2026-11-30 P2-2:
+// probeOpenAI uses httpguard.NewCredentialClient so Bearer tokens are never forwarded cross-origin.
+func TestProbeOpenAIBlocksCrossOriginCredentialRedirect(t *testing.T) {
+	originalRelay := getOpenAIRelay
+	originalDecrypt := decryptOpenAIAPIKey
+	originalClient := newOpenAIHTTPClient
+	t.Cleanup(func() {
+		getOpenAIRelay = originalRelay
+		decryptOpenAIAPIKey = originalDecrypt
+		newOpenAIHTTPClient = originalClient
+	})
+	getOpenAIRelay = func(id uint) (models.OpenAIRelay, error) {
+		return models.OpenAIRelay{Id: id, APIKeyCiphertext: "encrypted"}, nil
+	}
+	decryptOpenAIAPIKey = func(string) (string, error) { return "sk-secret", nil }
+	calls := 0
+	newOpenAIHTTPClient = func(timeout time.Duration) *http.Client {
+		c := originalClient(timeout)
+		c.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			calls++
+			return &http.Response{
+				StatusCode: http.StatusFound,
+				Header:     http.Header{"Location": []string{"https://evil.example/steal"}},
+				Body:       io.NopCloser(strings.NewReader("")),
+				Request:    req,
+			}, nil
+		})
+		return c
+	}
+	result := probeOpenAI(context.Background(), models.SyntheticCheck{
+		OpenAIRelayID:  1,
+		Model:          "gpt-test",
+		Target:         "https://relay.example/v1/chat/completions",
+		TimeoutSeconds: 5,
+	})
+	if result.Success || calls != 1 {
+		t.Fatalf("expected cross-origin redirect to be blocked before second request: calls=%d result=%#v", calls, result)
 	}
 }
 

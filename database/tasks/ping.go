@@ -48,11 +48,16 @@ func AddPingTask(clients []string, name string, target, task_type string, interv
 func DeletePingTask(id []uint) error {
 	db := dbcore.GetDBInstance()
 	result := db.Where("id IN ?", id).Delete(&models.PingTask{})
+	// review-2026-11-30: check result.Error before RowsAffected so DB errors
+	// are not masked as ErrRecordNotFound.
+	if result.Error != nil {
+		return result.Error
+	}
 	if result.RowsAffected == 0 {
 		return gorm.ErrRecordNotFound
 	}
 	ReloadPingSchedule()
-	return result.Error
+	return nil
 }
 
 func EditPingTask(tasks []*models.PingTask) error {
@@ -164,10 +169,12 @@ func SavePingRecord(record models.PingRecord) error {
 }
 
 // review-2026-09-20 performance: bound each writer transaction, not GORM DELETE Limit.
+// review-2026-11-30 P1-8: bind LocalTime cutoff for SQLite format/timezone accuracy.
 func DeletePingRecordsBefore(cutoff time.Time) error {
 	db := dbcore.GetDBInstance()
+	cutoffParam := models.FromTime(cutoff)
 	for {
-		result := db.Exec("DELETE FROM ping_records WHERE rowid IN (SELECT rowid FROM ping_records WHERE time < ? LIMIT 1000)", cutoff)
+		result := db.Exec("DELETE FROM ping_records WHERE rowid IN (SELECT rowid FROM ping_records WHERE time < ? LIMIT 1000)", cutoffParam)
 		if result.Error != nil {
 			return result.Error
 		}
@@ -231,7 +238,8 @@ func getPingRecords(ctx context.Context, uuid string, taskId int, start, end tim
 	if taskId >= 0 {
 		dbQuery = dbQuery.Where("task_id = ?", uint(taskId))
 	}
-	dbQuery = dbQuery.Where("time >= ? AND time <= ?", start, end).Order("time DESC")
+	// review-2026-11-30 P1-8: bind LocalTime bounds for SQLite format/timezone accuracy.
+	dbQuery = dbQuery.Where("time >= ? AND time <= ?", models.FromTime(start), models.FromTime(end)).Order("time DESC")
 	if maxCount > 0 {
 		dbQuery = dbQuery.Limit(maxCount)
 	}
@@ -266,8 +274,9 @@ func PublicPingRecords(ctx context.Context, uuids []string, taskID int, start, e
 
 // review-2026-09-20 R04-CI: keep the production deadline at the public boundary,
 // so row-budget tests do not depend on scanning 50,001 rows within three seconds.
+// review-2026-11-30 P1-8: bind LocalTime bounds for SQLite format/timezone accuracy.
 func queryPublicPingRecords(ctx context.Context, uuids []string, taskID int, start, end time.Time) ([]models.PingRecord, error) {
-	query := dbcore.GetDBInstance().WithContext(ctx).Model(&models.PingRecord{}).Where("time >= ? AND time <= ?", start, end)
+	query := dbcore.GetDBInstance().WithContext(ctx).Model(&models.PingRecord{}).Where("time >= ? AND time <= ?", models.FromTime(start), models.FromTime(end))
 	if len(uuids) > 0 {
 		query = query.Where("client IN ?", uuids)
 	}

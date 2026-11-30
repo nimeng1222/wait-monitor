@@ -30,6 +30,22 @@ wait-monitor 是一个轻量级、自托管的服务器监控系统，由服务�
 
 ### 部署教程
 
+#### 隐私与访问控制
+
+公开模式仍可显示 CPU、系统/内核版本、负载等非隐藏节点信息；主机名、IP、私有备注和
+节点凭据不在公开 DTO 中。私有站点只允许管理员或有效分享凭据读取仪表盘，Agent Token
+仅用于节点上报与自身任务，不能解锁私有站点。
+
+GeoIP 默认关闭，默认提供商为本地 MaxMind 数据库。使用 ipinfo.io / geojs.io 需另外开启
+“允许向第三方 GeoIP 服务发送节点 IP”；升级前已配置远程提供商的实例也需要显式开启。
+非公网地址不会发送给这些提供商，旧版明文 HTTP 的 ip-api 集成已停用。
+
+浏览器外部汇率查询也默认关闭；节点原币种价格照常显示。需要人民币换算时，可在
+“基础设置 → 归属地与外部查询”中单独开启，开启后汇率服务会看到访客出口 IP。
+Agent 的外部 IP 发现有独立的默认关闭选项，详见 Agent README。
+
+部署到公网时请通过 HTTPS 反向代理访问管理界面；页面通过 HTTP 登录会明文传输密码和会话。
+
 #### 1) 一键脚本部署（推荐）
 
 ```bash
@@ -39,16 +55,19 @@ sudo bash install-wait.sh
 
 脚本提供交互菜单：安装 / 升级 / 卸载 / 查看状态与日志 / 重启 / 停止。
 
-#### 2) Docker 部署（原版）
+#### 2) Docker 部署（本地自建镜像）
+
+> 说明：`wait-release` 统一发布流程目前仅分发已签名的 Linux 二进制，不自动发布公开的 `wait-monitor` 预构建镜像。如需容器运行，请下载对应架构二进制放到仓库目录后基于 `Dockerfile` 本地构建：
 
 ```bash
 mkdir -p ./data
+docker build -t wait-monitor:local .
 
 docker run -d \
   -p 25774:25774 \
   -v $(pwd)/data:/app/data \
   --name wait \
-  ghcr.io/nimeng1222/wait-monitor:latest
+  wait-monitor:local
 ```
 
 查看默认账号密码：
@@ -59,9 +78,9 @@ docker logs wait
 
 访问：`http://<your_server_ip>:25774`
 
-#### 3) 二进制部署（原版）
+#### 3) 二进制部署
 
-1. 打开 Releases 页面下载对应系统二进制：`https://github.com/nimeng1222/wait-monitor/releases`
+1. 打开公开 Releases 页面下载对应系统二进制（并校验 `.sig` / `SHA256SUMS.txt`）：`https://github.com/nimeng1222/wait-release/releases`
 2. 赋予可执行权限并启动：
 
 ```bash
@@ -131,16 +150,19 @@ sudo bash install-wait.sh
 
 The script opens an interactive menu: install / upgrade / uninstall / status & logs / restart / stop.
 
-#### 2) Docker deployment (original)
+#### 2) Docker deployment (local build)
+
+> Note: the `wait-release` unified pipeline publishes signed Linux binaries and does not publish a prebuilt public `wait-monitor` container image. To run in Docker, place the release binary alongside `Dockerfile` and build locally:
 
 ```bash
 mkdir -p ./data
+docker build -t wait-monitor:local .
 
 docker run -d \
   -p 25774:25774 \
   -v $(pwd)/data:/app/data \
   --name wait \
-  ghcr.io/nimeng1222/wait-monitor:latest
+  wait-monitor:local
 ```
 
 Check default credentials:
@@ -151,9 +173,9 @@ docker logs wait
 
 Open: `http://<your_server_ip>:25774`
 
-#### 3) Binary deployment (original)
+#### 3) Binary deployment
 
-1. Download your OS binary from Releases: `https://github.com/nimeng1222/wait-monitor/releases`
+1. Download your OS binary from the public Releases page (and verify `.sig` / `SHA256SUMS.txt`): `https://github.com/nimeng1222/wait-release/releases`
 2. Make it executable and run:
 
 ```bash
@@ -190,7 +212,7 @@ Agents may include a `heartbeat_interval` field (in seconds) when reporting. The
 | Flag | Description | Default |
 |------|-------------|---------|
 | `--ws-max-retries` / `-r` | Max WebSocket reconnect attempts. `-1` for unlimited. | `-1` |
-| `--task-result-max-retries` | Max task result upload retry attempts. `-1` for unlimited. | `-1` |
+| `--task-result-max-retries` | Max task result upload retry attempts (negative values use the safe default; capped at `20`). | `5` |
 | `--reconnect-interval` / `-c` | Reconnect backoff interval in seconds | `5` |
 | `--interval` / `-i` | Data collection interval in seconds | `1.0` |
 

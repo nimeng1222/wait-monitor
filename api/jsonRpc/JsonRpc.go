@@ -66,37 +66,79 @@ type queuedRPCWriter struct {
 	conn  *ws.SafeConn
 	ch    chan []byte
 	quota *streamlimit.Lease
+	// mu serializes response-queue capacity check + quota debit + send, and
+	// coordinates with close() so full-queue rejects never deduct quota and
+	// post-close writes do not emit false quota-exceeded logs. review-2026-11-30 P2-7
+	mu        sync.Mutex
+	closed    bool
+	closeOnce sync.Once
+
+	// Latest-wins push slots kept strictly separate from w.ch so slow tabs
+	// never accumulate 128 stale snapshots or starve/kill RPC responses.
+	// Dashboard updates and incident notifications use independent 1-slot
+	// buffers so neither overwrites the other. review-2026-11-30 P2-7
+	pushMu       sync.Mutex
+	pushLatest   []byte
+	incidentPush []byte
+	pushNotify   chan struct{}
+
 	// stop 由 close() 关闭，通知写 goroutine 退出。ch 永不关闭：
 	// 广播 goroutine 先快照订阅者、锁外 enqueue，若连接在快照后断开，
 	// close(ch) 会让 enqueue 的 ch<-payload 触发 send-on-closed panic（S-1）。
-	// 改为 stop 信号后，enqueue 对已停止 writer 只会写进无人读的缓冲或走 default 丢弃。
+	// 改为 stop 信号后，enqueue 对已停止 writer 只会直接返回 false。
 	stop chan struct{}
 	done chan struct{}
 }
+
+var (
+	loadUserBySession   = accounts.GetUserBySession
+	loadUserByUUID      = accounts.GetUserByUUID
+	logRPCQuotaExceeded = func(dimension string) {
+		log.Printf("[jsonrpc] websocket quota exceeded: %s", dimension)
+	}
+)
 
 func newQueuedRPCWriter(conn *ws.SafeConn, queueSize int) *queuedRPCWriter {
 	return newQueuedRPCWriterWithQuota(conn, queueSize, nil)
 }
 
 func newQueuedRPCWriterWithQuota(conn *ws.SafeConn, queueSize int, quota *streamlimit.Lease) *queuedRPCWriter {
+	if queueSize <= 0 {
+		queueSize = 1
+	}
 	writer := &queuedRPCWriter{
-		conn:  conn,
-		ch:    make(chan []byte, queueSize),
-		quota: quota,
-		stop:  make(chan struct{}),
-		done:  make(chan struct{}),
+		conn:       conn,
+		ch:         make(chan []byte, queueSize),
+		quota:      quota,
+		pushNotify: make(chan struct{}, 1),
+		stop:       make(chan struct{}),
+		done:       make(chan struct{}),
 	}
 	go func() {
 		defer close(writer.done)
 		for {
+			// Prioritize stop and RPC responses before draining server pushes.
+			// review-2026-11-30 P2-7
 			select {
 			case <-writer.stop:
 				return
 			case payload := <-writer.ch:
-				if len(payload) == 0 {
-					continue
+				if !writer.writeTextFrame(payload) {
+					return
 				}
-				if err := writer.conn.WriteMessage(websocket.TextMessage, payload); err != nil {
+				continue
+			default:
+			}
+
+			select {
+			case <-writer.stop:
+				return
+			case payload := <-writer.ch:
+				if !writer.writeTextFrame(payload) {
+					return
+				}
+			case <-writer.pushNotify:
+				if !writer.drainPushes() {
 					return
 				}
 			}
@@ -105,11 +147,63 @@ func newQueuedRPCWriterWithQuota(conn *ws.SafeConn, queueSize int, quota *stream
 	return writer
 }
 
-func (w *queuedRPCWriter) enqueue(payload interface{}) bool {
+func (w *queuedRPCWriter) isStopped() bool {
 	select {
 	case <-w.stop:
-		return false
+		return true
 	default:
+		return false
+	}
+}
+
+func (w *queuedRPCWriter) writeTextFrame(payload []byte) bool {
+	if len(payload) == 0 {
+		return true
+	}
+	if w.conn == nil {
+		return false
+	}
+	return w.conn.WriteMessage(websocket.TextMessage, payload) == nil
+}
+
+func (w *queuedRPCWriter) drainPushes() bool {
+	for {
+		// Re-check stop and RPC responses between push slots so server pushes
+		// can never starve RPC request/response traffic. review-2026-11-30 P2-7
+		select {
+		case <-w.stop:
+			return false
+		case payload := <-w.ch:
+			if !w.writeTextFrame(payload) {
+				return false
+			}
+			continue
+		default:
+		}
+
+		w.pushMu.Lock()
+		var payload []byte
+		if len(w.incidentPush) > 0 {
+			payload = w.incidentPush
+			w.incidentPush = nil
+		} else if len(w.pushLatest) > 0 {
+			payload = w.pushLatest
+			w.pushLatest = nil
+		}
+		w.pushMu.Unlock()
+
+		if len(payload) == 0 {
+			return true
+		}
+		if !w.writeTextFrame(payload) {
+			return false
+		}
+	}
+}
+
+func (w *queuedRPCWriter) enqueue(payload interface{}) bool {
+	if w.isStopped() {
+		return false
 	}
 
 	var raw []byte
@@ -129,16 +223,37 @@ func (w *queuedRPCWriter) enqueue(payload interface{}) bool {
 	if len(raw) == 0 {
 		return false
 	}
+
+	// review-2026-11-30 P2-7: check closed and queue capacity BEFORE charging
+	// AllowResponseBytes so a full queue never deducts response-byte quota and
+	// late in-flight writes after normal disconnect don't emit false quota logs.
+	w.mu.Lock()
+	if w.closed || w.isStopped() {
+		w.mu.Unlock()
+		return false
+	}
+	if len(w.ch) >= cap(w.ch) {
+		w.mu.Unlock()
+		return false
+	}
 	if w.quota != nil && !w.quota.AllowResponseBytes(int64(len(raw))) {
-		w.closeForQuota("response-bytes")
+		// AllowResponseBytes(0) returns false iff the lease was already released.
+		released := !w.quota.AllowResponseBytes(0)
+		w.mu.Unlock()
+		if !released && !w.isStopped() {
+			w.closeForQuota("response-bytes")
+		}
 		return false
 	}
 	select {
 	case w.ch <- raw:
+		w.mu.Unlock()
 		return true
 	case <-w.stop:
+		w.mu.Unlock()
 		return false
 	default:
+		w.mu.Unlock()
 		return false
 	}
 }
@@ -150,29 +265,89 @@ func (w *queuedRPCWriter) write(payload interface{}) {
 	// A full response queue means this connection cannot consume work at the
 	// rate it creates it. Closing bounds queued response memory and preserves
 	// response ordering. review-2026-08-16 P1-10
-	_ = w.conn.Close()
+	if w.conn != nil {
+		_ = w.conn.Close()
+	}
+}
+
+// enqueuePush 用于服务端主动推送（dashboard 全量快照）。
+//
+// 推送是持续单向流（4 帧/s），与"一问一答"的响应字节配额量纲不同：把它计入
+// 32MB/min 的应答预算会让仪表盘在节点数增长后周期性自我断连（约 200–300
+// 节点即触发）。这里跳过 AllowResponseBytes 记账，并使用独立 1-slot
+// latest-wins 槽位：慢标签页永远只保留最新一帧快照，不会在 w.ch 积压 128 帧
+// 过期快照或挤占/杀死正常 RPC 应答。review-2026-10-25 N03 / review-2026-11-30 P2-7
+func (w *queuedRPCWriter) enqueuePush(raw []byte) bool {
+	if w.isStopped() || len(raw) == 0 {
+		return false
+	}
+	w.pushMu.Lock()
+	if w.isStopped() {
+		w.pushMu.Unlock()
+		return false
+	}
+	w.pushLatest = raw
+	w.pushMu.Unlock()
+	select {
+	case w.pushNotify <- struct{}{}:
+	default:
+	}
+	return true
+}
+
+// enqueueIncidentPush 推送 incident:changed 信号，使用独立 1-slot latest-wins
+// 缓冲，既不与 dashboard:update 互相覆盖，也不挤占 RPC 应答队列。review-2026-11-30 P2-7
+func (w *queuedRPCWriter) enqueueIncidentPush(raw []byte) bool {
+	if w.isStopped() || len(raw) == 0 {
+		return false
+	}
+	w.pushMu.Lock()
+	if w.isStopped() {
+		w.pushMu.Unlock()
+		return false
+	}
+	w.incidentPush = raw
+	w.pushMu.Unlock()
+	select {
+	case w.pushNotify <- struct{}{}:
+	default:
+	}
+	return true
 }
 
 func (w *queuedRPCWriter) closeForQuota(dimension string) {
-	log.Printf("[jsonrpc] websocket quota exceeded: %s", dimension)
-	_ = w.conn.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseTryAgainLater, "rpc websocket quota exceeded"))
-	_ = w.conn.Close()
+	logRPCQuotaExceeded(dimension)
+	// 注意：广播 goroutine 不再经过这里 —— 推送帧走 enqueuePush、不记账配额
+	// （review-2026-10-25 N03）。本函数只在请求/应答路径触发，同步写关闭帧
+	// 至多阻塞当次请求的 goroutine，不会停住全体订阅者的推送。
+	if w.conn != nil {
+		_ = w.conn.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseTryAgainLater, "rpc websocket quota exceeded"))
+		_ = w.conn.Close()
+	}
 }
 
 func (w *queuedRPCWriter) rejectForQuota(id any, message, dimension string) {
 	payload, err := json.Marshal(rpc.ErrorResponse(id, http.StatusTooManyRequests, message, nil))
-	if err == nil {
+	if err == nil && w.conn != nil {
 		_ = w.conn.WriteMessage(websocket.TextMessage, payload)
 	}
 	w.closeForQuota(dimension)
 }
 
-// close 停止写 goroutine 并等它退出。语义：发停止信号 + 等待退出，
-// 不关闭 ch，因此与并发 enqueue 完全安全（enqueue 永不会打在已关闭 channel 上）。
-// 最多调用一次；退出后 ch 中残留的帧被丢弃。
+// close 停止写 goroutine 并等它退出。语义：标记 closed + 关闭 stop + 先关闭
+// 底层连接（解除可能阻塞在 WriteMessage 的写协程，review-2026-11-30 P2-7）再等待
+// <-w.done。不关闭 ch，因此与并发 enqueue 完全安全；sync.Once 保证幂等。
 func (w *queuedRPCWriter) close() {
-	close(w.stop)
-	<-w.done
+	w.closeOnce.Do(func() {
+		w.mu.Lock()
+		w.closed = true
+		close(w.stop)
+		w.mu.Unlock()
+		if w.conn != nil {
+			_ = w.conn.Close()
+		}
+		<-w.done
+	})
 }
 
 func dispatchRPCCallAsync(writer *queuedRPCWriter, inFlight chan struct{}, ctx context.Context, req *rpc.JsonRpcRequest) {
@@ -210,13 +385,13 @@ func OnInternalRequest(ctx context.Context, group string, method string, params 
 	if err != nil {
 		// review-2026-08-07 P1-config：缺失行由 GetAs 初始化；其他读取错误必须
 		// fail-closed，避免损坏配置意外暴露 guest-only 数据。
-		if group == "guest" {
+		if group != "admin" {
 			return rpc.ErrorResponse(nil, rpc.PermissionDenied, "Private-site configuration unavailable", nil)
 		}
 		return rpc.ErrorResponse(nil, rpc.InternalError, "Failed to read private-site configuration", nil)
 	}
 
-	if privateSite && group == "guest" {
+	if privateSite && group != "admin" {
 		return rpc.ErrorResponse(nil, rpc.PermissionDenied, "Private site enabled, please login first", nil)
 	}
 
@@ -281,8 +456,17 @@ func OnRpcRequest(c *gin.Context) {
 		_conn.SetReadLimit(1024 * 1024)
 		_ = _conn.SetReadDeadline(time.Now().Add(10 * time.Minute))
 		conn := ws.NewSafeConn(_conn)
+		// review-2026-11-30 P2-7: register defer conn.Close() immediately after
+		// wrapping _conn so an early return on !authorized() cannot leak the WS FD.
+		// writer.close() also closes conn before waiting on <-w.done so a stalled
+		// WriteMessage cannot deadlock shutdown.
+		defer conn.Close()
 		authorized, releaseAuthorization := api.NewStreamAuthorization(c, func() { _ = conn.Close() })
 		defer releaseAuthorization()
+		// 不让已撤销的身份登记为推送订阅者。review-2026-10-24 S02
+		if !authorized() {
+			return
+		}
 		permissionGroup := detectPermissionGroup(c)
 		meta := buildContextMeta(c, permissionGroup)
 
@@ -291,8 +475,8 @@ func OnRpcRequest(c *gin.Context) {
 		RegisterSubscriber(writer, permissionGroup)
 		inFlight := make(chan struct{}, rpcMaxInFlightCalls)
 		// defer LIFO：连接退出时先 UnregisterSubscriber 摘掉推送订阅，
-		// 再 close writer 停止写 goroutine，最后关闭底层连接。
-		defer conn.Close()
+		// 再 close writer（其内部先关闭 conn 解除阻塞写再等写协程退出），
+		// 最外层 defer conn.Close() 幂等兜底。
 		defer writer.close()
 		defer UnregisterSubscriber(writer)
 		for {
@@ -406,24 +590,28 @@ func buildContextMeta(c *gin.Context, permissionGroup string) *rpc.ContextMeta {
 			meta.ClientUUID = uuid
 		}
 	}
-	// 提取用户 (session cookie)
-	if session_token, _ := c.Cookie("session_token"); session_token != "" {
-		if user, err := accounts.GetUserBySession(session_token); err == nil {
-			meta.User = &user
-			meta.UserUUID = user.UUID
+	// review-2026-11-30 N24: IdentityMiddleware already validated session_token
+	// and stored the authenticated user UUID in c.Get("uuid"). Reuse it here
+	// instead of re-querying the sessions table on every cookie request;
+	// common:getMe lazily resolves the User profile by UUID when needed.
+	if permissionGroup == "admin" {
+		if uuidFromCtx := api.RequesterUUIDFromContext(c); uuidFromCtx != "" {
+			meta.UserUUID = uuidFromCtx
 		}
-	} else if permissionGroup == "admin" {
-		if apiKeyValue, ok := c.Get("api_key"); ok {
-			// 优先用 IdentityMiddleware 派生的稳定审计 UUID（review-2026-07-21 N4）；
-			// 中间件未设置 uuid 的边缘场景直接从 ctx 中的 key 重新派生，不再用共享零 UUID。
-			if uuidFromCtx, exists := c.Get("uuid"); exists {
-				if uuidStr, ok := uuidFromCtx.(string); ok && uuidStr != "" {
-					meta.UserUUID = uuidStr
+		if api.IsAPIKeyRequest(c) {
+			if meta.UserUUID == "" {
+				if apiKeyValue, ok := c.Get("api_key"); ok {
+					if keyStr, ok := apiKeyValue.(string); ok && keyStr != "" {
+						meta.UserUUID = api.DeriveAPIKeyAuditUUID(keyStr)
+					}
 				}
 			}
-			if meta.UserUUID == "" {
-				if keyStr, ok := apiKeyValue.(string); ok && keyStr != "" {
-					meta.UserUUID = api.DeriveAPIKeyAuditUUID(keyStr)
+		} else if meta.UserUUID == "" {
+			// Fallback when buildContextMeta is called without IdentityMiddleware.
+			if sessionToken, _ := c.Cookie("session_token"); sessionToken != "" {
+				if user, err := loadUserBySession(sessionToken); err == nil {
+					meta.User = &user
+					meta.UserUUID = user.UUID
 				}
 			}
 		}

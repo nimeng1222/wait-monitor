@@ -222,3 +222,39 @@ func TestQueuedRPCWriterClosesWhenResponseByteQuotaIsExceeded(t *testing.T) {
 		t.Fatalf("expected close code %d, got %v", websocket.CloseTryAgainLater, err)
 	}
 }
+
+// 推送帧（enqueuePush）不得消耗应答字节配额（review-2026-10-25 N03）：
+// 在配额只剩 1 字节的极端设置下，连续推送仍应全部送达，不触发配额关闭；
+// 而同一 writer 上的请求应答仍受配额约束（见上一个用例）。
+func TestEnqueuePushDoesNotConsumeResponseByteQuota(t *testing.T) {
+	serverConn, clientConn := startWSPair(t)
+	limiter := streamlimit.New(streamlimit.Limits{
+		MaxConnectionsGlobal:          1,
+		MaxConnectionsPerKey:          1,
+		MaxResponseBytesPerConnection: 1,
+	})
+	lease, ok := limiter.Acquire("192.0.2.2")
+	if !ok {
+		t.Fatal("expected quota lease")
+	}
+	defer lease.Release()
+
+	writer := newQueuedRPCWriterWithQuota(ws.NewSafeConn(serverConn), 8, lease)
+	defer writer.close()
+
+	payload := []byte(`{"jsonrpc":"2.0","method":"dashboard:update","params":{"changed":true}}`)
+	const frames = 5
+	_ = clientConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	for i := 0; i < frames; i++ {
+		if !writer.enqueuePush(payload) {
+			t.Fatalf("push frame %d rejected", i)
+		}
+		_, data, err := clientConn.ReadMessage()
+		if err != nil {
+			t.Fatalf("push frame %d not delivered (quota leak?): %v", i, err)
+		}
+		if string(data) != string(payload) {
+			t.Fatalf("push frame %d = %q", i, string(data))
+		}
+	}
+}

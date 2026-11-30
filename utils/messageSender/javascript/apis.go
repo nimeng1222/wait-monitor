@@ -2,7 +2,9 @@ package javascript
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -44,10 +46,7 @@ func isPrivateHost(host string) bool {
 		if ip == nil {
 			continue
 		}
-		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
-			return true
-		}
-		if ip.Equal(net.IPv4(169, 254, 169, 254)) {
+		if httpguard.IsForbiddenIP(ip) { // review-2026-10-24 S04
 			return true
 		}
 	}
@@ -62,6 +61,9 @@ func validateURL(rawURL string) error {
 	if parsed.Scheme != "http" && parsed.Scheme != "https" {
 		return fmt.Errorf("only http and https schemes are allowed")
 	}
+	if parsed.Hostname() == "" || parsed.User != nil {
+		return fmt.Errorf("URL must contain a host and must not contain credentials")
+	}
 	if isPrivateHost(parsed.Hostname()) {
 		return fmt.Errorf("requests to private/internal addresses are not allowed")
 	}
@@ -69,27 +71,9 @@ func validateURL(rawURL string) error {
 }
 
 func newSafeHTTPClient() *http.Client {
-	return &http.Client{
-		Timeout: 30 * time.Second,
-		Transport: &http.Transport{
-			// 连接时按已校验 IP 拨号，消除 validateURL 预检与实际连接之间的
-			// DNS-rebinding 窗口（review-fix S-M8）。
-			DialContext:       httpguard.PublicOnlyDialContext,
-			DisableKeepAlives: true,
-		},
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 10 {
-				return fmt.Errorf("too many redirects")
-			}
-			if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
-				return fmt.Errorf("redirect to non-http(s) scheme is not allowed")
-			}
-			if isPrivateHost(req.URL.Hostname()) {
-				return fmt.Errorf("redirect to private/internal address is not allowed")
-			}
-			return nil
-		},
-	}
+	// One policy for dial-time validation, HTTPS downgrade and credential
+	// origin checks; avoid a weaker fork of the shared client. review-2026-10-24 S05
+	return httpguard.NewCredentialClient(30 * time.Second)
 }
 
 // createFetchFunction 创建一个 fetch API 实现
@@ -132,12 +116,22 @@ func (j *JavaScriptSender) createFetchFunction() func(goja.FunctionCall) goja.Va
 
 		vm := j.vm
 		queue := j.scheduledCallbacks
+		ctx := j.currentExecContext()
+		slots := j.currentAsyncSlots()
 		promise, resolve, reject := vm.NewPromise()
 		method := options["method"].(string)
 		requestBody := options["body"].(string)
 		headers := options["headers"].(map[string]string)
 
+		// review-2026-11-30 P1-2: bound concurrent async operations and tie HTTP
+		// requests to the active execution context so they cancel on timeout.
+		if !tryAcquireAsyncSlot(slots) {
+			_ = reject(vm.ToValue("fetch blocked: too many concurrent async operations"))
+			return vm.ToValue(promise)
+		}
+
 		go func() {
+			defer releaseAsyncSlot(slots)
 			type fetchResult struct {
 				statusCode int
 				status     string
@@ -150,7 +144,13 @@ func (j *JavaScriptSender) createFetchFunction() func(goja.FunctionCall) goja.Va
 				if recovered := recover(); recovered != nil {
 					result.err = fmt.Errorf("fetch panic: %v", recovered)
 				}
+				if ctx.Err() != nil {
+					return
+				}
 				enqueueVMCallback(queue, func() error {
+					if ctx.Err() != nil {
+						return nil
+					}
 					if result.err != nil {
 						return reject(vm.ToValue(result.err.Error()))
 					}
@@ -192,7 +192,7 @@ func (j *JavaScriptSender) createFetchFunction() func(goja.FunctionCall) goja.Va
 			if requestBody != "" {
 				body = strings.NewReader(requestBody)
 			}
-			req, err := http.NewRequest(method, url, body)
+			req, err := http.NewRequestWithContext(ctx, method, url, body)
 			if err != nil {
 				result.err = fmt.Errorf("failed to create request: %w", err)
 				return
@@ -287,7 +287,8 @@ func (j *JavaScriptSender) createXHRConstructor() func(goja.ConstructorCall) *go
 			for key, value := range headers {
 				requestHeaders[key] = value
 			}
-			performRequest := func() xhrResult {
+			ctx := j.currentExecContext()
+			performRequest := func(reqCtx context.Context) xhrResult {
 				if err := validateURL(requestURL); err != nil {
 					return xhrResult{err: err}
 				}
@@ -295,7 +296,7 @@ func (j *JavaScriptSender) createXHRConstructor() func(goja.ConstructorCall) *go
 				if requestBodyCopy != "" {
 					body = bytes.NewReader([]byte(requestBodyCopy))
 				}
-				req, err := http.NewRequest(requestMethod, requestURL, body)
+				req, err := http.NewRequestWithContext(reqCtx, requestMethod, requestURL, body)
 				if err != nil {
 					return xhrResult{err: err}
 				}
@@ -333,12 +334,27 @@ func (j *JavaScriptSender) createXHRConstructor() func(goja.ConstructorCall) *go
 			j.callHandler(xhr, "onreadystatechange")
 			if async {
 				queue := j.scheduledCallbacks
+				slots := j.currentAsyncSlots()
+				// review-2026-11-30 P1-2: bound concurrent async XHR operations.
+				if !tryAcquireAsyncSlot(slots) {
+					_ = applyResult(xhrResult{err: errors.New("too many concurrent async operations")})
+					return goja.Undefined()
+				}
 				go func() {
-					result := performRequest()
-					enqueueVMCallback(queue, func() error { return applyResult(result) })
+					defer releaseAsyncSlot(slots)
+					result := performRequest(ctx)
+					if ctx.Err() != nil {
+						return
+					}
+					enqueueVMCallback(queue, func() error {
+						if ctx.Err() != nil {
+							return nil
+						}
+						return applyResult(result)
+					})
 				}()
 			} else {
-				_ = applyResult(performRequest())
+				_ = applyResult(performRequest(ctx))
 			}
 
 			return goja.Undefined()

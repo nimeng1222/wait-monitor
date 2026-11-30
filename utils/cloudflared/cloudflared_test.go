@@ -40,6 +40,76 @@ func TestDownloadCloudflaredRejectsNon2xxAndCleansPartial(t *testing.T) {
 	}
 }
 
+func TestDownloadCloudflaredRejectsOversizedBodyAndCleansPartial(t *testing.T) {
+	prevHTTPGet := httpGet
+	prevMax := cloudflaredMaxDownloadBytes
+	cloudflaredMaxDownloadBytes = 16
+	httpGet = func(url string) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Status:     "200 OK",
+			Body:       io.NopCloser(strings.NewReader(strings.Repeat("x", 32))),
+		}, nil
+	}
+	t.Cleanup(func() {
+		httpGet = prevHTTPGet
+		cloudflaredMaxDownloadBytes = prevMax
+	})
+
+	target := filepath.Join(t.TempDir(), "cloudflared")
+	err := downloadCloudflared("https://example.invalid/cloudflared", target)
+	if err == nil || !strings.Contains(err.Error(), "exceeds size limit") {
+		t.Fatalf("expected size limit error, got %v", err)
+	}
+	if _, statErr := os.Stat(target); !os.IsNotExist(statErr) {
+		t.Fatalf("expected oversized partial file to be removed, stat err=%v", statErr)
+	}
+}
+
+func TestRunCloudflaredPassesTokenViaEnvNotArgs(t *testing.T) {
+	prepareCloudflaredTestEnvironment(t)
+	prevExec := execCommand
+	prevDelay := cloudflaredStartupDelay
+	var capturedArgs []string
+	var capturedCmd *exec.Cmd
+	execCommand = func(command string, args ...string) *exec.Cmd {
+		capturedArgs = append([]string(nil), args...)
+		cmdArgs := []string{"-test.run=TestCloudflaredHelperProcess", "--", command}
+		cmd := exec.Command(os.Args[0], cmdArgs...)
+		cmd.Env = append(os.Environ(),
+			"GO_WANT_CLOUDFLARED_HELPER=1",
+			"CLOUDFLARED_HELPER_MODE=ready",
+		)
+		capturedCmd = cmd
+		return cmd
+	}
+	cloudflaredStartupDelay = 500 * time.Millisecond
+	t.Cleanup(func() {
+		execCommand = prevExec
+		cloudflaredStartupDelay = prevDelay
+		Kill()
+	})
+
+	if err := RunCloudflared(); err != nil {
+		t.Fatalf("RunCloudflared failed: %v", err)
+	}
+	for _, arg := range capturedArgs {
+		if arg == "--token" || strings.Contains(arg, "test-token") {
+			t.Fatalf("cloudflared token leaked into argv: %v", capturedArgs)
+		}
+	}
+	foundEnv := false
+	for _, kv := range capturedCmd.Env {
+		if kv == "TUNNEL_TOKEN=test-token" {
+			foundEnv = true
+			break
+		}
+	}
+	if !foundEnv {
+		t.Fatalf("expected TUNNEL_TOKEN=test-token in child env")
+	}
+}
+
 func TestRunCloudflaredRequiresToken(t *testing.T) {
 	prev := os.Getenv("WAIT_CLOUDFLARED_TOKEN")
 	t.Cleanup(func() {

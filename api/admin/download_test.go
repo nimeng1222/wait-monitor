@@ -2,6 +2,7 @@ package admin
 
 import (
 	"database/sql"
+	"os"
 	"path/filepath"
 	"testing"
 )
@@ -13,6 +14,11 @@ func TestBackupExcludesSecretKeyFiles(t *testing.T) {
 	}
 	if !shouldExcludeBackupFile(filepath.Join(t.TempDir(), ".wait-secrets.key"), ".wait-secrets.key", "") {
 		t.Fatal("default secret key file was not excluded")
+	}
+	// 首次初始化写入的明文管理员凭据文件必须排除：zip 不保留 0600，
+	// "脱敏导出"不能携带可直接登录的口令（review-2026-10-25 N05）。
+	if !shouldExcludeBackupFile(filepath.Join(t.TempDir(), initialAdminCredentialsFile), initialAdminCredentialsFile, "") {
+		t.Fatal("initial admin credentials file was not excluded")
 	}
 	if shouldExcludeBackupFile(filepath.Join(t.TempDir(), "asset.png"), "asset.png", custom) {
 		t.Fatal("ordinary data file was excluded")
@@ -169,6 +175,104 @@ func TestBackupsNeverCarryMessageSenderCredentials(t *testing.T) {
 		db.Close()
 		if addition != "{}" {
 			t.Fatalf("sanitizedExport=%v: sender credentials survived the export: %q", sanitizedExport, addition)
+		}
+	}
+}
+
+// TestBackupsNeverCarryOIDCCredentialsAndSanitizedExportClearsLogs verifies review-2026-11-30 P2-5.
+func TestBackupsNeverCarryOIDCCredentialsAndSanitizedExportClearsLogs(t *testing.T) {
+	for _, sanitizedExport := range []bool{false, true} {
+		path := createBackupSanitizerFixture(t)
+		seed, err := sql.Open("sqlite3", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := seed.Exec(`CREATE TABLE logs (id INTEGER PRIMARY KEY, ip TEXT, message TEXT); INSERT INTO logs (ip, message) VALUES ('198.51.100.7', 'login')`); err != nil {
+			seed.Close()
+			t.Fatal(err)
+		}
+		seed.Close()
+
+		if err := sanitizeBackupDatabase(path, sanitizedExport); err != nil {
+			t.Fatalf("sanitize (sanitizedExport=%v): %v", sanitizedExport, err)
+		}
+
+		db, err := sql.Open("sqlite3", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var oidcAddition string
+		if err := db.QueryRow(`SELECT addition FROM oidc_providers WHERE name = 'github'`).Scan(&oidcAddition); err != nil {
+			db.Close()
+			t.Fatal(err)
+		}
+		var logCount int
+		if err := db.QueryRow(`SELECT COUNT(*) FROM logs`).Scan(&logCount); err != nil {
+			db.Close()
+			t.Fatal(err)
+		}
+		db.Close()
+
+		if oidcAddition != "{}" {
+			t.Fatalf("sanitizedExport=%v: oidc_providers.addition survived: %q", sanitizedExport, oidcAddition)
+		}
+		if sanitizedExport && logCount != 0 {
+			t.Fatalf("sanitizedExport=true: logs table was not cleared (count=%d)", logCount)
+		}
+	}
+}
+
+// TestCopyDataToTempExcludingDBUsesStrictAllowlistAndSkipsSymlinks verifies review-2026-11-30 P2-5.
+func TestCopyDataToTempExcludingDBUsesStrictAllowlistAndSkipsSymlinks(t *testing.T) {
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	if err := os.Chdir(root); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	// Seed ./data with allowed and disallowed files + symlinks.
+	mustWrite := func(rel, content string) {
+		full := filepath.Join("data", rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustWrite("favicon.ico", "ico")
+	mustWrite("theme/dark/wait-theme.json", `{"name":"Dark","short":"dark"}`)
+	mustWrite("cloudflared", "binary")
+	mustWrite("backup.zip", "old-backup")
+	mustWrite(".wait-secrets.key", "secret-key")
+	mustWrite(initialAdminCredentialsFile, "admin-pass")
+	mustWrite("random.txt", "disallowed")
+
+	outsideSecret := filepath.Join(root, "outside.txt")
+	if err := os.WriteFile(outsideSecret, []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideSecret, filepath.Join("data", "theme", "dark", "leak.txt")); err != nil {
+		t.Fatal(err)
+	}
+
+	dest := t.TempDir()
+	if err := copyDataToTempExcludingDB(dest); err != nil {
+		t.Fatalf("copyDataToTempExcludingDB failed: %v", err)
+	}
+
+	for _, allowed := range []string{"favicon.ico", filepath.Join("theme", "dark", "wait-theme.json")} {
+		if _, err := os.Stat(filepath.Join(dest, allowed)); err != nil {
+			t.Fatalf("expected allowlisted file %s to be copied: %v", allowed, err)
+		}
+	}
+	for _, blocked := range []string{"cloudflared", "backup.zip", ".wait-secrets.key", initialAdminCredentialsFile, "random.txt", filepath.Join("theme", "dark", "leak.txt")} {
+		if _, err := os.Lstat(filepath.Join(dest, blocked)); !os.IsNotExist(err) {
+			t.Fatalf("expected disallowed/symlink file %s to be skipped, lstat err=%v", blocked, err)
 		}
 	}
 }

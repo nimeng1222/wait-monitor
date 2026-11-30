@@ -2,16 +2,15 @@ package admin
 
 import (
 	"archive/zip"
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -21,12 +20,20 @@ import (
 	"github.com/wait/wait/database/dbcore"
 	"github.com/wait/wait/database/models"
 	"github.com/wait/wait/public"
+	"github.com/wait/wait/utils/httpguard"
 )
 
 const (
 	maxThemeZipBytes       int64 = 100 << 20
+	maxGitHubAPIBodyBytes  int64 = 1 << 20 // review-2026-11-30 P2-2: cap GitHub release API JSON response
 	insecureThemeImportEnv       = "WAIT_THEME_ALLOW_INSECURE_HTTP"
 )
+
+var validGitHubIdentPattern = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+
+func isValidGitHubIdent(s string) bool {
+	return s != "" && s != "." && s != ".." && validGitHubIdentPattern.MatchString(s)
+}
 
 var allowInsecureThemeImport = func() bool {
 	return strings.EqualFold(os.Getenv(insecureThemeImportEnv), "true") || gin.Mode() == gin.DebugMode
@@ -297,31 +304,29 @@ func extractAndValidateTheme(zipPath string) (models.Theme, error) {
 		return themeInfo, fmt.Errorf("主题short字段格式无效，只允许字母、数字、下划线和连字符")
 	}
 
-	// 创建主题目录（先解压到临时目录，验证成功后原子替换，避免解压失败导致旧主题丢失）
-	themeDir := filepath.Join("./data/theme", themeInfo.Short)
-	themeTmpDir := themeDir + ".tmp"
-
-	// 清理可能残留的上次失败的临时目录
-	os.RemoveAll(themeTmpDir)
-
-	if err := os.MkdirAll(themeTmpDir, 0755); err != nil {
+	// 创建主题目录（先解压到唯一临时目录，验证成功后原子替换，避免并发上传冲突或旧主题丢失）
+	// review-2026-11-30 P2-2: use os.MkdirTemp instead of fixed themeDir+".tmp".
+	if err := os.MkdirAll(themeRootDir, 0o755); err != nil {
+		return themeInfo, fmt.Errorf("创建主题根目录失败: %v", err)
+	}
+	themeDir := filepath.Join(themeRootDir, themeInfo.Short)
+	themeTmpDir, err := os.MkdirTemp(themeRootDir, "."+themeInfo.Short+".tmp-*")
+	if err != nil {
 		return themeInfo, fmt.Errorf("创建主题临时目录失败: %v", err)
 	}
+	defer os.RemoveAll(themeTmpDir)
 
 	if err := extractThemeArchiveEntries(r.File, themeTmpDir); err != nil {
-		os.RemoveAll(themeTmpDir)
 		return themeInfo, err
 	}
 
 	// 解压成功，原子替换：删除旧目录，重命名临时目录
 	if _, err := os.Stat(themeDir); err == nil {
 		if err := os.RemoveAll(themeDir); err != nil {
-			os.RemoveAll(themeTmpDir)
 			return themeInfo, fmt.Errorf("删除原有主题失败: %v", err)
 		}
 	}
 	if err := os.Rename(themeTmpDir, themeDir); err != nil {
-		os.RemoveAll(themeTmpDir)
 		return themeInfo, fmt.Errorf("安装主题失败: %v", err)
 	}
 
@@ -638,63 +643,9 @@ func resolveThemeDownloadURL(rawURL string) (string, error) {
 	return rawURL, nil
 }
 
-func isForbiddenRemoteIP(ip net.IP) bool {
-	return ip == nil ||
-		ip.IsUnspecified() ||
-		ip.IsLoopback() ||
-		ip.IsPrivate() ||
-		ip.IsLinkLocalUnicast() ||
-		ip.IsLinkLocalMulticast() ||
-		ip.IsInterfaceLocalMulticast() ||
-		ip.IsMulticast()
-}
-
-func resolvePublicHost(ctx context.Context, host string) ([]net.IP, error) {
-	if ip := net.ParseIP(host); ip != nil {
-		if isForbiddenRemoteIP(ip) {
-			return nil, fmt.Errorf("requests to private/internal addresses are not allowed")
-		}
-		return []net.IP{ip}, nil
-	}
-
-	ips, err := net.DefaultResolver.LookupIP(ctx, "ip", host)
-	if err != nil {
-		return nil, err
-	}
-	if len(ips) == 0 {
-		return nil, fmt.Errorf("host resolved to no addresses")
-	}
-
-	for _, ip := range ips {
-		if isForbiddenRemoteIP(ip) {
-			return nil, fmt.Errorf("requests to private/internal addresses are not allowed")
-		}
-	}
-	return ips, nil
-}
-
-func publicOnlyDialContext(ctx context.Context, network, address string) (net.Conn, error) {
-	host, port, err := net.SplitHostPort(address)
-	if err != nil {
-		return nil, err
-	}
-
-	ips, err := resolvePublicHost(ctx, host)
-	if err != nil {
-		return nil, err
-	}
-
-	dialer := &net.Dialer{}
-	for _, ip := range ips {
-		conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
-		if err == nil {
-			return conn, nil
-		}
-	}
-	return nil, fmt.Errorf("failed to connect to %s", address)
-}
-
 // downloadThemeFromURL 从 URL 下载主题文件，并禁止访问内网/本机地址。
+// review-2026-11-30 P2-2: delegate IP filtering and dial-time SSRF protection to httpguard
+// and disable env HTTP proxies.
 func downloadThemeFromURL(rawURL string) ([]byte, error) {
 	parsedURL, err := validateThemeRemoteURL(rawURL)
 	if err != nil {
@@ -704,7 +655,9 @@ func downloadThemeFromURL(rawURL string) ([]byte, error) {
 	client := &http.Client{
 		Timeout: 60 * time.Second,
 		Transport: &http.Transport{
-			DialContext: publicOnlyDialContext,
+			Proxy:             nil,
+			DialContext:       httpguard.PublicOnlyDialContext,
+			DisableKeepAlives: true,
 		},
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 10 {
@@ -746,26 +699,17 @@ func downloadThemeFromURL(rawURL string) ([]byte, error) {
 }
 
 // getGitHubReleaseDownloadURL 从GitHub API获取最新release的下载链接
-// 该函数通过GitHub API获取指定仓库最新release的资源下载链接
-// 参考API: https://api.github.com/repos/{owner}/{repo}/releases/latest
-// 参数:
-//   - owner: GitHub仓库所有者
-//   - repo: GitHub仓库名称
-//
-// 返回:
-//   - 最新release的第一个资源的下载链接
-//   - 错误信息（如果有）
 func getGitHubReleaseDownloadURL(owner, repo string) (string, error) {
-	if owner == "" || repo == "" {
-		return "", errors.New("GitHub仓库所有者和仓库名称不能为空")
+	// review-2026-11-30 P2-2: strictly validate GitHub owner/repo path segments to prevent path injection.
+	if !isValidGitHubIdent(owner) || !isValidGitHubIdent(repo) {
+		return "", errors.New("GitHub仓库所有者或仓库名称格式不合法")
 	}
 
 	// 构建GitHub API URL
-	// 使用GitHub API获取最新release信息
-	apiURL := fmt.Sprintf("https://api.github.com/repos/%s/%s/releases/latest", owner, repo)
+	apiURL := fmt.Sprintf("https://api.github.com/repos/%s/%s/releases/latest", url.PathEscape(owner), url.PathEscape(repo))
 
-	// 发送HTTP GET请求
-	httpClient := &http.Client{Timeout: 30 * time.Second}
+	// 发送HTTP GET请求（走 httpguard 防 SSRF）
+	httpClient := httpguard.NewSafeClient(30 * time.Second)
 	resp, err := httpClient.Get(apiURL)
 	if err != nil {
 		return "", fmt.Errorf("获取GitHub release信息失败: %v", err)
@@ -777,15 +721,21 @@ func getGitHubReleaseDownloadURL(owner, repo string) (string, error) {
 		return "", fmt.Errorf("获取GitHub release信息失败，HTTP状态码: %d", resp.StatusCode)
 	}
 
-	// 解析JSON响应
-	// GitHub API返回的JSON包含assets数组，每个asset包含browser_download_url字段
+	// 解析JSON响应（review-2026-11-30 P2-2: cap GitHub API body read）
 	var releaseInfo struct {
 		Assets []struct {
 			BrowserDownloadURL string `json:"browser_download_url"`
 		} `json:"assets"`
 	}
 
-	if err := json.NewDecoder(resp.Body).Decode(&releaseInfo); err != nil {
+	limitedBody, err := io.ReadAll(io.LimitReader(resp.Body, maxGitHubAPIBodyBytes+1))
+	if err != nil {
+		return "", fmt.Errorf("读取GitHub API响应失败: %v", err)
+	}
+	if int64(len(limitedBody)) > maxGitHubAPIBodyBytes {
+		return "", errors.New("GitHub API响应体过大")
+	}
+	if err := json.Unmarshal(limitedBody, &releaseInfo); err != nil {
 		return "", fmt.Errorf("解析GitHub API响应失败: %v", err)
 	}
 
@@ -794,8 +744,6 @@ func getGitHubReleaseDownloadURL(owner, repo string) (string, error) {
 		return "", errors.New("GitHub release中没有可下载的资源")
 	}
 
-	// 返回第一个资源的下载链接
-	// 相当于shell命令: curl -s https://api.github.com/repos/owner/repo/releases/latest | jq -r ".assets[0].browser_download_url"
 	return releaseInfo.Assets[0].BrowserDownloadURL, nil
 }
 
@@ -988,6 +936,18 @@ func UpdateTheme(c *gin.Context) {
 	}
 	defer os.Remove(tempFile)
 
+	// review-2026-11-30 P2-2: ensure the downloaded archive targets the requested theme
+	// short before extracting, so updating theme A cannot silently overwrite theme B.
+	peekedTheme, err := peekThemeFromZip(tempFile)
+	if err != nil {
+		api.RespondError(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	if peekedTheme.Short != req.Short {
+		api.RespondError(c, http.StatusBadRequest, "主题包中的 short 与待更新主题不一致")
+		return
+	}
+
 	// 解压ZIP文件并验证
 	updatedThemeInfo, err := extractAndValidateTheme(tempFile)
 	if err != nil {
@@ -1174,6 +1134,11 @@ func UpdateThemeSettings(c *gin.Context) {
 		api.RespondError(c, http.StatusBadRequest, "主题名称不能为空")
 		return
 	}
+	// review-2026-11-30 P2-2: validate theme short identifier and handle DB save errors.
+	if theme != "default" && !isValidThemeShort(theme) {
+		api.RespondError(c, http.StatusBadRequest, "主题标识不合法")
+		return
+	}
 
 	var req map[string]any
 
@@ -1191,8 +1156,11 @@ func UpdateThemeSettings(c *gin.Context) {
 	}
 
 	var themeCfg models.ThemeConfiguration
-	db.Where("short = ?", theme).
+	if err := db.Where("short = ?", theme).
 		Assign(models.ThemeConfiguration{Short: theme, Data: string(data)}).
-		FirstOrCreate(&themeCfg)
+		FirstOrCreate(&themeCfg).Error; err != nil {
+		api.RespondErrorInternal(c, http.StatusInternalServerError, "保存主题配置失败", err)
+		return
+	}
 	api.RespondSuccess(c, nil)
 }
