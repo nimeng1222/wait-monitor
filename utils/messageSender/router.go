@@ -339,22 +339,9 @@ func RouteEventDetailed(event RoutedEvent) (DeliveryStatus, error) {
 	return status, baseErr
 }
 
-// escalationTierConfigured reports whether the event's route has a usable
-// escalation tier. It mirrors the gate at the top of deliverEscalationTier so
-// RouteEventDetailed can tell "no base chain but escalation configured" apart
-// from "nothing configured at all".
-func escalationTierConfigured(event RoutedEvent) bool {
-	if !event.EscalationOnly || event.IncidentID == 0 {
-		return false
-	}
-	source := event.Source
-	if source == "" {
-		source = models.NotificationRouteSourceGeneric
-	}
-	route, ok := routeResolver(source, event.RuleID)
-	return escalationTierConfiguredForRoute(event, route, ok)
-}
-
+// escalationTierConfiguredForRoute reports whether the resolved route has a
+// usable escalation tier so RouteEventDetailed can tell "no base chain but
+// escalation configured" apart from "nothing configured at all".
 func escalationTierConfiguredForRoute(event RoutedEvent, route models.NotificationRoute, ok bool) bool {
 	if !event.EscalationOnly || event.IncidentID == 0 {
 		return false
@@ -742,11 +729,6 @@ func endInFlight(key string) {
 	inFlightMu.Lock()
 	defer inFlightMu.Unlock()
 	delete(inFlight, key)
-}
-
-func cooldownActive(source, ruleID, key string) bool {
-	route, ok := routeResolver(source, ruleID)
-	return cooldownActiveForRoute(route, ok, source, key)
 }
 
 func cooldownActiveForRoute(route models.NotificationRoute, ok bool, source, key string) bool {

@@ -95,22 +95,6 @@ func originMatchesRequest(origin string, r *http.Request) bool {
 	return scheme == requestOriginScheme(r)
 }
 
-func originMatchesHost(origin, host string) bool {
-	host = strings.TrimSpace(host)
-	if host == "" {
-		return false
-	}
-	originURL, err := url.Parse(origin)
-	if err != nil {
-		return false
-	}
-	scheme := strings.ToLower(originURL.Scheme)
-	if scheme != "http" && scheme != "https" {
-		return false
-	}
-	return originURL.Host != "" && strings.EqualFold(originURL.Host, host)
-}
-
 // OriginInCORSAllowlist returns whether the origin is explicitly allowlisted
 // for cross-origin browser access.
 func OriginInCORSAllowlist(origin string) bool {
