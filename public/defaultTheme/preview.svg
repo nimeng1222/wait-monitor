@@ -1,81 +1,131 @@
 <svg width="1200" height="800" viewBox="0 0 1200 800" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="title desc">
-  <title id="title">wait default theme preview</title>
-  <desc id="desc">A clean infrastructure monitor dashboard preview for the wait default theme.</desc>
+  <title id="title">wait-monitor default theme preview</title>
+  <desc id="desc">Preview of the redesigned wait-monitor UI featuring Obsidian Precision, Nordic Paper, and Deep Radar color themes.</desc>
   <defs>
-    <linearGradient id="page" x1="0" y1="0" x2="1200" y2="800" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#F8FAFC"/>
-      <stop offset="0.54" stop-color="#EEF6F3"/>
-      <stop offset="1" stop-color="#F6F1EA"/>
+    <linearGradient id="bg" x1="0" y1="0" x2="1200" y2="800" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#090B10"/>
+      <stop offset="0.55" stop-color="#0D1320"/>
+      <stop offset="1" stop-color="#05090D"/>
     </linearGradient>
-    <linearGradient id="primary" x1="250" y1="152" x2="950" y2="648" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#2563EB"/>
-      <stop offset="0.52" stop-color="#14B8A6"/>
-      <stop offset="1" stop-color="#F59E0B"/>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#10B981"/>
+      <stop offset="0.5" stop-color="#3B82F6"/>
+      <stop offset="1" stop-color="#06B6D4"/>
     </linearGradient>
-    <filter id="shadow" x="150" y="86" width="900" height="650" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
-      <feDropShadow dx="0" dy="24" stdDeviation="34" flood-color="#0F172A" flood-opacity="0.12"/>
-    </filter>
-    <clipPath id="cardClip">
-      <rect x="192" y="122" width="816" height="554" rx="34"/>
-    </clipPath>
+    <radialGradient id="glow" cx="50%" cy="0%" r="65%">
+      <stop offset="0" stop-color="#3B82F6" stop-opacity="0.24"/>
+      <stop offset="1" stop-color="#3B82F6" stop-opacity="0"/>
+    </radialGradient>
   </defs>
 
-  <rect width="1200" height="800" fill="url(#page)"/>
-  <path d="M112 660C237 580 345 650 486 590C638 526 644 399 801 356C924 322 1016 367 1088 284" stroke="url(#primary)" stroke-width="3" stroke-linecap="round" opacity="0.35"/>
-  <path d="M91 219C202 271 314 228 407 173C538 96 689 83 816 155C925 217 990 299 1115 263" stroke="#94A3B8" stroke-width="2" stroke-linecap="round" opacity="0.22"/>
+  <rect width="1200" height="800" fill="url(#bg)"/>
+  <rect width="1200" height="800" fill="url(#glow)"/>
 
-  <g filter="url(#shadow)">
-    <rect x="192" y="122" width="816" height="554" rx="34" fill="#FFFFFF"/>
-    <rect x="192.5" y="122.5" width="815" height="553" rx="33.5" stroke="#E2E8F0"/>
-    <g clip-path="url(#cardClip)">
-      <rect x="192" y="122" width="816" height="80" fill="#F8FAFC"/>
-      <circle cx="240" cy="162" r="18" fill="#EF4444"/>
-      <path d="M231 158.5H249V168.5H231V158.5Z" fill="#FFFFFF"/>
-      <path d="M236 154.5H244L249 158.5H231L236 154.5Z" fill="#FFFFFF" opacity="0.86"/>
-      <text x="274" y="169" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="24" font-weight="700" fill="#0F172A">wait</text>
-      <rect x="767" y="145" width="46" height="34" rx="17" fill="#EFF6FF"/>
-      <rect x="827" y="145" width="46" height="34" rx="17" fill="#F1F5F9"/>
-      <circle cx="917" cy="162" r="8" fill="#10B981"/>
-      <circle cx="948" cy="162" r="8" fill="#F97316"/>
+  <!-- Main Obsidian Frame -->
+  <rect x="88" y="76" width="1024" height="648" rx="26" fill="#10141D" stroke="#1E2636" stroke-width="2"/>
+  <rect x="88" y="76" width="1024" height="72" rx="26" fill="#0C1018"/>
+  <line x1="88" y1="148" x2="1112" y2="148" stroke="#1E2636" stroke-width="1.5"/>
 
-      <rect x="232" y="238" width="292" height="142" rx="24" fill="#F8FAFC" stroke="#E2E8F0"/>
-      <rect x="556" y="238" width="412" height="142" rx="24" fill="#F8FAFC" stroke="#E2E8F0"/>
-      <text x="264" y="284" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="18" font-weight="700" fill="#0F172A">wawo</text>
-      <text x="264" y="318" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="13" font-weight="500" fill="#64748B">Shanghai VPS</text>
-      <rect x="264" y="340" width="128" height="10" rx="5" fill="#E2E8F0"/>
-      <rect x="264" y="340" width="88" height="10" rx="5" fill="#10B981"/>
-      <text x="424" y="349" text-anchor="end" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="13" font-weight="700" fill="#10B981">online</text>
-      <text x="588" y="285" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="13" font-weight="700" fill="#64748B">ACCOUNT</text>
-      <text x="904" y="286" text-anchor="end" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="27" font-weight="800" fill="#0F172A">¥199/year</text>
-      <text x="588" y="329" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="13" font-weight="700" fill="#64748B">REMAINING</text>
-      <text x="904" y="330" text-anchor="end" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="24" font-weight="800" fill="#F97316">40 days</text>
+  <!-- Brand Mark -->
+  <rect x="122" y="96" width="34" height="34" rx="9" fill="#3B82F6"/>
+  <path d="M128 113.5H133L136 106.5L140.5 119.5L143.5 113.5H150" stroke="#FFFFFF" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="170" y="118" font-family="-apple-system, BlinkMacSystemFont, Inter, sans-serif" font-size="18" font-weight="700" fill="#F1F5F9">wait-monitor</text>
+  <rect x="304" y="101" width="66" height="24" rx="12" fill="#10B981" fill-opacity="0.14" stroke="#10B981" stroke-opacity="0.35"/>
+  <circle cx="320" cy="113" r="4" fill="#10B981"/>
+  <text x="331" y="117" font-family="ui-monospace, monospace" font-size="12" font-weight="600" fill="#34D399">Live</text>
 
-      <g>
-        <rect x="232" y="416" width="160" height="104" rx="20" fill="#F8FAFC" stroke="#E2E8F0"/>
-        <text x="260" y="453" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="13" font-weight="700" fill="#64748B">CPU</text>
-        <text x="360" y="453" text-anchor="end" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="21" font-weight="800" fill="#0F172A">0.8%</text>
-        <rect x="260" y="477" width="100" height="8" rx="4" fill="#E2E8F0"/>
-        <rect x="260" y="477" width="28" height="8" rx="4" fill="#3B82F6"/>
-      </g>
-      <g>
-        <rect x="416" y="416" width="236" height="104" rx="20" fill="#F8FAFC" stroke="#E2E8F0"/>
-        <text x="444" y="453" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="13" font-weight="700" fill="#64748B">MEM</text>
-        <text x="620" y="453" text-anchor="end" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="21" font-weight="800" fill="#0F172A">16.3%</text>
-        <rect x="444" y="477" width="176" height="8" rx="4" fill="#E2E8F0"/>
-        <rect x="444" y="477" width="48" height="8" rx="4" fill="#8B5CF6"/>
-      </g>
-      <g>
-        <rect x="676" y="416" width="292" height="104" rx="20" fill="#F8FAFC" stroke="#E2E8F0"/>
-        <text x="704" y="453" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="13" font-weight="700" fill="#64748B">TRAFFIC</text>
-        <text x="928" y="453" text-anchor="end" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="21" font-weight="800" fill="#0F172A">2.18 GB</text>
-        <rect x="704" y="477" width="224" height="8" rx="4" fill="#E2E8F0"/>
-        <rect x="704" y="477" width="78" height="8" rx="4" fill="#F59E0B"/>
-      </g>
+  <!-- 3-Theme Switcher Pill -->
+  <rect x="910" y="98" width="170" height="30" rx="9" fill="#161C28" stroke="#1E2636"/>
+  <rect x="914" y="102" width="54" height="22" rx="6" fill="#10141D" stroke="#2B364B"/>
+  <circle cx="928" cy="113" r="4" fill="#3B82F6"/>
+  <circle cx="994" cy="113" r="4" fill="#F6F5F1"/>
+  <circle cx="1050" cy="113" r="4" fill="#06B6D4"/>
 
-      <rect x="232" y="552" width="736" height="72" rx="20" fill="#0F172A"/>
-      <text x="264" y="594" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="14" font-weight="700" fill="#CBD5E1">NETWORK</text>
-      <text x="560" y="594" text-anchor="middle" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="17" font-weight="800" fill="#10B981">up 0 B/s</text>
-      <text x="850" y="594" text-anchor="middle" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="17" font-weight="800" fill="#60A5FA">down 2.19 KB/s</text>
-    </g>
+  <!-- 4 Telemetry KPI Tiles -->
+  <g>
+    <rect x="122" y="176" width="224" height="78" rx="14" fill="#0D1119" stroke="#1E2636"/>
+    <text x="142" y="202" font-family="-apple-system, sans-serif" font-size="12" fill="#8B96AB">ONLINE NODES</text>
+    <text x="142" y="232" font-family="ui-monospace, monospace" font-size="22" font-weight="700" fill="#10B981">5 / 6</text>
+
+    <rect x="366" y="176" width="224" height="78" rx="14" fill="#0D1119" stroke="#1E2636"/>
+    <text x="386" y="202" font-family="-apple-system, sans-serif" font-size="12" fill="#8B96AB">REGIONS</text>
+    <text x="386" y="232" font-family="ui-monospace, monospace" font-size="22" font-weight="700" fill="#F1F5F9">5</text>
+
+    <rect x="610" y="176" width="224" height="78" rx="14" fill="#0D1119" stroke="#1E2636"/>
+    <text x="630" y="202" font-family="-apple-system, sans-serif" font-size="12" fill="#8B96AB">THROUGHPUT</text>
+    <text x="630" y="232" font-family="ui-monospace, monospace" font-size="18" font-weight="700" fill="#38BDF8">↑226 / ↓442 MB/s</text>
+
+    <rect x="854" y="176" width="226" height="78" rx="14" fill="#0D1119" stroke="#1E2636"/>
+    <text x="874" y="202" font-family="-apple-system, sans-serif" font-size="12" fill="#8B96AB">TOTAL TRAFFIC</text>
+    <text x="874" y="232" font-family="ui-monospace, monospace" font-size="18" font-weight="700" fill="#F1F5F9">↑2.3 / ↓4.0 TB</text>
+  </g>
+
+  <!-- 3 Node Telemetry Cards (representing Obsidian, Paper, Radar accents) -->
+  <g>
+    <!-- Card 1 -->
+    <rect x="122" y="280" width="308" height="398" rx="18" fill="#0D1119" stroke="#1E2636"/>
+    <rect x="122" y="280" width="308" height="4" rx="2" fill="url(#accent)"/>
+    <circle cx="148" cy="316" r="5" fill="#10B981"/>
+    <text x="164" y="321" font-family="-apple-system, sans-serif" font-size="16" font-weight="700" fill="#F1F5F9">tokyo-edge-01</text>
+    <text x="144" y="362" font-family="ui-monospace, monospace" font-size="13" fill="#8B96AB">CPU</text>
+    <text x="406" y="362" text-anchor="end" font-family="ui-monospace, monospace" font-size="13" font-weight="700" fill="#F1F5F9">24.8%</text>
+    <rect x="144" y="374" width="262" height="8" rx="4" fill="#161C28"/>
+    <rect x="144" y="374" width="72" height="8" rx="4" fill="#3B82F6"/>
+    <text x="144" y="422" font-family="ui-monospace, monospace" font-size="13" fill="#8B96AB">MEM</text>
+    <text x="406" y="422" text-anchor="end" font-family="ui-monospace, monospace" font-size="13" font-weight="700" fill="#F1F5F9">53.8%</text>
+    <rect x="144" y="434" width="262" height="8" rx="4" fill="#161C28"/>
+    <rect x="144" y="434" width="142" height="8" rx="4" fill="#A855F7"/>
+    <text x="144" y="482" font-family="ui-monospace, monospace" font-size="13" fill="#8B96AB">DISK</text>
+    <text x="406" y="482" text-anchor="end" font-family="ui-monospace, monospace" font-size="13" font-weight="700" fill="#F1F5F9">38.3%</text>
+    <rect x="144" y="494" width="262" height="8" rx="4" fill="#161C28"/>
+    <rect x="144" y="494" width="104" height="8" rx="4" fill="#10B981"/>
+    <rect x="144" y="592" width="262" height="62" rx="12" fill="#10141D" stroke="#1E2636"/>
+    <text x="160" y="620" font-family="ui-monospace, monospace" font-size="13" font-weight="600" fill="#F1F5F9">Obsidian Precision</text>
+    <rect x="160" y="636" width="230" height="5" rx="2.5" fill="#161C28"/>
+    <rect x="160" y="636" width="160" height="5" rx="2.5" fill="#10B981"/>
+
+    <!-- Card 2 (Nordic Paper preview) -->
+    <rect x="446" y="280" width="308" height="398" rx="18" fill="#F6F5F1" stroke="#E2E0D6"/>
+    <rect x="446" y="280" width="308" height="4" rx="2" fill="#2563EB"/>
+    <circle cx="472" cy="316" r="5" fill="#059669"/>
+    <text x="488" y="321" font-family="-apple-system, sans-serif" font-size="16" font-weight="700" fill="#14171F">sg-core-02</text>
+    <text x="468" y="362" font-family="ui-monospace, monospace" font-size="13" fill="#5E6675">CPU</text>
+    <text x="730" y="362" text-anchor="end" font-family="ui-monospace, monospace" font-size="13" font-weight="700" fill="#14171F">68.5%</text>
+    <rect x="468" y="374" width="262" height="8" rx="4" fill="#E6E4DC"/>
+    <rect x="468" y="374" width="178" height="8" rx="4" fill="#D97706"/>
+    <text x="468" y="422" font-family="ui-monospace, monospace" font-size="13" fill="#5E6675">MEM</text>
+    <text x="730" y="422" text-anchor="end" font-family="ui-monospace, monospace" font-size="13" font-weight="700" fill="#14171F">71.0%</text>
+    <rect x="468" y="434" width="262" height="8" rx="4" fill="#E6E4DC"/>
+    <rect x="468" y="434" width="186" height="8" rx="4" fill="#2563EB"/>
+    <text x="468" y="482" font-family="ui-monospace, monospace" font-size="13" fill="#5E6675">DISK</text>
+    <text x="730" y="482" text-anchor="end" font-family="ui-monospace, monospace" font-size="13" font-weight="700" fill="#14171F">52.1%</text>
+    <rect x="468" y="494" width="262" height="8" rx="4" fill="#E6E4DC"/>
+    <rect x="468" y="494" width="136" height="8" rx="4" fill="#059669"/>
+    <rect x="468" y="592" width="262" height="62" rx="12" fill="#FFFFFF" stroke="#E2E0D6"/>
+    <text x="484" y="620" font-family="ui-monospace, monospace" font-size="13" font-weight="600" fill="#14171F">Nordic Paper</text>
+    <rect x="484" y="636" width="230" height="5" rx="2.5" fill="#E6E4DC"/>
+    <rect x="484" y="636" width="142" height="5" rx="2.5" fill="#2563EB"/>
+
+    <!-- Card 3 (Deep Radar preview) -->
+    <rect x="770" y="280" width="310" height="398" rx="18" fill="#05090D" stroke="#152838"/>
+    <rect x="770" y="280" width="310" height="4" rx="2" fill="#06B6D4"/>
+    <circle cx="796" cy="316" r="5" fill="#00E5A0"/>
+    <text x="812" y="321" font-family="-apple-system, sans-serif" font-size="16" font-weight="700" fill="#E6F4F8">fra-relay-03</text>
+    <text x="792" y="362" font-family="ui-monospace, monospace" font-size="13" fill="#7A9EB3">CPU</text>
+    <text x="1056" y="362" text-anchor="end" font-family="ui-monospace, monospace" font-size="13" font-weight="700" fill="#E6F4F8">18.2%</text>
+    <rect x="792" y="374" width="264" height="8" rx="4" fill="#0F1C28"/>
+    <rect x="792" y="374" width="54" height="8" rx="4" fill="#06B6D4"/>
+    <text x="792" y="422" font-family="ui-monospace, monospace" font-size="13" fill="#7A9EB3">MEM</text>
+    <text x="1056" y="422" text-anchor="end" font-family="ui-monospace, monospace" font-size="13" font-weight="700" fill="#E6F4F8">35.0%</text>
+    <rect x="792" y="434" width="264" height="8" rx="4" fill="#0F1C28"/>
+    <rect x="792" y="434" width="96" height="8" rx="4" fill="#38BDF8"/>
+    <text x="792" y="482" font-family="ui-monospace, monospace" font-size="13" fill="#7A9EB3">DISK</text>
+    <text x="1056" y="482" text-anchor="end" font-family="ui-monospace, monospace" font-size="13" font-weight="700" fill="#E6F4F8">29.2%</text>
+    <rect x="792" y="494" width="264" height="8" rx="4" fill="#0F1C28"/>
+    <rect x="792" y="494" width="80" height="8" rx="4" fill="#00E5A0"/>
+    <rect x="792" y="592" width="264" height="62" rx="12" fill="#0A121B" stroke="#152838"/>
+    <text x="808" y="620" font-family="ui-monospace, monospace" font-size="13" font-weight="600" fill="#E6F4F8">Deep Radar</text>
+    <rect x="808" y="636" width="232" height="5" rx="2.5" fill="#0F1C28"/>
+    <rect x="808" y="636" width="184" height="5" rx="2.5" fill="#06B6D4"/>
   </g>
 </svg>

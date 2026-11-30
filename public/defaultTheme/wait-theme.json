@@ -23,6 +23,22 @@
         "type": "title"
       },
       {
+        "key": "defaultColorTheme",
+        "type": "select",
+        "options": "obsidian,paper,radar",
+        "default": "obsidian",
+        "name": {
+          "en": "Default Color Theme",
+          "zh-CN": "默认视觉主题",
+          "ja": "デフォルトカラーテーマ"
+        },
+        "help": {
+          "en": "Default color palette for first-time visitors (obsidian: Obsidian Precision, paper: Nordic Paper, radar: Deep Radar).",
+          "zh-CN": "新访客首次访问时使用的默认配色主题（obsidian：黑曜精密，paper：极简纸墨，radar：深空雷达）。",
+          "ja": "初回訪問時のデフォルトカラーテーマ（obsidian / paper / radar）。"
+        }
+      },
+      {
         "key": "showIpTagsInCard",
         "name": {
           "en": "Show IP tags in card",
