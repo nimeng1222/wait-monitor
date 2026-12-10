@@ -1,7 +1,10 @@
 package accounts
 
 import (
+	"errors"
+	"fmt"
 	"image"
+	"strings"
 	"sync"
 	"time"
 
@@ -9,6 +12,7 @@ import (
 	"github.com/pquerna/otp/totp"
 	"github.com/wait/wait/database/dbcore"
 	"github.com/wait/wait/database/models"
+	"github.com/wait/wait/utils/secretstore"
 )
 
 var (
@@ -38,9 +42,62 @@ func Generate2Fa() (string, image.Image, error) {
 	return otp.Secret(), img, nil
 }
 
+// encrypt2FASecret encrypts a TOTP secret using secretstore; already-encrypted
+// values (v1: prefix) are returned unchanged for idempotency. review-2026-12-10
+func encrypt2FASecret(secret string) (string, error) {
+	if secret == "" {
+		return "", errors.New("2fa secret must not be empty")
+	}
+	if strings.HasPrefix(secret, secretstore.CipherPrefix) {
+		return secret, nil
+	}
+	return secretstore.Encrypt(secret)
+}
+
+// decrypt2FASecret decrypts a stored TOTP secret. Legacy plaintext values
+// without the cipher prefix remain readable until migrated; encrypted values
+// fail closed on decryption error. review-2026-12-10
+func decrypt2FASecret(stored string) (string, error) {
+	if !strings.HasPrefix(stored, secretstore.CipherPrefix) {
+		return stored, nil
+	}
+	return secretstore.Decrypt(stored)
+}
+
 func Enable2Fa(uuid, secret string) error {
+	encrypted, err := encrypt2FASecret(secret)
+	if err != nil {
+		return err
+	}
 	db := dbcore.GetDBInstance()
-	return db.Model(&models.User{}).Where("uuid = ?", uuid).Update("two_factor", secret).Error
+	return db.Model(&models.User{}).Where("uuid = ?", uuid).Update("two_factor", encrypted).Error
+}
+
+// MigrateLegacy2FASecrets performs an idempotent startup migration encrypting
+// all non-empty plaintext users.two_factor secrets with secretstore.
+// review-2026-12-10
+func MigrateLegacy2FASecrets() error {
+	db := dbcore.GetDBInstance()
+	if db == nil || !db.Migrator().HasTable(&models.User{}) {
+		return nil
+	}
+	var users []models.User
+	if err := db.Select("uuid, two_factor").Where("two_factor <> ''").Find(&users).Error; err != nil {
+		return fmt.Errorf("list users for 2fa secret migration: %w", err)
+	}
+	for _, user := range users {
+		if strings.TrimSpace(user.TwoFactor) == "" || strings.HasPrefix(user.TwoFactor, secretstore.CipherPrefix) {
+			continue
+		}
+		encrypted, err := encrypt2FASecret(user.TwoFactor)
+		if err != nil {
+			return fmt.Errorf("encrypt legacy 2fa secret for user %q: %w", user.UUID, err)
+		}
+		if err := db.Model(&models.User{}).Where("uuid = ?", user.UUID).Update("two_factor", encrypted).Error; err != nil {
+			return fmt.Errorf("update legacy 2fa secret for user %q: %w", user.UUID, err)
+		}
+	}
+	return nil
 }
 
 func Verify2Fa(uuid, code string) (bool, error) {
@@ -55,7 +112,13 @@ func Verify2Fa(uuid, code string) (bool, error) {
 		return false, nil // 用户未启用2FA
 	}
 
-	valid := totp.Validate(code, user.TwoFactor)
+	// review-2026-12-10: decrypt v1:-prefixed secrets and fail closed on error.
+	secret, err := decrypt2FASecret(user.TwoFactor)
+	if err != nil {
+		return false, err
+	}
+
+	valid := totp.Validate(code, secret)
 	if !valid {
 		return false, nil
 	}
@@ -75,7 +138,7 @@ func Verify2Fa(uuid, code string) (bool, error) {
 	step := time.Now().Unix() / twoFactorPeriodSeconds
 	ownStep := int64(-1)
 	for _, cand := range []int64{step - 1, step, step + 1} {
-		if ok, _ := totp.ValidateCustom(code, user.TwoFactor, time.Unix(cand*twoFactorPeriodSeconds+twoFactorPeriodSeconds/2, 0), opts); ok {
+		if ok, _ := totp.ValidateCustom(code, secret, time.Unix(cand*twoFactorPeriodSeconds+twoFactorPeriodSeconds/2, 0), opts); ok {
 			ownStep = cand
 			break
 		}

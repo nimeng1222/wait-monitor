@@ -1,6 +1,7 @@
 package notifier
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"sync"
@@ -20,37 +21,98 @@ import (
 // 通过在结构体中嵌入互斥锁，实现每个客户端细粒度的锁定，比全局锁更高效。
 // Lock hierarchy: incidentMu -> mu. review-2026-11-30 P2-8
 type notificationState struct {
-	mu                  sync.Mutex // 保护内存状态字段（快锁，不持锁做 I/O）
-	incidentMu          sync.Mutex // 串行化该客户端的 incident 打开/恢复 DB 转换，防宽限期唤醒与重连竞态
-	pendingOfflineSince time.Time  // 客户端离线的时间。为零值表示客户端在线或已发送离线通知。
-	isFirstConnection   bool       // 标记是否为首次上线连接。
-	isConnExist         bool       // 标记是否存在连接
-	connectionID        int64      // 当前连接ID，用于区分不同的连接会话，防止竞态条件
-	registeredConnID    int64      // 由 RegisterConnection 同步登记的最新连接ID
-	lastOfflineConnID   int64      // 已触发 OfflineNotification 的连接ID，防延迟 OnlineNotification 误取消其宽限期
-	deleted             bool       // 客户端已被删除，终止在途宽限期协程
+	mu                  sync.Mutex         // 保护内存状态字段（快锁，不持锁做 I/O）
+	incidentMu          sync.Mutex         // 串行化该客户端的 incident 打开/恢复 DB 转换，防宽限期唤醒与重连竞态
+	pendingOfflineSince time.Time          // 客户端离线的时间。为零值表示客户端在线或已发送离线通知。
+	isFirstConnection   bool               // 标记是否为首次上线连接。
+	isConnExist         bool               // 标记是否存在连接
+	connectionID        int64              // 当前连接ID，用于区分不同的连接会话，防止竞态条件
+	registeredConnID    int64              // 由 RegisterConnection 同步登记的最新连接ID
+	lastOfflineConnID   int64              // 已触发 OfflineNotification 的连接ID，防延迟 OnlineNotification 误取消其宽限期
+	deleted             bool               // 客户端已被删除，终止在途宽限期协程
+	graceCancel         context.CancelFunc // review-2026-12-10: cancellable per-client grace timer
 }
 
 // clientStates 使用 sync.Map 实现对客户端状态的并发访问。
 // 映射关系：clientID (string) -> *notificationState
-var clientStates sync.Map
-
-// Test seams for deterministic offline/online concurrency tests. review-2026-11-30
 var (
-	offlineGraceSleepFn     = time.Sleep
+	clientStates   sync.Map
+	offlineBaseMu  sync.RWMutex
+	offlineBaseCtx context.Context
+)
+
+// Test seams for deterministic offline/online concurrency tests. review-2026-11-30 / 2026-12-10
+// When offlineGraceSleepFn is nil (production default), OfflineNotification waits
+// via a cancellable context.WithCancel + time.NewTimer so reconnect/delete/shutdown
+// cancels the timer immediately instead of leaking a sleeping goroutine.
+var (
+	offlineGraceSleepFn     func(time.Duration)
 	offlineSendEventFn      = messageSender.SendEventDetailed
 	offlineRecordIncidentFn = dmonitoring.RecordExternalIncident
 )
 
+// SetOfflineNotificationContext binds per-client offline grace timers to the
+// server shutdown context. review-2026-12-10
+func SetOfflineNotificationContext(ctx context.Context) {
+	offlineBaseMu.Lock()
+	offlineBaseCtx = ctx
+	offlineBaseMu.Unlock()
+}
+
+func currentOfflineBaseContext() context.Context {
+	offlineBaseMu.RLock()
+	ctx := offlineBaseCtx
+	offlineBaseMu.RUnlock()
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
+
+// CancelAllOfflineGraceTimers cancels every active per-client offline grace timer
+// during graceful shutdown. review-2026-12-10
+func CancelAllOfflineGraceTimers() {
+	clientStates.Range(func(_, val any) bool {
+		if state, ok := val.(*notificationState); ok {
+			state.mu.Lock()
+			if state.graceCancel != nil {
+				state.graceCancel()
+				state.graceCancel = nil
+			}
+			state.mu.Unlock()
+		}
+		return true
+	})
+}
+
+func cancelGraceTimerLocked(state *notificationState) {
+	if state.graceCancel != nil {
+		state.graceCancel()
+		state.graceCancel = nil
+	}
+}
+
+func waitOfflineGrace(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
 // RegisterConnection synchronously records connectionID on connect (before any
 // async OnlineNotification goroutine runs and before defer OfflineNotification).
-// review-2026-11-30 P2-8
+// review-2026-11-30 P2-8 / review-2026-12-10: cancels any pending offline grace timer.
 func RegisterConnection(clientID string, connectionID int64) {
 	if clientID == "" || connectionID == 0 {
 		return
 	}
 	state := getOrInitState(clientID)
 	state.mu.Lock()
+	cancelGraceTimerLocked(state)
 	state.deleted = false
 	state.connectionID = connectionID
 	state.registeredConnID = connectionID
@@ -60,7 +122,7 @@ func RegisterConnection(clientID string, connectionID int64) {
 
 // ClearClientState removes in-memory offline/traffic notifier state when a
 // client is deleted so in-flight grace-period timers and caches do not linger.
-// review-2026-11-30 P2-6
+// review-2026-11-30 P2-6 / review-2026-12-10: cancels any pending offline grace timer.
 func ClearClientState(clientID string) {
 	if clientID == "" {
 		return
@@ -68,6 +130,7 @@ func ClearClientState(clientID string) {
 	if val, ok := clientStates.LoadAndDelete(clientID); ok {
 		if state, ok := val.(*notificationState); ok {
 			state.mu.Lock()
+			cancelGraceTimerLocked(state)
 			state.deleted = true
 			state.pendingOfflineSince = time.Time{}
 			state.connectionID = 0
@@ -125,7 +188,10 @@ func OfflineNotification(clientID string, endedConnectionID int64) {
 		return
 	}
 	// 标记该客户端为待离线，并记录 endedConnectionID 防止延迟的 OnlineNotification 误取消宽限期。
-	// review-2026-11-30 P2-8
+	// review-2026-11-30 P2-8 / review-2026-12-10: create a cancellable per-client grace timer context.
+	cancelGraceTimerLocked(state)
+	graceCtx, graceCancel := context.WithCancel(currentOfflineBaseContext())
+	state.graceCancel = graceCancel
 	state.pendingOfflineSince = now
 	state.lastOfflineConnID = endedConnectionID
 	state.mu.Unlock()
@@ -138,7 +204,15 @@ func OfflineNotification(clientID string, endedConnectionID int64) {
 
 	// 新建协程，等待宽限期后判断是否需要发送通知。
 	go func(startTime time.Time, expectedConnectionID int64) {
-		sleepFn(gracePeriod)
+		defer graceCancel()
+		if sleepFn != nil {
+			sleepFn(gracePeriod)
+			if graceCtx.Err() != nil {
+				return
+			}
+		} else if !waitOfflineGrace(graceCtx, gracePeriod) {
+			return
+		}
 
 		// review-2026-11-30 P2-6 P2-8: serialize per-client incident transitions
 		// under incidentMu so a grace-period wake-up cannot open a phantom offline
@@ -286,6 +360,7 @@ func OnlineNotification(clientID string, connectionID int64) {
 			state.mu.Unlock()
 			return
 		}
+		cancelGraceTimerLocked(state)
 		state.connectionID = connectionID
 		wasFirst := state.isFirstConnection
 		wasPending := !state.pendingOfflineSince.IsZero()

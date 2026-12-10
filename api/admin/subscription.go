@@ -4,6 +4,7 @@ import (
 	"math"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -11,6 +12,12 @@ import (
 	"github.com/wait/wait/database/auditlog"
 	"github.com/wait/wait/database/models"
 	"github.com/wait/wait/database/subscriptions"
+)
+
+const (
+	defaultSubscriptionListLimit = 500
+	maxSubscriptionListLimit     = 500
+	maxSubscriptionListPage      = 100000
 )
 
 func daysInYear(t time.Time) float64 {
@@ -49,14 +56,51 @@ func AddSubscription(c *gin.Context) {
 	api.RespondSuccess(c, gin.H{"id": id})
 }
 
-// ListSubscriptions 获取所有订阅列表
+// ListSubscriptions 获取订阅列表（带上限分页 limit <= 500；review-2026-12-10）
 func ListSubscriptions(c *gin.Context) {
+	limit := defaultSubscriptionListLimit
+	if rawLimit := strings.TrimSpace(c.Query("limit")); rawLimit != "" {
+		parsed, err := strconv.Atoi(rawLimit)
+		if err != nil || parsed <= 0 {
+			api.RespondError(c, http.StatusBadRequest, "Invalid limit parameter")
+			return
+		}
+		if parsed > maxSubscriptionListLimit {
+			parsed = maxSubscriptionListLimit
+		}
+		limit = parsed
+	}
+	page := 1
+	if rawPage := strings.TrimSpace(c.Query("page")); rawPage != "" {
+		parsed, err := strconv.Atoi(rawPage)
+		if err != nil || parsed <= 0 || parsed > maxSubscriptionListPage {
+			api.RespondError(c, http.StatusBadRequest, "Invalid page parameter")
+			return
+		}
+		page = parsed
+	}
+
 	subs, err := subscriptions.GetAllSubscriptions()
 	if err != nil {
 		api.RespondErrorInternal(c, http.StatusInternalServerError, "获取订阅列表失败", err)
 		return
 	}
-	api.RespondSuccess(c, subs)
+	total := len(subs)
+	offset := (page - 1) * limit
+	var paged []models.Subscription
+	if offset >= total {
+		paged = []models.Subscription{}
+	} else {
+		end := offset + limit
+		if end > total {
+			end = total
+		}
+		paged = subs[offset:end]
+	}
+	c.Header("X-Page", strconv.Itoa(page))
+	c.Header("X-Limit", strconv.Itoa(limit))
+	c.Header("X-Total-Count", strconv.Itoa(total))
+	api.RespondSuccess(c, paged)
 }
 
 // EditSubscription 编辑订阅

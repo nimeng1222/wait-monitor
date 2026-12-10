@@ -6,13 +6,16 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/gin-gonic/gin"
 	"github.com/wait/wait/api"
@@ -61,56 +64,83 @@ func createUploadedThemeTempZip(data []byte) (string, error) {
 	}
 	defer file.Close()
 
-	if _, err := file.Write(data); err != nil {
+	if err := file.Chmod(0o600); err != nil {
 		os.Remove(file.Name())
 		return "", err
 	}
-	if err := file.Chmod(0o600); err != nil {
+	if _, err := file.Write(data); err != nil {
 		os.Remove(file.Name())
 		return "", err
 	}
 	return file.Name(), nil
 }
 
+var errEmptyThemeArchive = errors.New("主题文件为空")
+
+// writeThemeStreamToTempZip streams a theme archive directly into a 0o600 temp
+// file with an upper byte bound instead of buffering 100 MiB in RAM.
+// Cleans up the temp file on every error path. review-2026-12-10
+func writeThemeStreamToTempZip(prefix string, reader io.Reader) (string, error) {
+	file, err := os.CreateTemp("", prefix+"*.zip")
+	if err != nil {
+		return "", err
+	}
+	tempPath := file.Name()
+	cleanup := func() {
+		_ = file.Close()
+		_ = os.Remove(tempPath)
+	}
+	if err := file.Chmod(0o600); err != nil {
+		cleanup()
+		return "", err
+	}
+	written, err := io.Copy(file, io.LimitReader(reader, maxThemeZipBytes+1))
+	if err != nil {
+		cleanup()
+		return "", err
+	}
+	if written == 0 {
+		cleanup()
+		return "", errEmptyThemeArchive
+	}
+	if written > maxThemeZipBytes {
+		cleanup()
+		return "", fmt.Errorf("主题文件不能超过 %dMB", maxThemeZipBytes>>20)
+	}
+	if err := file.Close(); err != nil {
+		_ = os.Remove(tempPath)
+		return "", err
+	}
+	return tempPath, nil
+}
+
 // UploadTheme 上传主题
 func UploadTheme(c *gin.Context) {
-	// 支持 multipart/form-data（字段名 "file"）和 raw body 两种上传方式
-	var data []byte
+	// 支持 multipart/form-data（字段名 "file"）和 raw body 两种上传方式，直接流式落盘到 0600 临时文件。
+	var tempFile string
+	var err error
 	if strings.HasPrefix(c.GetHeader("Content-Type"), "multipart/") {
 		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxThemeZipBytes)
-		file, _, err := c.Request.FormFile("file")
-		if err != nil {
+		file, _, formErr := c.Request.FormFile("file")
+		if formErr != nil {
 			api.RespondError(c, http.StatusBadRequest, "请选择要上传的主题文件")
 			return
 		}
 		defer file.Close()
-		data, err = readThemeDataLimited(file)
-		if err != nil || len(data) == 0 {
-			api.RespondError(c, http.StatusBadRequest, "请选择要上传的主题文件")
-			return
-		}
+		tempFile, err = writeThemeStreamToTempZip("uploaded_theme-", file)
 	} else {
 		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxThemeZipBytes)
-		var err error
-		data, err = readThemeDataLimited(c.Request.Body)
-		if err != nil || len(data) == 0 {
+		tempFile, err = writeThemeStreamToTempZip("uploaded_theme-", c.Request.Body)
+	}
+	if err != nil {
+		if errors.Is(err, errEmptyThemeArchive) {
 			api.RespondError(c, http.StatusBadRequest, "请选择要上传的主题文件")
 			return
 		}
-	}
-
-	tempFile, err := createUploadedThemeTempZip(data)
-	if err != nil {
-		api.RespondErrorInternal(c, http.StatusInternalServerError, "保存文件失败", err)
+		api.RespondErrorInternal(c, http.StatusBadRequest, "请选择有效的主题文件", err)
 		return
 	}
 	defer os.Remove(tempFile)
-
-	// 检查文件扩展名（这里假定上传的就是zip）
-	if !strings.HasSuffix(strings.ToLower(tempFile), ".zip") {
-		api.RespondError(c, http.StatusBadRequest, "只支持ZIP格式的主题文件")
-		return
-	}
 
 	// 解压ZIP文件并验证
 	themeInfo, err := extractAndValidateTheme(tempFile)
@@ -264,7 +294,7 @@ func extractAndValidateTheme(zipPath string) (models.Theme, error) {
 	// 打开ZIP文件
 	r, err := zip.OpenReader(zipPath)
 	if err != nil {
-		return themeInfo, fmt.Errorf("无法打开ZIP文件: %v", err)
+		return themeInfo, fmt.Errorf("无法打开ZIP文件，请确认文件格式有效")
 	}
 	defer r.Close()
 	if err := validateThemeArchiveMetadata(r.File); err != nil {
@@ -303,16 +333,23 @@ func extractAndValidateTheme(zipPath string) (models.Theme, error) {
 	if !isValidThemeShort(themeInfo.Short) {
 		return themeInfo, fmt.Errorf("主题short字段格式无效，只允许字母、数字、下划线和连字符")
 	}
+	if err := validateThemePreviewPath(themeInfo.Preview); err != nil {
+		return themeInfo, err
+	}
 
 	// 创建主题目录（先解压到唯一临时目录，验证成功后原子替换，避免并发上传冲突或旧主题丢失）
-	// review-2026-11-30 P2-2: use os.MkdirTemp instead of fixed themeDir+".tmp".
-	if err := os.MkdirAll(themeRootDir, 0o755); err != nil {
-		return themeInfo, fmt.Errorf("创建主题根目录失败: %v", err)
+	// review-2026-11-30 P2-2 / review-2026-12-10: use 0o700 dirs, resolveThemeDir,
+	// and backup-assisted atomic swap with rollback on failure.
+	if err := os.MkdirAll(themeRootDir, 0o700); err != nil {
+		return themeInfo, fmt.Errorf("创建主题根目录失败")
 	}
-	themeDir := filepath.Join(themeRootDir, themeInfo.Short)
+	themeDir, err := resolveThemeDir(themeInfo.Short)
+	if err != nil {
+		return themeInfo, fmt.Errorf("主题标识不合法")
+	}
 	themeTmpDir, err := os.MkdirTemp(themeRootDir, "."+themeInfo.Short+".tmp-*")
 	if err != nil {
-		return themeInfo, fmt.Errorf("创建主题临时目录失败: %v", err)
+		return themeInfo, fmt.Errorf("创建主题临时目录失败")
 	}
 	defer os.RemoveAll(themeTmpDir)
 
@@ -320,14 +357,22 @@ func extractAndValidateTheme(zipPath string) (models.Theme, error) {
 		return themeInfo, err
 	}
 
-	// 解压成功，原子替换：删除旧目录，重命名临时目录
+	// 解压成功，使用备份+回滚的原子替换，防止替换失败时丢掉旧主题。
+	var backupDir string
 	if _, err := os.Stat(themeDir); err == nil {
-		if err := os.RemoveAll(themeDir); err != nil {
-			return themeInfo, fmt.Errorf("删除原有主题失败: %v", err)
+		backupDir = filepath.Join(filepath.Dir(themeDir), fmt.Sprintf(".%s.bak-%d", themeInfo.Short, time.Now().UnixNano()))
+		if err := os.Rename(themeDir, backupDir); err != nil {
+			return themeInfo, fmt.Errorf("备份原有主题失败")
 		}
 	}
 	if err := os.Rename(themeTmpDir, themeDir); err != nil {
-		return themeInfo, fmt.Errorf("安装主题失败: %v", err)
+		if backupDir != "" {
+			_ = os.Rename(backupDir, themeDir)
+		}
+		return themeInfo, fmt.Errorf("安装主题失败")
+	}
+	if backupDir != "" {
+		_ = os.RemoveAll(backupDir)
 	}
 
 	return themeInfo, nil
@@ -404,7 +449,7 @@ func readThemeConfigFile(file *zip.File) ([]byte, error) {
 func extractThemeArchiveEntries(files []*zip.File, dstDir string) error {
 	rootReal, err := filepath.EvalSymlinks(dstDir)
 	if err != nil {
-		return fmt.Errorf("解析主题目录失败: %v", err)
+		return fmt.Errorf("解析主题目录失败")
 	}
 
 	if err := validateThemeArchiveMetadata(files); err != nil {
@@ -426,39 +471,42 @@ func extractThemeArchiveEntries(files []*zip.File, dstDir string) error {
 		if mode&os.ModeSymlink != 0 {
 			return fmt.Errorf("主题压缩包包含不安全的符号链接: %s", f.Name)
 		}
+		isDir := f.FileInfo().IsDir()
+		// review-2026-12-10: reject any non-regular entries (FIFOs, devices, sockets, etc.).
+		if !isDir && !mode.IsRegular() {
+			return fmt.Errorf("主题压缩包包含不支持的非常规文件: %s", f.Name)
+		}
 
-		path, err := safeThemeArchivePath(dstDir, rootReal, relPath, f.FileInfo().IsDir())
+		targetPath, err := safeThemeArchivePath(dstDir, rootReal, relPath, isDir)
 		if err != nil {
 			return err
 		}
 
-		if f.FileInfo().IsDir() {
-			if err := os.MkdirAll(path, 0o755); err != nil {
-				return fmt.Errorf("创建目录失败: %v", err)
+		if isDir {
+			if err := os.MkdirAll(targetPath, 0o700); err != nil {
+				return fmt.Errorf("创建目录失败")
 			}
 			continue
 		}
 
-		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-			return fmt.Errorf("创建目录失败: %v", err)
+		if err := os.MkdirAll(filepath.Dir(targetPath), 0o700); err != nil {
+			return fmt.Errorf("创建目录失败")
 		}
-		if err := ensureThemePathWithinRoot(rootReal, filepath.Dir(path)); err != nil {
+		if err := ensureThemePathWithinRoot(rootReal, filepath.Dir(targetPath)); err != nil {
 			return err
 		}
 
 		rc, err := f.Open()
 		if err != nil {
-			return fmt.Errorf("打开压缩文件失败: %v", err)
+			return fmt.Errorf("打开压缩文件失败")
 		}
 
-		fileMode := mode.Perm()
-		if fileMode == 0 {
-			fileMode = 0o644
-		}
-		outFile, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, fileMode)
+		// review-2026-12-10: never copy mode bits from untrusted ZIP entries;
+		// always write files with fixed 0o644 permissions.
+		outFile, err := os.OpenFile(targetPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
 		if err != nil {
 			rc.Close()
-			return fmt.Errorf("创建文件失败: %v", err)
+			return fmt.Errorf("创建文件失败")
 		}
 
 		// 多读 1 字节：写满上限说明声明的 UncompressedSize64 在撒谎。
@@ -472,11 +520,23 @@ func extractThemeArchiveEntries(files []*zip.File, dstDir string) error {
 		rc.Close()
 
 		if err != nil {
-			return fmt.Errorf("解压文件失败: %v", err)
+			_ = os.Remove(targetPath)
+			return fmt.Errorf("解压文件失败")
 		}
 		if written > entryLimit {
+			_ = os.Remove(targetPath)
 			return fmt.Errorf("主题压缩包解压后超出上限（单文件 %d 字节 / 合计 %d 字节）",
 				int64(maxThemeEntryBytes), int64(maxThemeTotalExtractSize))
+		}
+		// review-2026-12-10: verify actual decompressed bytes vs compressed size ratio.
+		const maxUint64 = ^uint64(0)
+		if written > 0 {
+			compressed := f.CompressedSize64
+			if compressed == 0 || (compressed <= maxUint64/uint64(maxThemeCompressionRatio) &&
+				uint64(written) > compressed*uint64(maxThemeCompressionRatio)) {
+				_ = os.Remove(targetPath)
+				return fmt.Errorf("主题文件 %s 实际压缩比过高（超过 %d:1）", f.Name, maxThemeCompressionRatio)
+			}
 		}
 		totalExtracted += written
 	}
@@ -484,6 +544,10 @@ func extractThemeArchiveEntries(files []*zip.File, dstDir string) error {
 }
 
 func sanitizeThemeArchivePath(name string) (string, error) {
+	// review-2026-12-10: reject null bytes and backslashes in ZIP entry names.
+	if strings.ContainsRune(name, '\x00') || strings.ContainsRune(name, '\\') {
+		return "", fmt.Errorf("主题压缩包包含非法路径: %s", name)
+	}
 	cleanName := filepath.Clean(name)
 	if cleanName == "." || cleanName == "" {
 		return "", nil
@@ -514,12 +578,12 @@ func ensureThemePathWithinRoot(rootReal, path string) error {
 		info, err := os.Lstat(checkPath)
 		if err == nil {
 			if info.Mode()&os.ModeSymlink != 0 {
-				return fmt.Errorf("主题压缩包试图写入符号链接路径: %s", checkPath)
+				return fmt.Errorf("主题压缩包试图写入符号链接路径")
 			}
 			break
 		}
 		if !os.IsNotExist(err) {
-			return fmt.Errorf("检查主题路径失败: %v", err)
+			return fmt.Errorf("检查主题路径失败")
 		}
 		parent := filepath.Dir(checkPath)
 		if parent == checkPath {
@@ -530,10 +594,10 @@ func ensureThemePathWithinRoot(rootReal, path string) error {
 
 	resolvedPath, err := filepath.EvalSymlinks(checkPath)
 	if err != nil {
-		return fmt.Errorf("解析主题路径失败: %v", err)
+		return fmt.Errorf("解析主题路径失败")
 	}
 	if resolvedPath != rootReal && !strings.HasPrefix(resolvedPath, rootReal+string(os.PathSeparator)) {
-		return fmt.Errorf("主题压缩包试图写出目标目录: %s", path)
+		return fmt.Errorf("主题压缩包试图写出目标目录")
 	}
 	return nil
 }
@@ -542,17 +606,52 @@ func rejectThemeSymlinkTarget(rootReal, targetPath string, requireDir bool) erro
 	info, err := os.Lstat(targetPath)
 	if err == nil {
 		if info.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("主题压缩包试图覆盖符号链接: %s", targetPath)
+			return fmt.Errorf("主题压缩包试图覆盖符号链接")
 		}
 		if requireDir && !info.IsDir() {
-			return fmt.Errorf("主题压缩包目录与现有文件冲突: %s", targetPath)
+			return fmt.Errorf("主题压缩包目录与现有文件冲突")
 		}
 		return ensureThemePathWithinRoot(rootReal, targetPath)
 	}
 	if !os.IsNotExist(err) {
-		return fmt.Errorf("检查主题目标路径失败: %v", err)
+		return fmt.Errorf("检查主题目标路径失败")
 	}
 	return nil
+}
+
+// validateThemePreviewPath ensures themeInfo.Preview is either empty or a safe
+// relative image path without traversal, URL schemes, query/fragment, or control chars.
+// review-2026-12-10
+func validateThemePreviewPath(preview string) error {
+	if preview == "" {
+		return nil
+	}
+	for _, r := range preview {
+		if unicode.IsControl(r) {
+			return fmt.Errorf("主题预览图路径包含非法控制字符")
+		}
+	}
+	if strings.HasPrefix(preview, "/") ||
+		strings.ContainsRune(preview, '\\') ||
+		strings.Contains(preview, "://") ||
+		strings.ContainsAny(preview, "?#") {
+		return fmt.Errorf("主题预览图路径必须是相对图片路径")
+	}
+	for _, seg := range strings.Split(preview, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return fmt.Errorf("主题预览图路径包含非法路径段")
+		}
+	}
+	clean := path.Clean(preview)
+	if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") || strings.HasPrefix(clean, "/") {
+		return fmt.Errorf("主题预览图路径包含非法路径段")
+	}
+	switch strings.ToLower(path.Ext(clean)) {
+	case ".png", ".jpg", ".jpeg", ".webp", ".svg", ".gif":
+		return nil
+	default:
+		return fmt.Errorf("主题预览图仅支持 png/jpg/jpeg/webp/svg/gif 格式")
+	}
 }
 
 // loadThemeConfig 加载主题配置
@@ -566,6 +665,9 @@ func loadThemeConfig(configPath string) (models.Theme, error) {
 
 	if err := json.Unmarshal(data, &themeInfo); err != nil {
 		return themeInfo, err
+	}
+	if err := validateThemePreviewPath(themeInfo.Preview); err != nil {
+		return models.Theme{}, err
 	}
 
 	return themeInfo, nil
@@ -643,13 +745,27 @@ func resolveThemeDownloadURL(rawURL string) (string, error) {
 	return rawURL, nil
 }
 
-// downloadThemeFromURL 从 URL 下载主题文件，并禁止访问内网/本机地址。
-// review-2026-11-30 P2-2: delegate IP filtering and dial-time SSRF protection to httpguard
-// and disable env HTTP proxies.
-func downloadThemeFromURL(rawURL string) ([]byte, error) {
+func themeRedirectPolicy(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return fmt.Errorf("too many redirects")
+	}
+	// review-2026-12-10: always block https -> http downgrade even when
+	// WAIT_THEME_ALLOW_INSECURE_HTTP is enabled.
+	if len(via) > 0 && strings.EqualFold(via[len(via)-1].URL.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
+		return fmt.Errorf("redirect from https to http is not allowed")
+	}
+	if _, err := validateThemeRemoteURL(req.URL.String()); err != nil {
+		return err
+	}
+	return nil
+}
+
+// downloadThemeToTempZip 从 URL 流式下载主题文件到 0o600 临时文件，禁止访问内网/本机地址，
+// 且永不把 100 MiB 压缩包完整缓冲进内存。review-2026-11-30 P2-2 / review-2026-12-10
+func downloadThemeToTempZip(rawURL, prefix string) (string, error) {
 	parsedURL, err := validateThemeRemoteURL(rawURL)
 	if err != nil {
-		return nil, err
+		return "", err
 	}
 
 	client := &http.Client{
@@ -659,43 +775,41 @@ func downloadThemeFromURL(rawURL string) ([]byte, error) {
 			DialContext:       httpguard.PublicOnlyDialContext,
 			DisableKeepAlives: true,
 		},
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 10 {
-				return fmt.Errorf("too many redirects")
-			}
-			if _, err := validateThemeRemoteURL(req.URL.String()); err != nil {
-				return err
-			}
-			return nil
-		},
+		CheckRedirect: themeRedirectPolicy,
 	}
 
 	resp, err := client.Get(parsedURL.String())
 	if err != nil {
-		return nil, fmt.Errorf("下载主题文件失败: %v", err)
+		return "", fmt.Errorf("下载主题文件失败: %v", err)
 	}
 	defer resp.Body.Close()
 
 	// 检查响应状态码
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("下载主题文件失败，HTTP状态码: %d", resp.StatusCode)
+		return "", fmt.Errorf("下载主题文件失败，HTTP状态码: %d", resp.StatusCode)
 	}
 	if resp.ContentLength > maxThemeZipBytes {
-		return nil, fmt.Errorf("主题文件不能超过 %dMB", maxThemeZipBytes>>20)
+		return "", fmt.Errorf("主题文件不能超过 %dMB", maxThemeZipBytes>>20)
 	}
 
-	// 读取响应内容
-	data, err := readThemeDataLimited(resp.Body)
+	tempPath, err := writeThemeStreamToTempZip(prefix, resp.Body)
 	if err != nil {
-		return nil, fmt.Errorf("读取主题文件内容失败: %v", err)
+		if errors.Is(err, errEmptyThemeArchive) {
+			return "", errors.New("下载的主题文件为空")
+		}
+		return "", fmt.Errorf("读取主题文件内容失败: %v", err)
 	}
+	return tempPath, nil
+}
 
-	// 检查文件大小
-	if len(data) == 0 {
-		return nil, errors.New("下载的主题文件为空")
+// downloadThemeFromURL retained for compatibility; delegates to streaming downloadThemeToTempZip.
+func downloadThemeFromURL(rawURL string) ([]byte, error) {
+	tempPath, err := downloadThemeToTempZip(rawURL, "downloaded_theme-")
+	if err != nil {
+		return nil, err
 	}
-
-	return data, nil
+	defer os.Remove(tempPath)
+	return os.ReadFile(tempPath)
 }
 
 // getGitHubReleaseDownloadURL 从GitHub API获取最新release的下载链接
@@ -843,62 +957,38 @@ func UpdateTheme(c *gin.Context) {
 		return
 	}
 
-	// 方式1和方式4: 尝试从原始URL下载主题
-	// 如果原始URL是GitHub仓库地址，则自动获取最新release
-	var themeData []byte
-	// 不保存下载链接，更新后由主题覆盖
-	//var downloadURL string
-	// var err2 error
+	// 方式1和方式4: 尝试从原始URL流式下载主题到 0600 临时文件
+	var tempFile string
 
 	if themeInfo.URL != "" {
-		// 检查原始URL是否是GitHub仓库地址
-		// 例如: https://github.com/owner/repo
-		isGitHub, _, _ := isGitHubRepoURL(themeInfo.URL)
-		if isGitHub {
-			// 方式4: 如果原始URL是GitHub仓库地址，自动获取最新release
-			// 这是本次需求的核心功能：当主题文件中现有的url地址如果是github仓库的路径，则直接引用该url地址去下载最新的release
-			resolvedURL, err := resolveThemeDownloadURL(themeInfo.URL)
-			if err == nil {
-				themeData, _ = downloadThemeFromURL(resolvedURL)
-			}
-		} else {
-			// 原始URL不是GitHub仓库地址，直接尝试下载（方式1）
-			resolvedURL, err := resolveThemeDownloadURL(themeInfo.URL)
-			if err == nil {
-				themeData, _ = downloadThemeFromURL(resolvedURL)
+		resolvedURL, resolveErr := resolveThemeDownloadURL(themeInfo.URL)
+		if resolveErr == nil {
+			if downloadedPath, dlErr := downloadThemeToTempZip(resolvedURL, "downloaded_theme-"); dlErr == nil {
+				tempFile = downloadedPath
 			}
 		}
 	}
 
 	// 如果原始URL下载失败，尝试其他方式下载
-	if len(themeData) == 0 {
-		// 方式3: 如果提供了GitHub仓库信息，尝试从GitHub最新release下载
-		// 这种方式允许用户只需提供owner和repo信息，系统会自动获取最新release的下载链接
+	if tempFile == "" {
 		if req.GitOwner != "" && req.GitRepo != "" {
-			// 从GitHub API获取下载链接
-			// 相当于: DOWNLOAD_URL=$(curl -s https://api.github.com/repos/owner/repo/releases/latest | jq -r ".assets[0].browser_download_url")
 			gitHubURL, err := getGitHubReleaseDownloadURL(req.GitOwner, req.GitRepo)
 			if err != nil {
 				api.RespondErrorInternal(c, http.StatusBadRequest, "从GitHub获取下载链接失败", err)
 				return
 			}
-
-			// 使用获取到的链接下载主题
-			themeData, err = downloadThemeFromURL(gitHubURL)
+			tempFile, err = downloadThemeToTempZip(gitHubURL, "downloaded_theme-")
 			if err != nil {
 				api.RespondErrorInternal(c, http.StatusBadRequest, "从GitHub下载主题失败", err)
 				return
 			}
-			// 保存下载链接，稍后更新到主题配置中
-			// downloadURL = gitHubURL
 		} else if req.URL != "" {
-			// 方式2: 如果提供了新URL，尝试从新URL下载
 			resolvedURL, err := resolveThemeDownloadURL(req.URL)
 			if err != nil {
 				api.RespondErrorInternal(c, http.StatusBadRequest, "从新URL下载主题失败", err)
 				return
 			}
-			themeData, err = downloadThemeFromURL(resolvedURL)
+			tempFile, err = downloadThemeToTempZip(resolvedURL, "downloaded_theme-")
 			if err != nil {
 				api.RespondErrorInternal(c, http.StatusBadRequest, "从新URL下载主题失败", err)
 				return
@@ -906,32 +996,8 @@ func UpdateTheme(c *gin.Context) {
 		}
 	}
 
-	// 如果没有成功下载主题数据
-	if len(themeData) == 0 {
+	if tempFile == "" {
 		api.RespondError(c, http.StatusBadRequest, "无法下载主题，请提供有效的URL或GitHub仓库信息")
-		return
-	}
-
-	// 到这里，我们已经成功获取了主题数据，可能是通过以下四种方式之一：
-	// 1. 原始URL直接下载
-	// 2. 原始URL是GitHub仓库，自动获取最新release下载
-	// 3. 用户提供的新URL下载
-	// 4. 用户提供的GitHub仓库信息，获取最新release下载
-
-	// 临时文件名
-	tempThemeFile, err := os.CreateTemp("", "downloaded_theme-*.zip")
-	if err != nil {
-		api.RespondErrorInternal(c, http.StatusInternalServerError, "创建临时文件失败", err)
-		return
-	}
-	tempFile := tempThemeFile.Name()
-	if _, err := tempThemeFile.Write(themeData); err != nil {
-		tempThemeFile.Close()
-		api.RespondErrorInternal(c, http.StatusInternalServerError, "保存文件失败", err)
-		return
-	}
-	if err := tempThemeFile.Close(); err != nil {
-		api.RespondErrorInternal(c, http.StatusInternalServerError, "保存文件失败", err)
 		return
 	}
 	defer os.Remove(tempFile)
@@ -985,7 +1051,7 @@ func peekThemeFromZip(zipPath string) (models.Theme, error) {
 
 	r, err := zip.OpenReader(zipPath)
 	if err != nil {
-		return themeInfo, fmt.Errorf("无法打开ZIP文件: %v", err)
+		return themeInfo, fmt.Errorf("无法打开ZIP文件，请确认文件格式有效")
 	}
 	defer r.Close()
 	if err := validateThemeArchiveMetadata(r.File); err != nil {
@@ -1020,6 +1086,9 @@ func peekThemeFromZip(zipPath string) (models.Theme, error) {
 	if !isValidThemeShort(themeInfo.Short) {
 		return themeInfo, fmt.Errorf("主题short字段格式无效，只允许字母、数字、下划线和连字符")
 	}
+	if err := validateThemePreviewPath(themeInfo.Preview); err != nil {
+		return themeInfo, err
+	}
 
 	return themeInfo, nil
 }
@@ -1045,27 +1114,10 @@ func ImportTheme(c *gin.Context) {
 		return
 	}
 
-	// 下载主题ZIP
-	themeData, err := downloadThemeFromURL(downloadURL)
+	// 流式下载主题ZIP到 0600 临时文件
+	tempFile, err := downloadThemeToTempZip(downloadURL, "import_theme-")
 	if err != nil {
 		api.RespondErrorInternal(c, http.StatusBadRequest, "下载主题失败", err)
-		return
-	}
-
-	// 保存到临时文件
-	tempThemeFile, err := os.CreateTemp("", "import_theme-*.zip")
-	if err != nil {
-		api.RespondErrorInternal(c, http.StatusInternalServerError, "创建临时文件失败", err)
-		return
-	}
-	tempFile := tempThemeFile.Name()
-	if _, err := tempThemeFile.Write(themeData); err != nil {
-		tempThemeFile.Close()
-		api.RespondErrorInternal(c, http.StatusInternalServerError, "保存文件失败", err)
-		return
-	}
-	if err := tempThemeFile.Close(); err != nil {
-		api.RespondErrorInternal(c, http.StatusInternalServerError, "保存文件失败", err)
 		return
 	}
 	defer os.Remove(tempFile)
@@ -1081,11 +1133,12 @@ func ImportTheme(c *gin.Context) {
 			return
 		}
 
-		// 检查是否已存在同名主题
+		// 检查是否已存在同名主题（统一走 resolveThemeDir）
 		exists := false
-		themeDir := filepath.Join("./data/theme", themeInfo.Short)
-		if _, err := os.Stat(themeDir); err == nil {
-			exists = true
+		if themeDir, dirErr := resolveThemeDir(themeInfo.Short); dirErr == nil {
+			if _, err := os.Stat(themeDir); err == nil {
+				exists = true
+			}
 		}
 
 		api.RespondSuccess(c, gin.H{
@@ -1106,7 +1159,11 @@ func ImportTheme(c *gin.Context) {
 	}
 
 	overwritten := false
-	themeDir := filepath.Join("./data/theme", themeInfo.Short)
+	themeDir, err := resolveThemeDir(themeInfo.Short)
+	if err != nil {
+		api.RespondError(c, http.StatusBadRequest, "主题标识不合法")
+		return
+	}
 	if _, err := os.Stat(themeDir); err == nil {
 		overwritten = true
 	}
@@ -1128,27 +1185,163 @@ func ImportTheme(c *gin.Context) {
 	api.RespondSuccessMessage(c, msg, installedTheme)
 }
 
+func loadThemeSchema(theme string) (models.Theme, bool, error) {
+	if theme == "default" {
+		raw, err := public.PublicFS.ReadFile("defaultTheme/wait-theme.json")
+		if err != nil {
+			return models.Theme{}, true, nil
+		}
+		var info models.Theme
+		if err := json.Unmarshal(raw, &info); err != nil {
+			return models.Theme{}, true, nil
+		}
+		return info, true, nil
+	}
+	themeDir, err := resolveThemeDir(theme)
+	if err != nil {
+		return models.Theme{}, false, err
+	}
+	configPath := filepath.Join(themeDir, "wait-theme.json")
+	if _, err := os.Stat(configPath); err != nil {
+		if os.IsNotExist(err) {
+			return models.Theme{}, false, nil
+		}
+		return models.Theme{}, false, err
+	}
+	info, err := loadThemeConfig(configPath)
+	if err != nil {
+		return models.Theme{}, true, err
+	}
+	return info, true, nil
+}
+
+func validateThemeSettingsPayload(themeInfo models.Theme, req map[string]any) error {
+	schemaByKey := make(map[string]models.ManagedThemeConfigurationItem)
+	if strings.EqualFold(strings.TrimSpace(themeInfo.Configuration.Type), "managed") && themeInfo.Configuration.Data != nil {
+		if raw, err := json.Marshal(themeInfo.Configuration.Data); err == nil {
+			var items []models.ManagedThemeConfigurationItem
+			if err := json.Unmarshal(raw, &items); err == nil {
+				for _, item := range items {
+					key := strings.TrimSpace(item.Key)
+					if key == "" || strings.EqualFold(strings.TrimSpace(item.Type), "title") {
+						continue
+					}
+					schemaByKey[key] = item
+				}
+			}
+		}
+	}
+
+	for key, val := range req {
+		if len(schemaByKey) > 0 {
+			item, ok := schemaByKey[key]
+			if !ok {
+				return fmt.Errorf("未知的主题配置项: %s", key)
+			}
+			itemType := strings.ToLower(strings.TrimSpace(item.Type))
+			switch itemType {
+			case "switch":
+				if _, ok := val.(bool); !ok {
+					return fmt.Errorf("配置项 %s 必须为布尔值", key)
+				}
+			case "number":
+				num, ok := val.(float64)
+				if !ok || math.IsNaN(num) || math.IsInf(num, 0) {
+					return fmt.Errorf("配置项 %s 必须为有效数字", key)
+				}
+			case "select":
+				str, ok := val.(string)
+				if !ok {
+					return fmt.Errorf("配置项 %s 必须为字符串", key)
+				}
+				if item.Options != "" {
+					allowed := false
+					for _, opt := range strings.Split(item.Options, ",") {
+						if strings.TrimSpace(opt) == str {
+							allowed = true
+							break
+						}
+					}
+					if !allowed {
+						return fmt.Errorf("配置项 %s 不在允许的选项范围内", key)
+					}
+				}
+			case "richtext":
+				str, ok := val.(string)
+				if !ok {
+					return fmt.Errorf("配置项 %s 必须为字符串", key)
+				}
+				if len(str) > maxCustomInjectionLength {
+					return fmt.Errorf("配置项 %s 长度超过上限", key)
+				}
+				if err := config.ValidateCustomHTML(str); err != nil {
+					return fmt.Errorf("配置项 %s 包含不安全的 HTML: %w", key, err)
+				}
+			case "string":
+				str, ok := val.(string)
+				if !ok {
+					return fmt.Errorf("配置项 %s 必须为字符串", key)
+				}
+				if len(str) > maxCustomInjectionLength {
+					return fmt.Errorf("配置项 %s 长度超过上限", key)
+				}
+				if strings.Contains(strings.ToLower(key), "html") {
+					if err := config.ValidateCustomHTML(str); err != nil {
+						return fmt.Errorf("配置项 %s 包含不安全的 HTML: %w", key, err)
+					}
+				}
+			}
+			continue
+		}
+
+		// Schema-less custom theme fallback: validate any HTML-like string field.
+		if str, ok := val.(string); ok {
+			if len(str) > maxCustomInjectionLength {
+				return fmt.Errorf("配置项 %s 长度超过上限", key)
+			}
+			if strings.Contains(strings.ToLower(key), "html") {
+				if err := config.ValidateCustomHTML(str); err != nil {
+					return fmt.Errorf("配置项 %s 包含不安全的 HTML: %w", key, err)
+				}
+			}
+		}
+	}
+	return nil
+}
+
 func UpdateThemeSettings(c *gin.Context) {
 	theme := c.Query("theme")
 	if theme == "" {
 		api.RespondError(c, http.StatusBadRequest, "主题名称不能为空")
 		return
 	}
-	// review-2026-11-30 P2-2: validate theme short identifier and handle DB save errors.
+	// review-2026-11-30 P2-2 / review-2026-12-10: verify theme exists on disk (or "default"),
+	// validate keys/types against wait-theme.json schema, and validate richtext/HTML fields.
 	if theme != "default" && !isValidThemeShort(theme) {
 		api.RespondError(c, http.StatusBadRequest, "主题标识不合法")
 		return
 	}
+	themeInfo, exists, err := loadThemeSchema(theme)
+	if err != nil {
+		api.RespondErrorInternal(c, http.StatusBadRequest, "读取主题配置失败", err)
+		return
+	}
+	if !exists {
+		api.RespondError(c, http.StatusNotFound, "主题不存在")
+		return
+	}
 
 	var req map[string]any
-
-	err := c.ShouldBindJSON(&req)
-	if err != nil {
+	if err := c.ShouldBindJSON(&req); err != nil {
 		api.RespondErrorInternal(c, http.StatusBadRequest, "参数错误", err)
 		return
 	}
-	db := dbcore.GetDBInstance()
+	if err := validateThemeSettingsPayload(themeInfo, req); err != nil {
+		api.RespondError(c, http.StatusBadRequest, err.Error())
+		return
+	}
 
+	db := dbcore.GetDBInstance()
 	data, err := json.Marshal(&req)
 	if err != nil {
 		api.RespondErrorInternal(c, http.StatusInternalServerError, "生成主题配置失败", err)

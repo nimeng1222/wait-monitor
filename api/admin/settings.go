@@ -98,6 +98,16 @@ func validateSettingsUpdate(cfg map[string]interface{}) error {
 		}
 	}
 
+	if rawTpl, exists := cfg[config.NotificationTemplateKey]; exists {
+		tpl, ok := rawTpl.(string)
+		if !ok {
+			return fmt.Errorf("%s must be a string", config.NotificationTemplateKey)
+		}
+		if len(tpl) > 8*1024 {
+			return fmt.Errorf("%s exceeds 8192 bytes", config.NotificationTemplateKey)
+		}
+	}
+
 	if value, exists := cfg[api.APIKeyScopeKey]; exists {
 		scope, ok := value.(string)
 		if !ok {
@@ -182,8 +192,26 @@ func prepareSettingsUpdate(cfg map[string]interface{}) (map[string]interface{}, 
 		if apiKey == "" {
 			prepared[config.ApiKeyHashKey] = ""
 		} else {
+			// review-2026-12-10 M-H3: enforce minimum API key strength.
+			if err := config.ValidateAPIKeyStrength(apiKey); err != nil {
+				return nil, err
+			}
 			prepared[config.ApiKeyHashKey] = config.HashAPIKey(apiKey)
 		}
+	}
+	if rawADK, exists := prepared[config.AutoDiscoveryKeyKey]; exists {
+		adk, ok := rawADK.(string)
+		if !ok {
+			return nil, fmt.Errorf("%s must be a string", config.AutoDiscoveryKeyKey)
+		}
+		adk = strings.TrimSpace(adk)
+		if adk != "" {
+			// review-2026-12-10 M-H3: enforce minimum auto-discovery key strength.
+			if err := config.ValidateAutoDiscoveryKeyStrength(adk); err != nil {
+				return nil, err
+			}
+		}
+		prepared[config.AutoDiscoveryKeyKey] = adk
 	}
 	return prepared, nil
 }
@@ -222,7 +250,11 @@ func GetSettings(c *gin.Context) {
 		return
 	}
 	delete(cst, config.ApiKeyHashKey)
+	// review-2026-12-10 M-H2: always mask secrets and report boolean configured flags.
 	cst[config.ApiKeyKey] = ""
+	cst["api_key_configured"] = config.IsAPIKeyConfigured()
+	cst[config.AutoDiscoveryKeyKey] = ""
+	cst["auto_discovery_key_configured"] = config.IsAutoDiscoveryKeyConfigured()
 
 	// 分享令牌不回显（review-2026-10-25 D3）：库里只有哈希，明文仅在创建响应
 	// 中出现一次；设置页改用派生字段判断"是否已生成/是否过期"。
@@ -240,6 +272,11 @@ func GetSettings(c *gin.Context) {
 
 // EditSettings 更新自定义配置
 func EditSettings(c *gin.Context) {
+	requesterUUID := api.RequesterUUIDFromContext(c)
+	if requesterUUID == "" {
+		api.RespondError(c, 401, "Unauthorized")
+		return
+	}
 	cfg := make(map[string]interface{})
 	if err := c.ShouldBindJSON(&cfg); err != nil {
 		api.RespondErrorInternal(c, 400, "Invalid or missing request body", err)
@@ -268,11 +305,6 @@ func EditSettings(c *gin.Context) {
 		connectionregistry.RevokeAPIKeyAdmins()
 	}
 
-	requesterUUID := api.RequesterUUIDFromContext(c)
-	if requesterUUID == "" {
-		api.RespondError(c, 401, "Unauthorized")
-		return
-	}
 	message := "update settings: "
 	for key := range cfg {
 		message += key + ", "
@@ -285,13 +317,13 @@ func EditSettings(c *gin.Context) {
 }
 
 func ClearAllRecords(c *gin.Context) {
-	records.DeleteAll()
-	tasks.DeleteAllPingRecords()
 	requesterUUID := api.RequesterUUIDFromContext(c)
 	if requesterUUID == "" {
 		api.RespondError(c, 401, "Unauthorized")
 		return
 	}
+	records.DeleteAll()
+	tasks.DeleteAllPingRecords()
 	auditlog.Log(c.ClientIP(), requesterUUID, "clear all records", "info")
 	api.RespondSuccess(c, nil)
 }

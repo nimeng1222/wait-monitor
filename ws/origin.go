@@ -1,11 +1,12 @@
 package ws
 
 import (
-	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"strings"
+
+	"github.com/wait/wait/utils/proxytrust"
 )
 
 func corsAllowlistRaw() string {
@@ -21,26 +22,8 @@ func OriginCheckDisabled() bool {
 	return strings.EqualFold(strings.TrimSpace(os.Getenv("WAIT_WS_DISABLE_ORIGIN")), "true")
 }
 
-func isTrustedProxyPeer(remoteAddr string) bool {
-	if strings.EqualFold(strings.TrimSpace(os.Getenv("WAIT_TRUST_PROXY_HEADERS")), "true") {
-		return true
-	}
-	remoteAddr = strings.TrimSpace(remoteAddr)
-	if remoteAddr == "" {
-		return false
-	}
-	host := remoteAddr
-	if parsedHost, _, err := net.SplitHostPort(remoteAddr); err == nil {
-		host = parsedHost
-	}
-	host = strings.Trim(host, "[]")
-	ip := net.ParseIP(host)
-	if ip == nil {
-		return false
-	}
-	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified()
-}
-
+// requestOriginScheme uses the unified proxytrust policy shared with utils.GetScheme
+// so HTTP and WebSocket proxy trust never diverge. review-2026-12-10
 func requestOriginScheme(r *http.Request) string {
 	if r == nil {
 		return "http"
@@ -48,24 +31,18 @@ func requestOriginScheme(r *http.Request) string {
 	if r.TLS != nil {
 		return "https"
 	}
-	if isTrustedProxyPeer(r.RemoteAddr) {
-		if proto := strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Proto"), ",")[0]); strings.EqualFold(proto, "https") {
-			return "https"
-		} else if strings.EqualFold(proto, "http") {
-			return "http"
+	if proxytrust.IsTrustedProxyPeer(r.RemoteAddr) {
+		if proto := proxytrust.ParseForwardedProto(r.Header.Get("X-Forwarded-Proto")); proto != "" {
+			return proto
 		}
-		if proto := strings.TrimSpace(r.Header.Get("X-Forwarded-Protocol")); strings.EqualFold(proto, "https") {
-			return "https"
-		} else if strings.EqualFold(proto, "http") {
-			return "http"
+		if proto := proxytrust.ParseForwardedProto(r.Header.Get("X-Forwarded-Protocol")); proto != "" {
+			return proto
 		}
 		if strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Ssl")), "on") {
 			return "https"
 		}
-		if proto := strings.TrimSpace(r.Header.Get("X-Url-Scheme")); strings.EqualFold(proto, "https") {
-			return "https"
-		} else if strings.EqualFold(proto, "http") {
-			return "http"
+		if proto := proxytrust.ParseForwardedProto(r.Header.Get("X-Url-Scheme")); proto != "" {
+			return proto
 		}
 	}
 	return "http"

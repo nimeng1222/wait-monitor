@@ -186,24 +186,21 @@ func DeleteOpenAIRelay(c *gin.Context) {
 }
 
 func GetOpenAIStatus(c *gin.Context) {
-	bundles, err := dmonitoring.ListOpenAIRelayStatusBundles()
+	now := time.Now()
+	sevenDaysAgo := now.Add(-7 * 24 * time.Hour)
+	twentyFourHoursAgo := now.Add(-24 * time.Hour)
+	// review-2026-12-10: batch-load all OpenAI relay status bundles and result windows
+	// in O(1) SQL queries instead of O(N*M) sequential queries.
+	bundles, windows, err := dmonitoring.GetOpenAIStatusBatch(twentyFourHoursAgo, sevenDaysAgo)
 	if err != nil {
 		api.RespondErrorInternal(c, http.StatusInternalServerError, "Failed to load API status", err)
 		return
 	}
-	now := time.Now()
-	sevenDaysAgo := now.Add(-7 * 24 * time.Hour)
-	twentyFourHoursAgo := now.Add(-24 * time.Hour)
 	views := make([]openAIRelayStatusView, 0, len(bundles))
 	for _, bundle := range bundles {
 		view := openAIRelayStatusView{ID: bundle.Relay.Id, Name: bundle.Relay.Name, Enabled: bundle.Relay.Enabled, Models: make([]openAIModelStatusView, 0, len(bundle.Checks))}
 		for _, check := range bundle.Checks {
-			window, err := dmonitoring.GetOpenAIResultWindow(check.Id, twentyFourHoursAgo, sevenDaysAgo)
-			if err != nil {
-				api.RespondErrorInternal(c, http.StatusInternalServerError, "Failed to load API status history", err)
-				return
-			}
-			modelView := buildModelStatus(check, bundle.Relay.Enabled, window)
+			modelView := buildModelStatus(check, bundle.Relay.Enabled, windows[check.Id])
 			view.Models = append(view.Models, modelView)
 		}
 		views = append(views, view)

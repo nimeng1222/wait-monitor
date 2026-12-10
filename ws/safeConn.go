@@ -58,6 +58,26 @@ func (sc *SafeConn) WriteJSON(v interface{}) error {
 	return sc.failWrite(sc.conn.WriteJSON(v))
 }
 
+// WriteClose sends a WebSocket close control frame with a bounded deadline and
+// closes the underlying connection. Safe for graceful shutdown. review-2026-12-10
+func (sc *SafeConn) WriteClose(code int, reason string, timeout time.Duration) error {
+	if sc == nil || sc.conn == nil {
+		return nil
+	}
+	if timeout <= 0 {
+		timeout = time.Second
+	}
+	sc.writeMu.Lock()
+	_ = sc.conn.SetWriteDeadline(time.Now().Add(timeout))
+	err := sc.conn.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(code, reason))
+	sc.writeMu.Unlock()
+	closeErr := sc.Close()
+	if err != nil {
+		return err
+	}
+	return closeErr
+}
+
 // failWrite 在写失败（包括写超时）时关闭连接，然后把错误原样返回。
 //
 // 只加超时是不够的：gorilla 在一次写错误之后连接就处于未定义状态，不能再复用；

@@ -10,10 +10,12 @@ RUN apk add --no-cache ca-certificates tzdata \
     && addgroup -S wait \
     && adduser -S -G wait wait
 
-COPY wait-${TARGETOS}-${TARGETARCH} /app/wait
+COPY --chown=root:root wait-${TARGETOS}-${TARGETARCH} /app/wait
 
-RUN chmod +x /app/wait \
-    && chown -R wait:wait /app
+RUN chmod 0755 /app/wait \
+    && mkdir -p /app/data \
+    && chown -R wait:wait /app/data \
+    && chmod 0700 /app/data
 
 ENV GIN_MODE=release
 ENV WAIT_DB_TYPE=sqlite

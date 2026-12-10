@@ -25,11 +25,13 @@ func NewGormLogger() *GormLogger {
 	return &GormLogger{
 		SlowThreshold:             200 * time.Millisecond,
 		IgnoreRecordNotFoundError: true,
+		// review-2026-12-10: default release builds to Warn (not Silent) so slow
+		// queries (>200ms) and DB errors remain visible in production.
 		LogLevel: func(hash string) gormlogger.LogLevel {
 			if hash == "unknown" {
 				return gormlogger.Info
 			}
-			return gormlogger.Silent
+			return gormlogger.Warn
 		}(wait_utils.VersionHash),
 	}
 }
@@ -79,24 +81,24 @@ func (l *GormLogger) Trace(ctx context.Context, begin time.Time, fc func() (stri
 
 	switch {
 	case err != nil && l.LogLevel >= gormlogger.Error && (!errors.Is(err, gorm.ErrRecordNotFound) || !l.IgnoreRecordNotFoundError):
-		msg := fmt.Sprintf("[%.3fms] [rows:%d] database query failed (%T) %s",
-			float64(elapsed.Nanoseconds())/1e6, rows, err, Gray("(%s)", fileWithLineNum))
+		msg := fmt.Sprintf("[%.3fms] [rows:%d] database query failed (%T) (%s)",
+			float64(elapsed.Nanoseconds())/1e6, rows, err, fileWithLineNum)
 		r := slog.NewRecord(time.Now(), slog.LevelError, msg, 0)
 		r.AddAttrs(slog.String("_group", "GORM"))
 		if handler.Enabled(ctx, r.Level) {
 			_ = handler.Handle(ctx, r)
 		}
 	case elapsed > l.SlowThreshold && l.SlowThreshold != 0 && l.LogLevel >= gormlogger.Warn:
-		msg := fmt.Sprintf("[%.3fms] [rows:%d] slow database query %s",
-			float64(elapsed.Nanoseconds())/1e6, rows, Gray("(%s)", fileWithLineNum))
+		msg := fmt.Sprintf("[%.3fms] [rows:%d] slow database query (%s)",
+			float64(elapsed.Nanoseconds())/1e6, rows, fileWithLineNum)
 		r := slog.NewRecord(time.Now(), slog.LevelWarn, msg, 0)
 		r.AddAttrs(slog.String("_group", "GORM"))
 		if handler.Enabled(ctx, r.Level) {
 			_ = handler.Handle(ctx, r)
 		}
 	case l.LogLevel >= gormlogger.Info:
-		msg := fmt.Sprintf("[%.3fms] [rows:%d] database query %s",
-			float64(elapsed.Nanoseconds())/1e6, rows, Gray("(%s)", fileWithLineNum))
+		msg := fmt.Sprintf("[%.3fms] [rows:%d] database query (%s)",
+			float64(elapsed.Nanoseconds())/1e6, rows, fileWithLineNum)
 		r := slog.NewRecord(time.Now(), slog.LevelDebug, msg, 0)
 		r.AddAttrs(slog.String("_group", "GORM"))
 		if handler.Enabled(ctx, r.Level) {

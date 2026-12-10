@@ -16,6 +16,7 @@ jobs:
   # Job to enable Auto-Merge for the PR
   auto-merge:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     # Only run for open same-repo PRs from dev to main with exact automerge-approved label
     if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'dev' && github.base_ref == 'main' && !github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'automerge-approved')
 

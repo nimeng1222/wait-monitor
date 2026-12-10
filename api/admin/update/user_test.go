@@ -131,3 +131,80 @@ func TestUpdateUserRateLimitsCurrentPasswordAndRemovesInitialCredentials(t *test
 		t.Fatalf("expected initial-admin-credentials.json to be deleted after password change, stat err=%v", err)
 	}
 }
+
+func TestUpdateUserBlocksAPIKeyForUsernameAndRequiresActorPasswordForOtherUser(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	_ = dbcore.GetDBInstance()
+	passwordChangeLimiter.ResetForTests()
+	t.Cleanup(passwordChangeLimiter.ResetForTests)
+
+	actorUser, err := accounts.CreateAccount("actor-admin-u1", "actor-pass-123")
+	if err != nil {
+		t.Fatalf("create actor: %v", err)
+	}
+	targetUser, err := accounts.CreateAccount("target-admin-u2", "target-pass-123")
+	if err != nil {
+		t.Fatalf("create target: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = accounts.DeleteAccountByUsername("actor-admin-u1")
+		_ = accounts.DeleteAccountByUsername("target-admin-u2")
+		_ = accounts.DeleteAccountByUsername("renamed-target")
+	})
+
+	// 1. API key cannot even change username (not just password).
+	apiRouter := gin.New()
+	apiRouter.POST("/api/admin/update/user", func(c *gin.Context) {
+		c.Set("api_key", "some-key")
+		c.Set("uuid", actorUser.UUID)
+		UpdateUser(c)
+	})
+	body, _ := json.Marshal(map[string]any{"uuid": targetUser.UUID, "username": "hijacked-name"})
+	req := httptest.NewRequest(http.MethodPost, "/api/admin/update/user", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	apiRouter.ServeHTTP(w, req)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("expected API key username update to return 403, got %d: %s", w.Code, w.Body.String())
+	}
+
+	// 2. Empty actor UUID is rejected BEFORE mutating DB.
+	anonRouter := gin.New()
+	anonRouter.POST("/api/admin/update/user", UpdateUser)
+	req2 := httptest.NewRequest(http.MethodPost, "/api/admin/update/user", bytes.NewReader(body))
+	req2.Header.Set("Content-Type", "application/json")
+	w2 := httptest.NewRecorder()
+	anonRouter.ServeHTTP(w2, req2)
+	if w2.Code != http.StatusUnauthorized {
+		t.Fatalf("expected missing actor to return 401, got %d", w2.Code)
+	}
+	reloaded, err := accounts.GetUserByUUID(targetUser.UUID)
+	if err != nil || reloaded.Username != "target-admin-u2" {
+		t.Fatalf("target user was mutated despite missing actor: %+v err=%v", reloaded, err)
+	}
+
+	// 3. Modifying another admin requires actor's own current_password.
+	multiRouter := gin.New()
+	multiRouter.POST("/api/admin/update/user", func(c *gin.Context) {
+		c.Set("uuid", actorUser.UUID)
+		UpdateUser(c)
+	})
+	doMulti := func(payload map[string]any) *httptest.ResponseRecorder {
+		b, _ := json.Marshal(payload)
+		r := httptest.NewRequest(http.MethodPost, "/api/admin/update/user", bytes.NewReader(b))
+		r.Header.Set("Content-Type", "application/json")
+		r.RemoteAddr = "198.51.100.88:1234"
+		rec := httptest.NewRecorder()
+		multiRouter.ServeHTTP(rec, r)
+		return rec
+	}
+	if rec := doMulti(map[string]any{"uuid": targetUser.UUID, "password": "new-target-pass"}); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected missing actor current_password to return 400, got %d", rec.Code)
+	}
+	if rec := doMulti(map[string]any{"uuid": targetUser.UUID, "password": "new-target-pass", "current_password": "target-pass-123"}); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected wrong actor current_password to return 403, got %d", rec.Code)
+	}
+	if rec := doMulti(map[string]any{"uuid": targetUser.UUID, "password": "new-target-pass", "current_password": "actor-pass-123"}); rec.Code != http.StatusOK {
+		t.Fatalf("expected valid actor current_password to succeed, got %d: %s", rec.Code, rec.Body.String())
+	}
+}

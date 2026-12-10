@@ -78,12 +78,14 @@ type SyntheticCheck struct {
 }
 
 type SyntheticResult struct {
+	// review-2026-12-10: removed redundant single-column indexes on check_id, success, status;
+	// composite indexes in dbcore.go cover all query patterns.
 	Id              uint      `json:"id" gorm:"primaryKey;autoIncrement"`
-	CheckID         uint      `json:"check_id" gorm:"not null;index"`
+	CheckID         uint      `json:"check_id" gorm:"not null"`
 	CheckedAt       LocalTime `json:"checked_at" gorm:"not null;index"`
-	Success         bool      `json:"success" gorm:"not null;index"`
+	Success         bool      `json:"success" gorm:"not null"`
 	LatencyMS       int64     `json:"latency_ms" gorm:"not null;default:0"`
-	Status          string    `json:"status" gorm:"type:varchar(32);not null;default:'';index"`
+	Status          string    `json:"status" gorm:"type:varchar(32);not null;default:''"`
 	HTTPStatus      int       `json:"http_status" gorm:"not null;default:0"`
 	Message         string    `json:"message" gorm:"type:text"`
 	CertificateEnds LocalTime `json:"certificate_ends"`

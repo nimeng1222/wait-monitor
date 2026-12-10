@@ -7,7 +7,16 @@ import (
 )
 
 func loadHiddenClientMap() (map[string]bool, error) {
-	return dbclients.GetHiddenClientUUIDMap()
+	// review-2026-12-10: reuse cached hidden client set invalidated on client mutations.
+	cached, err := dbclients.GetHiddenClientUUIDMapCached()
+	if err != nil {
+		return nil, err
+	}
+	hidden := make(map[string]bool, len(cached))
+	for uuid := range cached {
+		hidden[uuid] = true
+	}
+	return hidden, nil
 }
 
 func requesterCanViewHiddenClients(c *gin.Context) bool {

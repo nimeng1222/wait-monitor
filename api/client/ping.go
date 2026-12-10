@@ -48,7 +48,9 @@ func UploadPingResult(c *gin.Context) {
 		Value:  req.Value,
 		Time:   models.FromTime(req.FinishedAt),
 	}
-	if err := tasks.SavePingRecord(record); err != nil {
+	// review-2026-12-10: enqueue ping records for batched persistence; handle
+	// full queue gracefully with a rate-limited warning without breaking alerting.
+	if err := savePingRecordAsyncFn(record); err != nil {
 		if errors.Is(err, tasks.ErrInvalidPingResult) {
 			api.RespondError(c, 400, err.Error())
 			return
@@ -57,8 +59,12 @@ func UploadPingResult(c *gin.Context) {
 			api.RespondError(c, 429, err.Error())
 			return
 		}
-		api.RespondErrorInternal(c, http.StatusInternalServerError, "Failed to save ping result", err)
-		return
+		if errors.Is(err, tasks.ErrPingQueueFull) {
+			logPingQueueFullWarn("rest", clientUUID)
+		} else {
+			api.RespondErrorInternal(c, http.StatusInternalServerError, "Failed to save ping result", err)
+			return
+		}
 	}
 	if err := dmonitoring.RecordPingResult(req.TaskID, clientUUID, req.Value, time.Now()); err != nil {
 		api.RespondErrorInternal(c, http.StatusInternalServerError, "Failed to record ping incident", err)

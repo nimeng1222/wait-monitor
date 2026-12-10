@@ -2,13 +2,10 @@ package public
 
 import (
 	"net/http"
-	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/wait/wait/api"
-	"github.com/wait/wait/config"
 	"github.com/wait/wait/database"
-	"github.com/wait/wait/utils/sharetoken"
 )
 
 func GetPublicSettings(c *gin.Context) {
@@ -18,29 +15,8 @@ func GetPublicSettings(c *gin.Context) {
 		api.RespondErrorInternal(c, http.StatusInternalServerError, "Failed to get public settings", e)
 		return
 	}
-	// 临时访问许可
-	if func() bool {
-		tempKey, err := c.Cookie("temp_key")
-		if err != nil {
-			return false
-		}
-
-		tempKeyExpireTime, err := config.GetAs[int64]("tempory_share_token_expire_at", 0)
-		if err != nil {
-			return false
-		}
-		allowTempKey, err := config.GetAs[string]("tempory_share_token", "")
-		if err != nil {
-			return false
-		}
-
-		// 存储值可能是哈希（新格式）或历史明文令牌（review-2026-10-25 D3）。
-		if !sharetoken.MatchesStored(tempKey, allowTempKey) {
-			return false
-		}
-		now := time.Now().Unix()
-		return tempKeyExpireTime > now
-	}() {
+	// 临时访问许可（review-2026-12-10 M-M5: share rate-limited api.ValidateTempKeyCookie）
+	if api.ValidateTempKeyCookie(c) {
 		p["private_site"] = false
 	}
 	api.RespondSuccess(c, p)

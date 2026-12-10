@@ -27,23 +27,71 @@ import (
 const (
 	rpcResponseQueueSize             = 128
 	rpcMaxInFlightCalls              = 64
+	maxRPCBatchSize                  = 20 // review-2026-12-10 M-M8: cap HTTP JSON-RPC batch size
 	legacyJSONRPCQueryTokenTransport = "WAIT_ALLOW_LEGACY_JSONRPC_QUERY_TOKEN"
 )
 
-var rpcWebSocketQuota = streamlimit.New(streamlimit.Limits{
-	Window:                        time.Minute,
-	MaxConnectionsGlobal:          256,
-	MaxConnectionsPerKey:          16,
-	MaxMessagesPerConnection:      180,
-	MaxMessagesPerKey:             720,
-	MaxMessagesGlobal:             20_000,
-	MaxResponseBytesPerConnection: 32 << 20,
-	MaxResponseBytesPerKey:        128 << 20,
-	MaxResponseBytesGlobal:        1 << 30,
-	MaxCostPerConnection:          600,
-	MaxCostPerKey:                 2400,
-	MaxCostGlobal:                 50_000,
-})
+var (
+	rpcWebSocketQuota = streamlimit.New(streamlimit.Limits{
+		Window:                        time.Minute,
+		MaxConnectionsGlobal:          256,
+		MaxConnectionsPerKey:          16,
+		MaxMessagesPerConnection:      180,
+		MaxMessagesPerKey:             720,
+		MaxMessagesGlobal:             20_000,
+		MaxResponseBytesPerConnection: 32 << 20,
+		MaxResponseBytesPerKey:        128 << 20,
+		MaxResponseBytesGlobal:        1 << 30,
+		MaxCostPerConnection:          600,
+		MaxCostPerKey:                 2400,
+		MaxCostGlobal:                 50_000,
+	})
+
+	// review-2026-12-10 M-M8: dedicated admin RPC WebSocket quota prevents anonymous
+	// guests from starving admin console connections.
+	adminRPCWebSocketQuota = streamlimit.New(streamlimit.Limits{
+		Window:                        time.Minute,
+		MaxConnectionsGlobal:          64,
+		MaxConnectionsPerKey:          32,
+		MaxMessagesPerConnection:      600,
+		MaxMessagesPerKey:             2400,
+		MaxMessagesGlobal:             40_000,
+		MaxResponseBytesPerConnection: 64 << 20,
+		MaxResponseBytesPerKey:        256 << 20,
+		MaxResponseBytesGlobal:        1 << 30,
+		MaxCostPerConnection:          3000,
+		MaxCostPerKey:                 12_000,
+		MaxCostGlobal:                 100_000,
+	})
+
+	// review-2026-12-10 M-M8: per-IP HTTP JSON-RPC cost quota charged per item in
+	// single and batch POST requests, with a dedicated admin pool.
+	rpcHTTPQuota = streamlimit.New(streamlimit.Limits{
+		Window:               time.Minute,
+		MaxConnectionsGlobal: 512,
+		MaxConnectionsPerKey: 32,
+		MaxCostPerConnection: 600,
+		MaxCostPerKey:        2400,
+		MaxCostGlobal:        50_000,
+	})
+	adminRPCHTTPQuota = streamlimit.New(streamlimit.Limits{
+		Window:               time.Minute,
+		MaxConnectionsGlobal: 128,
+		MaxConnectionsPerKey: 64,
+		MaxCostPerConnection: 3000,
+		MaxCostPerKey:        12_000,
+		MaxCostGlobal:        100_000,
+	})
+)
+
+func isJSONContentTypeHeader(ct string) bool {
+	ct = strings.TrimSpace(ct)
+	if ct == "" {
+		return false
+	}
+	mediaType, _, _ := strings.Cut(ct, ";")
+	return strings.EqualFold(strings.TrimSpace(mediaType), "application/json")
+}
 
 var allowLegacyJSONRPCQueryToken = func() bool {
 	return strings.EqualFold(os.Getenv(legacyJSONRPCQueryTokenTransport), "true")
@@ -432,7 +480,11 @@ func OnRpcRequest(c *gin.Context) {
 
 	// GET -> WebSocket
 	if c.Request.Method == http.MethodGet {
-		quotaLease, admitted := rpcWebSocketQuota.Acquire(c.ClientIP())
+		wsQuotaPool := rpcWebSocketQuota
+		if api.GetRole(c) == api.RoleAdmin {
+			wsQuotaPool = adminRPCWebSocketQuota
+		}
+		quotaLease, admitted := wsQuotaPool.Acquire(c.ClientIP())
 		if !admitted {
 			api.RespondError(c, http.StatusTooManyRequests, "Too many RPC WebSocket connections")
 			return
@@ -461,6 +513,10 @@ func OnRpcRequest(c *gin.Context) {
 		// writer.close() also closes conn before waiting on <-w.done so a stalled
 		// WriteMessage cannot deadlock shutdown.
 		defer conn.Close()
+		unregisterActiveWS := ws.RegisterActiveWS(func() {
+			ws.SendGoingAway(conn)
+		})
+		defer unregisterActiveWS()
 		authorized, releaseAuthorization := api.NewStreamAuthorization(c, func() { _ = conn.Close() })
 		defer releaseAuthorization()
 		// 不让已撤销的身份登记为推送订阅者。review-2026-10-24 S02
@@ -516,6 +572,12 @@ func OnRpcRequest(c *gin.Context) {
 		api.RespondError(c, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
+	// review-2026-12-10 M-M8: require application/json Content-Type on POST /api/rpc2
+	// to block simple cross-site form/text CSRF submissions.
+	if !isJSONContentTypeHeader(c.GetHeader("Content-Type")) {
+		api.RespondError(c, http.StatusUnsupportedMediaType, "Content-Type must be application/json")
+		return
+	}
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 1<<20) // 1MB
 	body, err := io.ReadAll(c.Request.Body)
 	if err != nil {
@@ -528,7 +590,31 @@ func OnRpcRequest(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, jerr.Response())
 		return
 	}
+	// review-2026-12-10 M-M8: cap batch length and charge rpcRequestCost per item.
+	if len(requests) > maxRPCBatchSize {
+		c.JSON(http.StatusBadRequest, rpc.ErrorResponse(nil, rpc.InvalidRequest, "JSON-RPC batch size exceeds maximum limit", nil))
+		return
+	}
 	permissionGroup := detectPermissionGroup(c)
+	httpQuotaPool := rpcHTTPQuota
+	if permissionGroup == "admin" {
+		httpQuotaPool = adminRPCHTTPQuota
+	}
+	httpLease, admitted := httpQuotaPool.Acquire(c.ClientIP())
+	if !admitted {
+		api.RespondError(c, http.StatusTooManyRequests, "Too many RPC requests")
+		return
+	}
+	defer httpLease.Release()
+	var totalCost int64
+	for _, rreq := range requests {
+		totalCost += rpcRequestCost(rreq)
+	}
+	if !httpLease.AllowCost(totalCost) {
+		api.RespondError(c, http.StatusTooManyRequests, "RPC cost quota exceeded")
+		return
+	}
+
 	meta := buildContextMeta(c, permissionGroup)
 	trimmedBody := bytes.TrimSpace(body)
 	isBatch := len(trimmedBody) > 0 && trimmedBody[0] == '['

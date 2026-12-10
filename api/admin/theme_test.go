@@ -2,14 +2,20 @@ package admin
 
 import (
 	"archive/zip"
+	"bytes"
 	"context"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/gin-gonic/gin"
+	"github.com/wait/wait/database/dbcore"
 	"github.com/wait/wait/utils/httpguard"
 )
 
@@ -381,5 +387,122 @@ func TestResolveThemeDownloadURLRejectsHTTPGitHubRepoByDefault(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "only https theme URLs are allowed") {
 		t.Fatalf("expected https-only error, got %v", err)
+	}
+}
+
+func TestThemeRedirectPolicyBlocksHTTPSDowngradeEvenWhenInsecureAllowed(t *testing.T) {
+	prev := allowInsecureThemeImport
+	allowInsecureThemeImport = func() bool { return true }
+	t.Cleanup(func() { allowInsecureThemeImport = prev })
+
+	prevReq := &http.Request{URL: &url.URL{Scheme: "https", Host: "example.com", Path: "/theme.zip"}}
+	nextReq := &http.Request{URL: &url.URL{Scheme: "http", Host: "example.com", Path: "/theme.zip"}}
+	if err := themeRedirectPolicy(nextReq, []*http.Request{prevReq}); err == nil {
+		t.Fatal("expected https->http redirect downgrade to be rejected even when allowInsecureThemeImport is true")
+	}
+}
+
+func TestThemeExtractionHardeningPermissionsNonRegularBackslashAndPreview(t *testing.T) {
+	// Reject backslashes and null bytes in archive entry names.
+	for _, bad := range []string{`assets\evil.js`, "assets/bad\x00.js"} {
+		if _, err := sanitizeThemeArchivePath(bad); err == nil {
+			t.Fatalf("expected %q to be rejected", bad)
+		}
+	}
+
+	// Reject non-regular files (FIFO) and strip dangerous mode bits from regular files.
+	fifoZip := filepath.Join(t.TempDir(), "fifo.zip")
+	f, err := os.Create(fifoZip)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := zip.NewWriter(f)
+	h := &zip.FileHeader{Name: "assets/pipe", Method: zip.Store}
+	h.SetMode(os.ModeNamedPipe | 0o600)
+	if _, err := zw.CreateHeader(h); err != nil {
+		t.Fatal(err)
+	}
+	zw.Close()
+	f.Close()
+	if err := extractThemeArchiveEntries(openThemeZipEntries(t, fifoZip), t.TempDir()); err == nil {
+		t.Fatal("expected FIFO entry to be rejected")
+	}
+
+	// Regular file with 0o777 mode in ZIP must be extracted with fixed 0o644.
+	permZip := filepath.Join(t.TempDir(), "perm.zip")
+	pf, err := os.Create(permZip)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pzw := zip.NewWriter(pf)
+	ph := &zip.FileHeader{Name: "dist/app.js", Method: zip.Store}
+	ph.SetMode(0o777)
+	pw, _ := pzw.CreateHeader(ph)
+	_, _ = io.WriteString(pw, "console.log(1);")
+	pzw.Close()
+	pf.Close()
+	dst := t.TempDir()
+	if err := extractThemeArchiveEntries(openThemeZipEntries(t, permZip), dst); err != nil {
+		t.Fatalf("extract regular file: %v", err)
+	}
+	info, err := os.Stat(filepath.Join(dst, "dist", "app.js"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm()&0o111 != 0 || info.Mode().Perm()&0o022 != 0 {
+		t.Fatalf("expected safe non-executable non-group/world-writable file perms, got %#o", info.Mode().Perm())
+	}
+
+	// Preview path validation.
+	for _, badPreview := range []string{"../evil.png", "/abs.png", `a\b.png`, "https://evil.com/x.png", "preview.html", "preview.png?x=1", "preview.png#hash"} {
+		if err := validateThemePreviewPath(badPreview); err == nil {
+			t.Fatalf("expected bad preview %q to be rejected", badPreview)
+		}
+	}
+	for _, goodPreview := range []string{"", "preview.png", "dist/preview.svg", "assets/img.webp"} {
+		if err := validateThemePreviewPath(goodPreview); err != nil {
+			t.Fatalf("expected valid preview %q to pass, got %v", goodPreview, err)
+		}
+	}
+}
+
+func TestUpdateThemeSettingsValidatesExistenceSchemaAndRichtextHTML(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	_ = dbcore.GetDBInstance()
+
+	router := gin.New()
+	router.POST("/theme/settings", UpdateThemeSettings)
+
+	send := func(theme, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/theme/settings?theme="+theme, bytes.NewBufferString(body))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		return w
+	}
+
+	// Non-existent theme -> 404.
+	if w := send("nonexistent-theme-xyz", `{}`); w.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for nonexistent theme, got %d: %s", w.Code, w.Body.String())
+	}
+
+	// Unknown key on default theme -> 400.
+	if w := send("default", `{"unknownField":"x"}`); w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for unknown schema key, got %d: %s", w.Code, w.Body.String())
+	}
+
+	// Unsafe HTML in richtext field customFooterHtml -> 400.
+	if w := send("default", `{"customFooterHtml":"<script>alert(1)</script>"}`); w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for XSS in richtext field, got %d: %s", w.Code, w.Body.String())
+	}
+
+	// Invalid select option -> 400.
+	if w := send("default", `{"defaultColorTheme":"not-an-option"}`); w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid select option, got %d: %s", w.Code, w.Body.String())
+	}
+
+	// Valid settings -> 200.
+	if w := send("default", `{"defaultColorTheme":"obsidian","showIpTagsInCard":true,"mainContentWidth":95,"customFooterHtml":"<p>Safe footer</p>"}`); w.Code != http.StatusOK {
+		t.Fatalf("expected 200 for valid default theme settings, got %d: %s", w.Code, w.Body.String())
 	}
 }

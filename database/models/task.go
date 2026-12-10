@@ -8,7 +8,7 @@ type Task struct {
 	RiskLevel   string       `json:"risk_level" gorm:"type:varchar(16)"`
 	RequestedBy string       `json:"requested_by" gorm:"type:varchar(36);index"`
 	RequestIP   string       `json:"request_ip" gorm:"type:varchar(45)"`
-	CreatedAt   LocalTime    `json:"created_at" gorm:"type:timestamp"`
+	CreatedAt   LocalTime    `json:"created_at" gorm:"type:timestamp;index"` // review-2026-12-10: index for retention cleanup
 	Results     []TaskResult `json:"results,omitempty" gorm:"foreignKey:TaskId;references:TaskId;constraint:OnDelete:CASCADE,OnUpdate:CASCADE"`
 }
 
@@ -19,5 +19,5 @@ type TaskResult struct {
 	Result     string     `json:"result" gorm:"type:longtext"`
 	ExitCode   *int       `json:"exit_code" gorm:"type:int"`
 	FinishedAt *LocalTime `json:"finished_at" gorm:"type:timestamp"`
-	CreatedAt  LocalTime  `json:"created_at" gorm:"type:timestamp"`
+	CreatedAt  LocalTime  `json:"created_at" gorm:"type:timestamp;index"` // review-2026-12-10: index for retention cleanup
 }

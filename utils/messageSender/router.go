@@ -557,7 +557,8 @@ func safeSend(provider factory.IMessageSender, event models.EventMessage, applyT
 }
 
 // notificationTemplate returns the configured plain-text template, falling back
-// to the historical default when unset or unreadable.
+// to the historical default when unset or unreadable, capped at 8 KiB.
+// review-2026-12-10
 func notificationTemplate() string {
 	const legacyDefault = "{{emoji}}{{emoji}}{{emoji}}\nEvent: {{event}}\nClients: {{client}}\nMessage: {{message}}\nTime: {{time}}"
 	if !config.Initialized() {
@@ -566,6 +567,9 @@ func notificationTemplate() string {
 	template, err := config.GetAs[string](config.NotificationTemplateKey, legacyDefault)
 	if err != nil || template == "" {
 		return legacyDefault
+	}
+	if len(template) > maxNotificationTemplateBytes {
+		return template[:maxNotificationTemplateBytes]
 	}
 	return template
 }
@@ -651,12 +655,13 @@ func SendTextMessageRouted(delivery TextDelivery) (DeliveryStatus, error) {
 
 // SendVia delivers a plain text message through one named provider directly,
 // bypassing routing. Used by the admin test endpoint.
+// review-2026-12-10: scrub credentials/URLs from errors on direct SendVia too.
 func SendVia(name, message, title string) error {
 	provider, ok := ProviderInstance(name)
 	if !ok {
 		return fmt.Errorf("provider %s is not loaded", name)
 	}
-	return safeSend(provider, models.EventMessage{Event: title, Message: message, Time: nowFn()}, false)
+	return scrubSendError(safeSend(provider, models.EventMessage{Event: title, Message: message, Time: nowFn()}, false))
 }
 
 // SourceForEvent maps an event name to a route source, honouring an explicit

@@ -29,15 +29,22 @@ func GetPublicPingTasks(c *gin.Context) {
 		return
 	}
 
-	publicTasks := make([]PublicPingTask, len(tasks))
-	for i, task := range tasks {
-		publicTasks[i] = PublicPingTask{
+	canViewHidden := requesterCanViewHiddenClients(c)
+	publicTasks := make([]PublicPingTask, 0, len(tasks))
+	for _, task := range tasks {
+		visibleClients := filterVisibleClientIDs(task.Clients, hiddenMap)
+		// review-2026-12-10: omit ping tasks whose non-empty client list contains
+		// exclusively hidden nodes when queried by non-admin callers.
+		if !canViewHidden && len(task.Clients) > 0 && len(visibleClients) == 0 {
+			continue
+		}
+		publicTasks = append(publicTasks, PublicPingTask{
 			Id:       task.Id,
 			Name:     task.Name,
-			Clients:  filterVisibleClientIDs(task.Clients, hiddenMap),
+			Clients:  visibleClients,
 			Type:     task.Type,
 			Interval: task.Interval,
-		}
+		})
 	}
 
 	api.RespondSuccess(c, publicTasks)

@@ -12,13 +12,22 @@ import (
 	"github.com/wait/wait/cmd/flags"
 	"github.com/wait/wait/database/accounts"
 	"github.com/wait/wait/database/auditlog"
+	"github.com/wait/wait/database/dbcore"
+	"github.com/wait/wait/database/records"
+	"github.com/wait/wait/database/tasks"
 	"github.com/wait/wait/database/trafficstate"
 	"github.com/wait/wait/utils/cloudflared"
+	"github.com/wait/wait/ws"
 )
 
 var (
+	closeWSGoingAwayFn   = ws.CloseAllGoingAway
+	stopPingWriterFn     = tasks.StopPingRecordWriter
 	flushClientReportsFn = api.SaveClientReportToDB
 	flushTrafficStateFn  = trafficstate.FlushDirty
+	runDBOptimizeFn      = dbcore.RunOptimize
+	checkpointWALFn      = records.CheckpointWALTruncate
+	closeDBFn            = dbcore.CloseDB
 )
 
 const (
@@ -38,8 +47,9 @@ func newHTTPServer(addr string, handler http.Handler) *http.Server {
 }
 
 // listenAndServe starts the HTTP server and blocks until the stop context is
-// cancelled or a fatal listen error occurs. On shutdown it flushes state and
-// gives in-flight requests up to 5 seconds to complete.
+// cancelled or a fatal listen error occurs. On shutdown it sends GoingAway
+// frames to active WebSocket connections, drains in-flight HTTP requests,
+// flushes async writers and caches, checkpoints SQLite WAL, and closes the DB.
 func listenAndServe(r *gin.Engine, stopCtx context.Context, stop context.CancelFunc) error {
 	srv := newHTTPServer(flags.Listen, r)
 	log.Printf("Starting server on %s ...", flags.Listen)
@@ -61,13 +71,25 @@ func listenAndServe(r *gin.Engine, stopCtx context.Context, stop context.CancelF
 
 	stop()
 	OnShutdown()
+	// review-2026-12-10: notify all active WebSocket peers (agents, viewers, RPC2)
+	// with clean 1001 Going Away frames so hijacked connections close promptly.
+	closeWSGoingAwayFn()
+
 	ctx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer shutdownCancel()
 	shutdownErr := srv.Shutdown(ctx)
-	// review-2026-11-30 P2-5: wait for the periodic traffic flush loop to exit,
-	// then synchronously flush pending client reports and dirty traffic states
-	// AFTER srv.Shutdown has drained all in-flight agent requests.
+
+	// review-2026-11-30 P2-5 / review-2026-12-10: wait for background scheduled work
+	// and periodic traffic flush to exit, then drain async writers and caches
+	// AFTER srv.Shutdown has drained all in-flight HTTP requests.
 	waitTrafficFlush()
+	waitScheduledWork()
+
+	flushCtx, flushCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer flushCancel()
+	if err := stopPingWriterFn(flushCtx); err != nil {
+		log.Printf("Failed to stop ping record writer during shutdown: %v", err)
+	}
 	if err := flushClientReportsFn(); err != nil {
 		log.Printf("Failed to flush client reports during shutdown: %v", err)
 	}
@@ -79,6 +101,14 @@ func listenAndServe(r *gin.Engine, stopCtx context.Context, stop context.CancelF
 	// （两者异步化后，不 Close 会丢队列残留，review High）。
 	auditlog.Close()
 	accounts.CloseLatestWorker()
+	// review-2026-12-10: optimize SQLite planner stats, truncate WAL, and close DB pools.
+	runDBOptimizeFn()
+	if err := checkpointWALFn(); err != nil {
+		log.Printf("Failed to checkpoint SQLite WAL during shutdown: %v", err)
+	}
+	if err := closeDBFn(); err != nil {
+		log.Printf("Failed to close database during shutdown: %v", err)
+	}
 	if shutdownErr != nil {
 		return fmt.Errorf("server forced to shutdown: %w", shutdownErr)
 	}

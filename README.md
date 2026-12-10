@@ -49,8 +49,12 @@ Agent 的外部 IP 发现有独立的默认关闭选项，详见 Agent README。
 #### 1) 一键脚本部署（推荐）
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/nimeng1222/wait-release/v0.1.72/install-wait.sh -o install-wait.sh
-sudo bash install-wait.sh
+tmpdir="$(umask 077 && mktemp -d)"
+curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL \
+  https://raw.githubusercontent.com/nimeng1222/wait-release/v0.1.80/install-wait.sh \
+  -o "${tmpdir}/install-wait.sh"
+sudo bash "${tmpdir}/install-wait.sh"
+rm -rf "${tmpdir}"
 ```
 
 脚本提供交互菜单：安装 / 升级 / 卸载 / 查看状态与日志 / 重启 / 停止。
@@ -144,8 +148,12 @@ wait-monitor is a lightweight, self-hosted server monitoring system composed of 
 #### 1) One-click install script (recommended)
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/nimeng1222/wait-release/v0.1.72/install-wait.sh -o install-wait.sh
-sudo bash install-wait.sh
+tmpdir="$(umask 077 && mktemp -d)"
+curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL \
+  https://raw.githubusercontent.com/nimeng1222/wait-release/v0.1.80/install-wait.sh \
+  -o "${tmpdir}/install-wait.sh"
+sudo bash "${tmpdir}/install-wait.sh"
+rm -rf "${tmpdir}"
 ```
 
 The script opens an interactive menu: install / upgrade / uninstall / status & logs / restart / stop.

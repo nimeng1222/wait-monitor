@@ -13,6 +13,7 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -23,11 +24,26 @@ jobs:
           go-version: "1.26.11"
           cache-dependency-path: go.sum
 
+      - name: Cache Go tools (govulncheck, staticcheck)
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ~/go/bin
+          key: ${{ runner.os }}-go-tools-1.26.11-govulncheck-v1.6.0-staticcheck-v0.7.0
+
       - name: Run tests
         run: go test -race -coverprofile=coverage.out ./...
 
       - name: Run vet
         run: go vet ./...
+
+      - name: Run staticcheck
+        run: |
+          set -euo pipefail
+          STATICCHECK_BIN="$(go env GOPATH)/bin/staticcheck"
+          if [ ! -x "${STATICCHECK_BIN}" ]; then
+            go install honnef.co/go/tools/cmd/staticcheck@v0.7.0
+          fi
+          "${STATICCHECK_BIN}" ./...
 
       # 已知漏洞门禁（review-2026-07-26）。
       #
@@ -36,10 +52,14 @@ jobs:
       # 所以噪音很低，适合直接当门禁。
       - name: Run govulncheck
         run: |
+          set -euo pipefail
           # 固定版本而非 @latest：latest 会随上游发版漂移，同一 commit 在不同时间
           # 的 CI 结果可能不同（wait-agent-main 已同样处理）。
-          go install golang.org/x/vuln/cmd/govulncheck@v1.6.0
-          "$(go env GOPATH)/bin/govulncheck" ./...
+          GOVULNCHECK_BIN="$(go env GOPATH)/bin/govulncheck"
+          if [ ! -x "${GOVULNCHECK_BIN}" ]; then
+            go install golang.org/x/vuln/cmd/govulncheck@v1.6.0
+          fi
+          "${GOVULNCHECK_BIN}" ./...
 
       - name: Build
         run: go build -o /dev/null .

@@ -5,7 +5,6 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -19,9 +18,20 @@ import (
 )
 
 var (
-	hiddenClientMapLoader = dbclients.GetHiddenClientUUIDMap
-	hiddenClientMapNow    = time.Now
-	hiddenClientMapTTL    = 30 * time.Second
+	// review-2026-12-10: delegate directly to dbclients.GetHiddenClientUUIDMapCached
+	// (eliminating the duplicate 30s local cache in api/ws.go so hide/unhide mutations
+	// take effect immediately via clients.InvalidateClientCache).
+	hiddenClientMapLoader = func() (map[string]bool, error) {
+		cached, err := dbclients.GetHiddenClientUUIDMapCached()
+		if err != nil {
+			return nil, err
+		}
+		out := make(map[string]bool, len(cached))
+		for uuid := range cached {
+			out[uuid] = true
+		}
+		return out, nil
+	}
 
 	// wsReadDeadline 是客户端 WebSocket 读超时：超过该时长未收到消息则视为连接死亡（audit-L5）。
 	wsReadDeadline = 60 * time.Second
@@ -33,10 +43,6 @@ var (
 	// wsReadLimit 是 /api/clients 单帧读取上限。该端点未认证即可连接，协议只接受
 	// "get" / "get <uuid>"，64KB 已远超实际需要。review-2026-07-26 P1-5
 	wsReadLimit int64 = 64 << 10
-
-	hiddenClientMapCacheMu        sync.RWMutex
-	hiddenClientMapCache          map[string]bool
-	hiddenClientMapCacheExpiresAt time.Time
 
 	publicClientsWSQuota = streamlimit.New(streamlimit.Limits{
 		Window:                        time.Minute,
@@ -52,6 +58,23 @@ var (
 		MaxCostPerKey:                 2400,
 		MaxCostGlobal:                 40_000,
 	})
+
+	// review-2026-12-10 M-M8: dedicated admin WebSocket quota so anonymous guests
+	// saturating publicClientsWSQuota can never starve administrators.
+	adminClientsWSQuota = streamlimit.New(streamlimit.Limits{
+		Window:                        time.Minute,
+		MaxConnectionsGlobal:          64,
+		MaxConnectionsPerKey:          32,
+		MaxMessagesPerConnection:      600,
+		MaxMessagesPerKey:             2400,
+		MaxMessagesGlobal:             32_000,
+		MaxResponseBytesPerConnection: 64 << 20,
+		MaxResponseBytesPerKey:        256 << 20,
+		MaxResponseBytesGlobal:        1 << 30,
+		MaxCostPerConnection:          3000,
+		MaxCostPerKey:                 12_000,
+		MaxCostGlobal:                 100_000,
+	})
 )
 
 func cloneHiddenClientMap(input map[string]bool) map[string]bool {
@@ -66,28 +89,11 @@ func cloneHiddenClientMap(input map[string]bool) map[string]bool {
 }
 
 func getHiddenClientUUIDMapCached() (map[string]bool, error) {
-	now := hiddenClientMapNow()
-
-	hiddenClientMapCacheMu.RLock()
-	if hiddenClientMapCache != nil && now.Before(hiddenClientMapCacheExpiresAt) {
-		cached := cloneHiddenClientMap(hiddenClientMapCache)
-		hiddenClientMapCacheMu.RUnlock()
-		return cached, nil
-	}
-	hiddenClientMapCacheMu.RUnlock()
-
 	loaded, err := hiddenClientMapLoader()
 	if err != nil {
 		return nil, err
 	}
-	cloned := cloneHiddenClientMap(loaded)
-
-	hiddenClientMapCacheMu.Lock()
-	hiddenClientMapCache = cloneHiddenClientMap(cloned)
-	hiddenClientMapCacheExpiresAt = now.Add(hiddenClientMapTTL)
-	hiddenClientMapCacheMu.Unlock()
-
-	return cloned, nil
+	return cloneHiddenClientMap(loaded), nil
 }
 
 func sanitizeClientReport(report *common.Report) common.Report {
@@ -145,7 +151,12 @@ func GetClients(c *gin.Context) {
 		RespondError(c, http.StatusBadRequest, "Require WebSocket upgrade")
 		return
 	}
-	quotaLease, admitted := publicClientsWSQuota.Acquire(c.ClientIP())
+	isAdmin := GetRole(c) == RoleAdmin
+	quotaPool := publicClientsWSQuota
+	if isAdmin {
+		quotaPool = adminClientsWSQuota
+	}
+	quotaLease, admitted := quotaPool.Acquire(c.ClientIP())
 	if !admitted {
 		RespondError(c, http.StatusTooManyRequests, "Too many WebSocket connections")
 		return
@@ -153,7 +164,6 @@ func GetClients(c *gin.Context) {
 	defer quotaLease.Release()
 
 	hiddenMap := map[string]bool{}
-	isAdmin := GetRole(c) == RoleAdmin
 	if !isAdmin {
 		var err error
 		hiddenMap, err = getHiddenClientUUIDMapCached()
@@ -176,6 +186,11 @@ func GetClients(c *gin.Context) {
 		return
 	}
 	defer conn.Close()
+	unregisterActiveWS := ws.RegisterActiveWS(func() {
+		_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseGoingAway, "server shutting down"), time.Now().Add(time.Second))
+		_ = conn.Close()
+	})
+	defer unregisterActiveWS()
 	authorized, releaseAuthorization := NewStreamAuthorization(c, func() { _ = conn.Close() })
 	defer releaseAuthorization()
 	if !authorized() { // review-2026-10-24 S02

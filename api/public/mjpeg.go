@@ -9,18 +9,19 @@ import (
 	"image"
 	"image/color"
 	"image/jpeg"
+	"log"
 	"net/http"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/wait/wait/api/jsonRpc"
 	"github.com/wait/wait/api/publicnode"
 	conf "github.com/wait/wait/config"
+	"github.com/wait/wait/utils/streamlimit"
 	"golang.org/x/image/font"
 	"golang.org/x/image/font/basicfont"
 	"golang.org/x/image/font/opentype"
@@ -177,8 +178,12 @@ const (
 	maxTZOffsetHours = 14
 
 	// 同时在线的 MJPEG 流上限。每条流各自持有一个 goroutine + 2s ticker，
-	// 且这是未认证端点，必须有硬上限。review-2026-07-26 P0-2
-	maxConcurrentMjpegStreams = 16
+	// 且这是未认证端点，必须有硬上限。review-2026-07-26 P0-2 / review-2026-12-10 M-M8
+	maxConcurrentMjpegStreams      = 16
+	maxConcurrentMjpegStreamsPerIP = 2
+	maxAdminMjpegStreams           = 8
+	maxAdminMjpegStreamsPerIP      = 4
+	maxMjpegRenderRows             = 200 // review-2026-12-10 M-M8: bound RGBA canvas memory
 
 	// 单条流的最长存活时间与单帧写超时。两者共同保证并发名额一定会被回收：
 	// 没有它们，一个不读数据的客户端就能永久占住一个名额。review-2026-07-26 复审
@@ -216,8 +221,20 @@ func normalizeTZOffset(raw string) *int {
 	return &offset
 }
 
-// mjpegStreams 统计当前活跃的 MJPEG 流数量。
-var mjpegStreams atomic.Int64
+// review-2026-12-10 M-M8: enforce per-IP MJPEG stream limits for guests and
+// reserve dedicated admin slots so anonymous viewers cannot starve admins.
+var (
+	publicMjpegQuota = streamlimit.New(streamlimit.Limits{
+		Window:               time.Minute,
+		MaxConnectionsGlobal: maxConcurrentMjpegStreams,
+		MaxConnectionsPerKey: maxConcurrentMjpegStreamsPerIP,
+	})
+	adminMjpegQuota = streamlimit.New(streamlimit.Limits{
+		Window:               time.Minute,
+		MaxConnectionsGlobal: maxAdminMjpegStreams,
+		MaxConnectionsPerKey: maxAdminMjpegStreamsPerIP,
+	})
+)
 
 var (
 	// review-2026-11-30 P1-1: store the immutable parsed *opentype.Font instead of
@@ -354,15 +371,21 @@ func newRenderFontFaces(f *opentype.Font) (normalFace font.Face, boldFace font.F
 
 // MjpegLiveHandler 处理 MJPEG 流请求
 func MjpegLiveHandler(c *gin.Context) {
-	// 未认证的长连接端点：先占坑再干活，避免任意数量的并发流各自起
-	// goroutine + ticker。review-2026-07-26 P0-2
-	if mjpegStreams.Add(1) > maxConcurrentMjpegStreams {
-		mjpegStreams.Add(-1)
+	// 未认证的长连接端点：先按 IP + 全局占坑再干活，管理员使用独立配额池防止饥饿。
+	// review-2026-07-26 P0-2 / review-2026-12-10 M-M8
+	authScope := "guest"
+	quotaPool := publicMjpegQuota
+	if api.GetRole(c) == api.RoleAdmin {
+		authScope = "admin"
+		quotaPool = adminMjpegQuota
+	}
+	lease, admitted := quotaPool.Acquire(c.ClientIP())
+	if !admitted {
 		c.Header("Retry-After", "5")
 		c.String(http.StatusServiceUnavailable, "too many concurrent streams")
 		return
 	}
-	defer mjpegStreams.Add(-1)
+	defer lease.Release()
 
 	initFont()
 
@@ -395,7 +418,7 @@ func MjpegLiveHandler(c *gin.Context) {
 	defer ticker.Stop()
 
 	// 立即发送第一帧
-	if !writeFrameWithDeadline(rc, c.Writer, ctx, lang, tzOffset) {
+	if !writeFrameWithDeadlineScoped(rc, c.Writer, ctx, authScope, lang, tzOffset) {
 		return
 	}
 
@@ -407,7 +430,7 @@ func MjpegLiveHandler(c *gin.Context) {
 			if !authorized() {
 				return
 			}
-			if !writeFrameWithDeadline(rc, c.Writer, ctx, lang, tzOffset) {
+			if !writeFrameWithDeadlineScoped(rc, c.Writer, ctx, authScope, lang, tzOffset) {
 				return
 			}
 		}
@@ -420,14 +443,20 @@ func MjpegLiveHandler(c *gin.Context) {
 // 渲染锁 —— 于是这个"写超时"实际计的是"渲染 + 排队 + 写"，一次慢渲染就能把一个
 // 连接正常的观看者判死。review-2026-07-27 low
 func writeFrameWithDeadline(rc *http.ResponseController, w http.ResponseWriter, ctx context.Context, lang string, tzOffset *int) bool {
-	data, ok := renderFrameBytes(ctx, lang, tzOffset)
+	return writeFrameWithDeadlineScoped(rc, w, ctx, "guest", lang, tzOffset)
+}
+
+func writeFrameWithDeadlineScoped(rc *http.ResponseController, w http.ResponseWriter, ctx context.Context, authScope, lang string, tzOffset *int) bool {
+	data, ok := renderFrameBytesScoped(ctx, authScope, lang, tzOffset)
 	if !ok {
 		return false
 	}
 	// SetWriteDeadline 在某些 ResponseWriter 包装下不被支持，此时退化为无超时行为
 	// （仍受 maxMjpegStreamDuration 兜底），不应因此中断服务。
 	_ = rc.SetWriteDeadline(time.Now().Add(mjpegFrameWriteDeadline))
-	writeMJPEGFrame(w, data)
+	if err := writeMJPEGFrame(w, data); err != nil {
+		return false
+	}
 	if err := rc.Flush(); err != nil {
 		return false
 	}
@@ -441,16 +470,30 @@ func writeFrameWithDeadline(rc *http.ResponseController, w http.ResponseWriter, 
 // 会在自己那 10 秒写超时里一直占着渲染锁，同一 cacheKey 上的其他观看者全部排队等待，
 // 而它们的写超时早已开始计时 —— 一个坏客户端连带拖死其他人。review-2026-07-27 low
 func renderFrameBytes(ctx context.Context, lang string, tzOffset *int) ([]byte, bool) {
-	// Build cache key from lang + tzOffset + fontReady state
-	fontMutex.RLock()
-	fontReadyNow := fontReady
-	fontMutex.RUnlock()
+	return renderFrameBytesScoped(ctx, "guest", lang, tzOffset)
+}
 
+func mjpegFrameCacheKey(authScope, lang string, tzOffset *int, fontReadyNow bool) string {
+	scope := "guest"
+	if authScope == "admin" {
+		scope = "admin"
+	}
 	tzKey := "none"
 	if tzOffset != nil {
 		tzKey = fmt.Sprintf("%d", *tzOffset)
 	}
-	cacheKey := fmt.Sprintf("%s:%s:%t", lang, tzKey, fontReadyNow)
+	return fmt.Sprintf("%s:%s:%s:%t", scope, lang, tzKey, fontReadyNow)
+}
+
+func renderFrameBytesScoped(ctx context.Context, authScope, lang string, tzOffset *int) ([]byte, bool) {
+	// Build cache key from authScope + lang + tzOffset + fontReady state
+	// review-2026-12-10 M-M8: scope key by authScope ("admin" vs "guest") so
+	// admin and guest cache entries stay strictly isolated.
+	fontMutex.RLock()
+	fontReadyNow := fontReady
+	fontMutex.RUnlock()
+
+	cacheKey := mjpegFrameCacheKey(authScope, lang, tzOffset, fontReadyNow)
 
 	// Fast path: check cache
 	frameCacheMu.RLock()
@@ -546,16 +589,21 @@ func renderFrameBytes(ctx context.Context, lang string, tzOffset *int) ([]byte, 
 	return jpegData, true
 }
 
-func writeMJPEGFrame(w http.ResponseWriter, data []byte) {
-	fmt.Fprintf(w, "--frame\r\n")
-	fmt.Fprintf(w, "Content-Type: image/jpeg\r\n")
-	fmt.Fprintf(w, "Content-Length: %d\r\n\r\n", len(data))
-	w.Write(data)
-	fmt.Fprintf(w, "\r\n")
-
+func writeMJPEGFrame(w http.ResponseWriter, data []byte) error {
+	// review-2026-12-10 M-M8: check write errors so disconnected viewers terminate promptly.
+	if _, err := fmt.Fprintf(w, "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n", len(data)); err != nil {
+		return err
+	}
+	if _, err := w.Write(data); err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintf(w, "\r\n"); err != nil {
+		return err
+	}
 	if f, ok := w.(http.Flusher); ok {
 		f.Flush()
 	}
+	return nil
 }
 
 func renderFrame(ctx context.Context, lang string, tzOffset *int) *image.RGBA {
@@ -573,8 +621,12 @@ func renderFrame(ctx context.Context, lang string, tzOffset *int) *image.RGBA {
 	return renderStatusTable(ctx, lang, tzOffset, ferr)
 }
 
-// renderError 渲染节点数据获取失败时的错误信息（使用基础字体）
+// renderError 渲染节点数据获取失败时的通用错误图（使用基础字体）。
+// review-2026-12-10 M-M8: never render raw upstream/DB error strings onto public JPEG frames.
 func renderError(err error) *image.RGBA {
+	if err != nil {
+		log.Printf("[MJPEG] failed to load node status: %v", err)
+	}
 	width := 800
 	height := 250
 	img := image.NewRGBA(image.Rect(0, 0, width, height))
@@ -586,14 +638,9 @@ func renderError(err error) *image.RGBA {
 
 	if err != nil {
 		y += 40
-		drawCenteredStringBasic(img, "Error:", width/2, y, color.RGBA{200, 0, 0, 255})
-		y += 25
-		// 显示错误信息（截断过长的内容）
-		errMsg := err.Error()
-		if len(errMsg) > 80 {
-			errMsg = errMsg[:77] + "..."
-		}
-		drawCenteredStringBasic(img, errMsg, width/2, y, color.RGBA{150, 0, 0, 255})
+		drawCenteredStringBasic(img, "Status Unavailable", width/2, y, color.RGBA{200, 0, 0, 255})
+		y += 30
+		drawCenteredStringBasic(img, "Unable to load status data right now", width/2, y, color.RGBA{150, 0, 0, 255})
 		y += 35
 		drawCenteredStringBasic(img, "Please check server logs", width/2, y, color.Gray{100})
 	}
@@ -657,7 +704,10 @@ func renderStatusTable(ctx context.Context, lang string, tzOffset *int, fontErr 
 		return visibleNodes[i].UUID < visibleNodes[j].UUID
 	})
 
-	// 计算图像高度
+	// 计算图像高度（review-2026-12-10 M-M8: cap rendered rows to bound RGBA memory）
+	if len(visibleNodes) > maxMjpegRenderRows {
+		visibleNodes = visibleNodes[:maxMjpegRenderRows]
+	}
 	numRows := len(visibleNodes)
 	if numRows == 0 {
 		numRows = 1
@@ -835,7 +885,10 @@ func renderStatusTableWithBasicFont(ctx context.Context, lang string, tzOffset *
 		return visibleNodes[i].UUID < visibleNodes[j].UUID
 	})
 
-	// 计算图像高度
+	// 计算图像高度（review-2026-12-10 M-M8: cap rendered rows to bound RGBA memory）
+	if len(visibleNodes) > maxMjpegRenderRows {
+		visibleNodes = visibleNodes[:maxMjpegRenderRows]
+	}
 	numRows := len(visibleNodes)
 	if numRows == 0 {
 		numRows = 1

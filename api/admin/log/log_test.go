@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -94,5 +95,65 @@ func TestGetLogsAppliesFilters(t *testing.T) {
 	}
 	if response.Data.Logs[0].UUID != "client-"+suffix {
 		t.Fatalf("expected uuid filter to match inserted log, got %#v", response.Data.Logs[0])
+	}
+}
+
+// review-2026-12-10: GetLogs caps page <= 100000, avoids echoing raw query params
+// in 400 errors, and escapes SQL LIKE wildcards (% / _ / \) in filters.
+func TestGetLogsCapsPageSanitizesErrorsAndEscapesLikeWildcards(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	db := dbcore.GetDBInstance()
+	suffix := fmt.Sprintf("like-esc-%d", time.Now().UnixNano())
+
+	literal := models.Log{IP: "10.0.0.1", UUID: "u-" + suffix, Message: "100%_literal_" + suffix, MsgType: "info"}
+	nonLiteral := models.Log{IP: "10.0.0.2", UUID: "u-" + suffix, Message: "100Xliteral_" + suffix, MsgType: "info"}
+	if err := db.Create(&literal).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&nonLiteral).Error; err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = db.Where("id IN ?", []uint{literal.ID, nonLiteral.ID}).Delete(&models.Log{}).Error
+	})
+
+	router := gin.New()
+	router.GET("/logs", GetLogs)
+
+	// 1. Page overflow cap (> 100000) -> 400 without echoing raw param.
+	wPage := httptest.NewRecorder()
+	router.ServeHTTP(wPage, httptest.NewRequest(http.MethodGet, "/logs?page=100001", nil))
+	if wPage.Code != http.StatusBadRequest || strings.Contains(wPage.Body.String(), "100001") {
+		t.Fatalf("page overflow: status=%d body=%s", wPage.Code, wPage.Body.String())
+	}
+
+	// 2. Invalid limit does not echo raw param.
+	wLimit := httptest.NewRecorder()
+	router.ServeHTTP(wLimit, httptest.NewRequest(http.MethodGet, "/logs?limit=%3Cscript%3E", nil))
+	if wLimit.Code != http.StatusBadRequest || strings.Contains(wLimit.Body.String(), "<script>") {
+		t.Fatalf("bad limit echoed input: status=%d body=%s", wLimit.Code, wLimit.Body.String())
+	}
+
+	// 3. LIKE wildcards (% and _) match only the literal row, not "100Xliteral_".
+	q := url.Values{
+		"uuid":    []string{"u-" + suffix},
+		"keyword": []string{"100%_literal_" + suffix},
+	}
+	wLike := httptest.NewRecorder()
+	router.ServeHTTP(wLike, httptest.NewRequest(http.MethodGet, "/logs?"+q.Encode(), nil))
+	if wLike.Code != http.StatusOK {
+		t.Fatalf("like filter status=%d body=%s", wLike.Code, wLike.Body.String())
+	}
+	var resp struct {
+		Data struct {
+			Logs  []models.Log `json:"logs"`
+			Total int64        `json:"total"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(wLike.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Data.Total != 1 || len(resp.Data.Logs) != 1 || resp.Data.Logs[0].ID != literal.ID {
+		t.Fatalf("expected LIKE wildcards escaped to match only literal row, got total=%d logs=%+v", resp.Data.Total, resp.Data.Logs)
 	}
 }

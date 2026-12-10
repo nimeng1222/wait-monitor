@@ -9,6 +9,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
+	"github.com/wait/wait/api"
 	"github.com/wait/wait/database/models"
 )
 
@@ -125,4 +126,66 @@ func TestGetMe(t *testing.T) {
 			assert.Equal(t, tt.expectedBody, response)
 		})
 	}
+}
+
+// review-2026-12-10: GetMe reuses IdentityMiddleware context without re-querying
+// the sessions table for either admin or guest callers.
+func TestGetMeReusesIdentityMiddlewareContext(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	origSession := getMeSessionUUID
+	origUser := getMeUserByUUID
+	t.Cleanup(func() {
+		getMeSessionUUID = origSession
+		getMeUserByUUID = origUser
+	})
+
+	sessionQueries := 0
+	getMeSessionUUID = func(string) (string, error) {
+		sessionQueries++
+		return "", errors.New("should not be called when IdentityMiddleware set role")
+	}
+	getMeUserByUUID = func(uuid string) (models.User, error) {
+		if uuid == "ctx-admin-1" {
+			return models.User{UUID: uuid, Username: "alice", TwoFactor: "enc"}, nil
+		}
+		return models.User{}, errors.New("not found")
+	}
+
+	// Admin context: 0 session queries, returns logged_in=true.
+	rAdmin := gin.New()
+	rAdmin.Use(func(c *gin.Context) {
+		c.Set("role", api.RoleAdmin)
+		c.Set("uuid", "ctx-admin-1")
+		c.Next()
+	})
+	rAdmin.GET("/me", GetMe)
+	wAdmin := httptest.NewRecorder()
+	reqAdmin := httptest.NewRequest(http.MethodGet, "/me", nil)
+	reqAdmin.AddCookie(&http.Cookie{Name: "session_token", Value: "already-checked"})
+	rAdmin.ServeHTTP(wAdmin, reqAdmin)
+	if sessionQueries != 0 {
+		t.Fatalf("expected 0 session queries when role set by middleware, got %d", sessionQueries)
+	}
+	var adminResp map[string]any
+	assert.NoError(t, json.Unmarshal(wAdmin.Body.Bytes(), &adminResp))
+	assert.Equal(t, true, adminResp["logged_in"])
+	assert.Equal(t, "alice", adminResp["username"])
+
+	// Guest context with stale cookie: 0 session queries, returns logged_in=false.
+	rGuest := gin.New()
+	rGuest.Use(func(c *gin.Context) {
+		c.Set("role", api.RoleGuest)
+		c.Next()
+	})
+	rGuest.GET("/me", GetMe)
+	wGuest := httptest.NewRecorder()
+	reqGuest := httptest.NewRequest(http.MethodGet, "/me", nil)
+	reqGuest.AddCookie(&http.Cookie{Name: "session_token", Value: "stale"})
+	rGuest.ServeHTTP(wGuest, reqGuest)
+	if sessionQueries != 0 {
+		t.Fatalf("expected 0 session queries for guest with stale cookie, got %d", sessionQueries)
+	}
+	var guestResp map[string]any
+	assert.NoError(t, json.Unmarshal(wGuest.Body.Bytes(), &guestResp))
+	assert.Equal(t, false, guestResp["logged_in"])
 }

@@ -19,7 +19,7 @@ import (
 	"github.com/wait/wait/utils/oauth"
 )
 
-const initialAdminCredentialsPath = "./data/initial-admin-credentials.json"
+var initialAdminCredentialsPath = "./data/initial-admin-credentials.json"
 
 type bindingStateLink struct {
 	oauthState string
@@ -31,7 +31,10 @@ var (
 	bindingStateLinks = map[string]bindingStateLink{}
 )
 
-const bindingStateTTL = 10 * time.Minute
+const (
+	bindingStateTTL      = 10 * time.Minute
+	maxBindingStateLinks = 2048
+)
 
 func linkBindingTokenToOAuthState(bindingToken, oauthState string) {
 	if bindingToken == "" || oauthState == "" {
@@ -43,6 +46,22 @@ func linkBindingTokenToOAuthState(bindingToken, oauthState string) {
 	for k, v := range bindingStateLinks {
 		if now.After(v.expiresAt) {
 			delete(bindingStateLinks, k)
+		}
+	}
+	// review-2026-12-10: bound bindingStateLinks size by evicting the oldest entry.
+	if _, exists := bindingStateLinks[bindingToken]; !exists && len(bindingStateLinks) >= maxBindingStateLinks {
+		var oldestKey string
+		var oldestExpiry time.Time
+		first := true
+		for k, v := range bindingStateLinks {
+			if first || v.expiresAt.Before(oldestExpiry) {
+				oldestKey = k
+				oldestExpiry = v.expiresAt
+				first = false
+			}
+		}
+		if !first {
+			delete(bindingStateLinks, oldestKey)
 		}
 	}
 	bindingStateLinks[bindingToken] = bindingStateLink{
@@ -84,7 +103,13 @@ func OAuth(c *gin.Context) {
 		return
 	}
 
-	authURL, state := oauth.CurrentProvider().GetAuthorizationURL(utils.GetCallbackURL(c))
+	callbackURL := utils.GetCallbackURL(c)
+	if callbackURL == "" {
+		api.RespondError(c, http.StatusBadRequest, "Invalid request host")
+		return
+	}
+
+	authURL, state := oauth.CurrentProvider().GetAuthorizationURL(callbackURL)
 
 	// review-2026-11-30 P2-7: bind any active external-account binding token to the
 	// exact oauth_state issued here so another flow's callback cannot hijack binding.
@@ -154,13 +179,22 @@ func OAuthCallback(c *gin.Context) {
 		}
 	}
 
+	callbackURL := utils.GetCallbackURL(c)
+	if callbackURL == "" {
+		if bindingToken != "" {
+			_ = accounts.ConsumePendingBinding(bindingToken)
+		}
+		api.RespondError(c, http.StatusBadRequest, "Invalid request host")
+		return
+	}
+
 	queries := make(map[string]string)
 	for key, values := range c.Request.URL.Query() {
 		if len(values) > 0 {
 			queries[key] = values[0]
 		}
 	}
-	oidcUser, err := oauth.CurrentProvider().OnCallback(c, state, queries, utils.GetCallbackURL(c))
+	oidcUser, err := oauth.CurrentProvider().OnCallback(c, state, queries, callbackURL)
 	if err != nil {
 		if bindingToken != "" {
 			_ = accounts.ConsumePendingBinding(bindingToken)
@@ -243,7 +277,7 @@ func OAuthCallback(c *gin.Context) {
 
 	// 设置cookie并返回
 	utils.SetCookieSameSite(c, "session_token", session, 2592000, "/", "", true, http.SameSiteStrictMode)
-	if err := api.EnsureCSRFCookie(c); err != nil {
+	if err := api.RotateCSRFCookie(c); err != nil {
 		api.RespondError(c, http.StatusInternalServerError, "failed to initialize csrf token")
 		return
 	}

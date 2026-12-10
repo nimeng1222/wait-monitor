@@ -8,6 +8,8 @@ import (
 	"log/slog"
 	"os"
 	"runtime"
+	"strings"
+	"sync"
 	"time"
 )
 
@@ -39,19 +41,94 @@ func White(format string, v ...interface{}) string {
 	return fmt.Sprintf("\033[37m"+format+"\033[0m", v...)
 }
 
+// isTerminalWriter detects whether w is attached to an interactive terminal so
+// ANSI color escape sequences are omitted when piped to files or log collectors.
+// review-2026-12-10
+func isTerminalWriter(w io.Writer) bool {
+	f, ok := w.(*os.File)
+	if !ok {
+		return false
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	return (fi.Mode() & os.ModeCharDevice) != 0
+}
+
 type LogHandler struct {
-	w     io.Writer
-	level slog.Level
-	group string
-	attrs []slog.Attr
+	mu       *sync.Mutex // review-2026-12-10: shared across clones to serialize writes to w
+	w        io.Writer
+	level    slog.Level
+	group    string
+	attrs    []slog.Attr
+	useColor bool
 }
 
 func NewHandler(w io.Writer, level slog.Level) *LogHandler {
-	return &LogHandler{w: w, level: level, group: ""}
+	return &LogHandler{
+		mu:       &sync.Mutex{},
+		w:        w,
+		level:    level,
+		group:    "",
+		useColor: isTerminalWriter(w) && os.Getenv("NO_COLOR") == "",
+	}
+}
+
+// NewConfiguredHandler returns a JSON slog handler when WAIT_LOG_FORMAT=json,
+// or the text LogHandler otherwise. review-2026-12-10
+func NewConfiguredHandler(w io.Writer, level slog.Level) slog.Handler {
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("WAIT_LOG_FORMAT")), "json") {
+		return slog.NewJSONHandler(w, &slog.HandlerOptions{Level: level})
+	}
+	return NewHandler(w, level)
 }
 
 func (h *LogHandler) Enabled(_ context.Context, level slog.Level) bool {
 	return level >= h.level
+}
+
+func (h *LogHandler) formatLevel(level slog.Level, group string) string {
+	var raw string
+	switch level {
+	case slog.LevelDebug:
+		if group != "" {
+			raw = fmt.Sprintf("[DEBUG/%s]", group)
+		} else {
+			raw = "[DEBUG]"
+		}
+		if h.useColor {
+			return Cyan("%s", raw)
+		}
+	case slog.LevelInfo:
+		if group != "" {
+			raw = fmt.Sprintf("[INFO/%s]", group)
+		} else {
+			raw = "[INFO]"
+		}
+		if h.useColor {
+			return Green("%s", raw)
+		}
+	case slog.LevelWarn:
+		if group != "" {
+			raw = fmt.Sprintf("[WARN/%s]", group)
+		} else {
+			raw = "[WARN]"
+		}
+		if h.useColor {
+			return Yellow("%s", raw)
+		}
+	case slog.LevelError:
+		if group != "" {
+			raw = fmt.Sprintf("[ERROR/%s]", group)
+		} else {
+			raw = "[ERROR]"
+		}
+		if h.useColor {
+			return Red("%s", raw)
+		}
+	}
+	return raw
 }
 
 func (h *LogHandler) Handle(_ context.Context, r slog.Record) error {
@@ -83,57 +160,47 @@ func (h *LogHandler) Handle(_ context.Context, r slog.Record) error {
 		return true
 	})
 
-	levelStr := ""
-	switch r.Level {
-	case slog.LevelDebug:
-		if group != "" {
-			levelStr = Cyan("[DEBUG/%s]", group)
-		} else {
-			levelStr = Cyan("[DEBUG]")
-		}
-	case slog.LevelInfo:
-		if group != "" {
-			levelStr = Green("[INFO/%s]", group)
-		} else {
-			levelStr = Green("[INFO]")
-		}
-	case slog.LevelWarn:
-		if group != "" {
-			levelStr = Yellow("[WARN/%s]", group)
-		} else {
-			levelStr = Yellow("[WARN]")
-		}
-	case slog.LevelError:
-		if group != "" {
-			levelStr = Red("[ERROR/%s]", group)
-		} else {
-			levelStr = Red("[ERROR]")
-		}
-	}
+	levelStr := h.formatLevel(r.Level, group)
 
-	var msg string
+	var sb strings.Builder
+	sb.WriteString(timeStr)
+	sb.WriteByte(' ')
+	sb.WriteString(levelStr)
+	sb.WriteByte(' ')
+	sb.WriteString(r.Message)
 	if file != "" {
-		msg = fmt.Sprintf("%s %s %s %s",
-			timeStr,
-			levelStr,
-			r.Message,
-			Gray("(%s:%d)", file, line))
-	} else {
-		msg = fmt.Sprintf("%s %s %s",
-			timeStr,
-			levelStr,
-			r.Message)
+		sb.WriteByte(' ')
+		loc := fmt.Sprintf("(%s:%d)", file, line)
+		if h.useColor {
+			sb.WriteString(Gray("%s", loc))
+		} else {
+			sb.WriteString(loc)
+		}
 	}
 
 	for _, a := range allAttrs {
 		if a.Key != "_group" { // 跳过内部使用的 _group 属性
 			// review-2026-11-30 P3: pass literal %s format to color helpers to avoid format-string injection.
-			msg += fmt.Sprintf(" %s=%s", Cyan("%s", a.Key), Yellow("%s", fmt.Sprintf("%v", a.Value)))
+			valStr := fmt.Sprintf("%v", a.Value)
+			sb.WriteByte(' ')
+			if h.useColor {
+				sb.WriteString(Cyan("%s", a.Key))
+				sb.WriteByte('=')
+				sb.WriteString(Yellow("%s", valStr))
+			} else {
+				sb.WriteString(a.Key)
+				sb.WriteByte('=')
+				sb.WriteString(valStr)
+			}
 		}
 	}
 
-	msg += "\n"
-	_, err := h.w.Write([]byte(msg))
+	sb.WriteByte('\n')
+	if h.mu != nil {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+	}
+	_, err := h.w.Write([]byte(sb.String()))
 	return err
 }
 
@@ -153,13 +220,17 @@ func RecordContext(ctx context.Context, level slog.Level, group, message string,
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	handler := slog.Default().Handler()
+	if !handler.Enabled(ctx, level) {
+		return
+	}
 
 	record := slog.NewRecord(time.Now(), level, message, 0)
 	if group != "" {
 		record.AddAttrs(slog.String("_group", group))
 	}
 	record.AddAttrs(attrs...)
-	_ = slog.Default().Handler().Handle(ctx, record)
+	_ = handler.Handle(ctx, record)
 }
 
 func Info(group, message string, attrs ...slog.Attr) {
@@ -186,9 +257,10 @@ func Errorf(group, format string, v ...interface{}) {
 	Error(group, fmt.Sprintf(format, v...))
 }
 
-// SetupGlobalLogger 设置全局标准库 log 使用 slog handler
+// SetupGlobalLogger 设置全局标准库 log 使用 slog handler。
+// 支持 WAIT_LOG_FORMAT=json 启用结构化 JSON 日志（review-2026-12-10）。
 func SetupGlobalLogger(level slog.Level) {
-	handler := NewHandler(os.Stdout, level)
+	handler := NewConfiguredHandler(os.Stdout, level)
 	logger := slog.New(handler)
 
 	// 设置 slog 默认 logger
@@ -210,6 +282,9 @@ type writerAdapter struct {
 }
 
 func (w *writerAdapter) Write(p []byte) (n int, err error) {
+	if !w.handler.Enabled(context.Background(), w.level) {
+		return len(p), nil
+	}
 	msg := string(p)
 	if len(msg) > 0 && msg[len(msg)-1] == '\n' {
 		msg = msg[:len(msg)-1]

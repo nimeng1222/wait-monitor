@@ -3,6 +3,7 @@ package geoip
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 )
@@ -61,7 +62,7 @@ func (s *IPInfoService) GetGeoInfo(ip net.IP) (*GeoInfo, error) {
 	}
 
 	var apiResp ipInfoResponse
-	if err := json.NewDecoder(resp.Body).Decode(&apiResp); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxGeoIPResponseBytes)).Decode(&apiResp); err != nil {
 		return nil, fmt.Errorf("failed to decode ipinfo.io response: %w", err)
 	}
 

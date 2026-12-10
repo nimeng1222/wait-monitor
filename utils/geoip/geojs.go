@@ -3,9 +3,12 @@ package geoip
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 )
+
+const maxGeoIPResponseBytes = 64 << 10
 
 // GeoJSService 使用 geojs.io 服务实现 GeoIPService 接口。
 type GeoJSService struct {
@@ -54,7 +57,7 @@ func (s *GeoJSService) GetGeoInfo(ip net.IP) (*GeoInfo, error) {
 	}
 
 	var apiResp geoJSResponse
-	if err := json.NewDecoder(resp.Body).Decode(&apiResp); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxGeoIPResponseBytes)).Decode(&apiResp); err != nil {
 		return nil, fmt.Errorf("failed to decode geojs.io response: %w", err)
 	}
 

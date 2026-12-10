@@ -11,6 +11,14 @@ import (
 	"gorm.io/gorm"
 )
 
+var sqlLikeEscaper = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+
+// escapeSQLLike escapes SQL LIKE wildcard characters so user search input
+// matches literally with ESCAPE '\'. review-2026-12-10
+func escapeSQLLike(s string) string {
+	return sqlLikeEscaper.Replace(s)
+}
+
 func applyLogFilters(db *gorm.DB, msgType, uuid, keyword string) *gorm.DB {
 	query := db.Model(&models.Log{})
 
@@ -21,14 +29,14 @@ func applyLogFilters(db *gorm.DB, msgType, uuid, keyword string) *gorm.DB {
 
 	uuid = strings.TrimSpace(uuid)
 	if uuid != "" {
-		query = query.Where("LOWER(uuid) LIKE ?", "%"+strings.ToLower(uuid)+"%")
+		query = query.Where("LOWER(uuid) LIKE ? ESCAPE '\\'", "%"+escapeSQLLike(strings.ToLower(uuid))+"%")
 	}
 
 	keyword = strings.TrimSpace(keyword)
 	if keyword != "" {
-		likeKeyword := "%" + strings.ToLower(keyword) + "%"
+		likeKeyword := "%" + escapeSQLLike(strings.ToLower(keyword)) + "%"
 		query = query.Where(
-			"LOWER(message) LIKE ? OR LOWER(ip) LIKE ? OR LOWER(msg_type) LIKE ?",
+			"LOWER(message) LIKE ? ESCAPE '\\' OR LOWER(ip) LIKE ? ESCAPE '\\' OR LOWER(msg_type) LIKE ? ESCAPE '\\'",
 			likeKeyword,
 			likeKeyword,
 			likeKeyword,
@@ -38,8 +46,12 @@ func applyLogFilters(db *gorm.DB, msgType, uuid, keyword string) *gorm.DB {
 	return query
 }
 
-// maxLogPageSize 是单页审计日志的最大条数。
-const maxLogPageSize = 500
+const (
+	// maxLogPageSize 是单页审计日志的最大条数。
+	maxLogPageSize = 500
+	// maxLogPage 防止 (page-1)*limit 整数溢出及深度扫描 DoS（review-2026-12-10）。
+	maxLogPage = 100000
+)
 
 func GetLogs(c *gin.Context) {
 	limit := c.Query("limit")
@@ -51,10 +63,10 @@ func GetLogs(c *gin.Context) {
 		page = "1" // Default to page 1 if not specified
 	}
 	// Convert limit and page to integers
-	// If conversion fails, return an error
+	// If conversion fails, return an error without echoing raw query input.
 	limitInt, err := strconv.Atoi(limit)
 	if err != nil || limitInt <= 0 {
-		api.RespondError(c, 400, "Invalid limit: "+limit)
+		api.RespondError(c, 400, "Invalid limit parameter")
 		return
 	}
 	// limit 原本没有上限：?limit=99999999 会把整张审计表一次读进内存再序列化成
@@ -63,8 +75,8 @@ func GetLogs(c *gin.Context) {
 		limitInt = maxLogPageSize
 	}
 	pageInt, err := strconv.Atoi(page)
-	if err != nil || pageInt <= 0 {
-		api.RespondError(c, 400, "Invalid page: "+page)
+	if err != nil || pageInt <= 0 || pageInt > maxLogPage {
+		api.RespondError(c, 400, "Invalid page parameter")
 		return
 	}
 	db := dbcore.GetDBInstance()

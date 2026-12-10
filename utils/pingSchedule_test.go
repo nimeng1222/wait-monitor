@@ -47,3 +47,25 @@ func TestNextPingTickResyncsAfterSuspendAndRespectsContext(t *testing.T) {
 	cancel()
 	mgr.Stop()
 }
+
+// review-2026-12-10: PingTaskManager uses a single scheduler loop for many
+// distinct intervals and bounds concurrent executions via execSlots.
+func TestPingTaskManagerSingleLoopAndBoundedExecSlots(t *testing.T) {
+	mgr := &PingTaskManager{}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	mgr.SetBaseContext(ctx)
+
+	tasks := make([]models.PingTask, 0, 100)
+	for i := 1; i <= 100; i++ {
+		tasks = append(tasks, models.PingTask{Id: uint(i), Interval: 60 + i})
+	}
+	if err := mgr.Reload(tasks); err != nil {
+		t.Fatalf("Reload: %v", err)
+	}
+	if cap(mgr.execSlots) != maxConcurrentPingExecutions {
+		t.Fatalf("execSlots cap = %d, want %d", cap(mgr.execSlots), maxConcurrentPingExecutions)
+	}
+	cancel()
+	mgr.Stop()
+}

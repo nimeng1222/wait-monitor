@@ -19,7 +19,9 @@ func performRPCPost(t *testing.T, body string) *httptest.ResponseRecorder {
 	recorder := httptest.NewRecorder()
 	router := gin.New()
 	router.POST("/api/rpc2", OnRpcRequest)
-	router.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/api/rpc2", bytes.NewBufferString(body)))
+	req := httptest.NewRequest(http.MethodPost, "/api/rpc2", bytes.NewBufferString(body))
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(recorder, req)
 	return recorder
 }
 
@@ -107,5 +109,36 @@ func TestHTTPGuestCannotEnumerateRPCMethods(t *testing.T) {
 	}
 	if response.Error == nil || response.Error.Code != http.StatusUnauthorized {
 		t.Fatalf("expected unauthorized RPC error, got %#v", response)
+	}
+}
+
+// review-2026-12-10 M-M8: POST /api/rpc2 enforces application/json Content-Type
+// and caps JSON-RPC batch array length at maxRPCBatchSize.
+func TestHTTPPostRPC2ContentTypeAndBatchCap(t *testing.T) {
+	router := gin.New()
+	router.POST("/api/rpc2", OnRpcRequest)
+
+	// Missing or non-JSON Content-Type -> 415 Unsupported Media Type.
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/rpc2", bytes.NewBufferString(`{"jsonrpc":"2.0","id":1,"method":"rpc.ping"}`))
+	req.Header.Set("Content-Type", "text/plain")
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("expected 415 for text/plain Content-Type, got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	// Oversized batch (> maxRPCBatchSize) -> 400 InvalidRequest.
+	var batch bytes.Buffer
+	batch.WriteByte('[')
+	for i := 0; i < maxRPCBatchSize+1; i++ {
+		if i > 0 {
+			batch.WriteByte(',')
+		}
+		batch.WriteString(`{"jsonrpc":"2.0","id":1,"method":"rpc.ping"}`)
+	}
+	batch.WriteByte(']')
+	rec2 := performRPCPost(t, batch.String())
+	if rec2.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for batch size > %d, got %d (%s)", maxRPCBatchSize, rec2.Code, rec2.Body.String())
 	}
 }

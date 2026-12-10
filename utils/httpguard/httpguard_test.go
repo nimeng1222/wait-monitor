@@ -39,6 +39,9 @@ func TestIsForbiddenIP(t *testing.T) {
 		{"documentation IPv6", "2001:db8::1", true},
 		{"NAT64 metadata", "64:ff9b::a9fe:a9fe", true},
 		{"6to4 private", "2002:a00:1::1", true},
+		{"deprecated site-local v6", "fec0::1", true},
+		{"ipv4-translated v6", "::ffff:0:192.168.1.1", true},
+		{"ipv4-translated v6 public", "::ffff:0:8.8.8.8", true},
 		{"public v4", "8.8.8.8", false},
 		{"public v6", "2606:4700:4700::1111", false},
 	}
@@ -129,4 +132,52 @@ func TestNewSafeClientRejectsHTTPSDowngradeRedirect(t *testing.T) {
 	if err := client.CheckRedirect(req, via); err == nil {
 		t.Fatal("expected HTTPS to HTTP redirect to be rejected")
 	}
+}
+
+// review-2026-12-10: verify NewSafeClient sets transport timeouts and NewDialContext
+// supports both public-only SSRF enforcement and allowPrivate opt-in.
+func TestNewSafeClientTransportTimeoutsAndNewDialContext(t *testing.T) {
+	client := NewSafeClient(20 * time.Second)
+	tr, ok := client.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("expected *http.Transport, got %T", client.Transport)
+	}
+	if tr.TLSHandshakeTimeout != 10*time.Second {
+		t.Fatalf("TLSHandshakeTimeout = %v, want 10s", tr.TLSHandshakeTimeout)
+	}
+	if tr.ResponseHeaderTimeout != 15*time.Second {
+		t.Fatalf("ResponseHeaderTimeout = %v, want 15s", tr.ResponseHeaderTimeout)
+	}
+	if tr.ExpectContinueTimeout != 1*time.Second {
+		t.Fatalf("ExpectContinueTimeout = %v, want 1s", tr.ExpectContinueTimeout)
+	}
+
+	// Start a loopback TCP listener to verify allowPrivate=false rejects and allowPrivate=true connects.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen loopback: %v", err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+
+	publicDial := NewDialContext(false, 2*time.Second)
+	if conn, err := publicDial(context.Background(), "tcp", ln.Addr().String()); err == nil {
+		_ = conn.Close()
+		t.Fatal("expected NewDialContext(false) to reject loopback listener")
+	}
+
+	privateDial := NewDialContext(true, 2*time.Second)
+	conn, err := privateDial(context.Background(), "tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatalf("expected NewDialContext(true) to reach loopback listener, got %v", err)
+	}
+	_ = conn.Close()
 }

@@ -383,3 +383,145 @@ func TestRequireAPIKeyPolicyBlocksHighRiskRoutesAndHonorsReadOnlyScope(t *testin
 		t.Fatalf("interactive session must not be restricted by api_key_scope, got %d", code)
 	}
 }
+
+func TestRequireAPIKeyPolicyExpandedHighRiskRoutes(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	_ = dbcore.GetDBInstance()
+	origScope, _ := config.GetAs[string](APIKeyScopeKey, APIKeyScopeFull)
+	t.Cleanup(func() { _ = config.Set(APIKeyScopeKey, origScope) })
+
+	blockedWrites := []struct {
+		method string
+		path   string
+	}{
+		{http.MethodPost, "/api/admin/upload/backup"},
+		{http.MethodPost, "/api/admin/settings/"},
+		{http.MethodPost, "/api/admin/settings/oidc"},
+		{http.MethodPost, "/api/admin/settings/message-sender"},
+		{http.MethodPost, "/api/admin/settings/share-token"},
+		{http.MethodDelete, "/api/admin/settings/share-token"},
+		{http.MethodPost, "/api/admin/theme/set"},
+		{http.MethodPut, "/api/admin/theme/upload"},
+		{http.MethodPost, "/api/admin/update/user"},
+		{http.MethodPost, "/api/admin/update/favicon"},
+		{http.MethodPut, "/api/admin/update/favicon"},
+		{http.MethodPost, "/api/admin/2fa/generate"},
+		{http.MethodPost, "/api/admin/2fa/enable"},
+		{http.MethodPost, "/api/admin/oauth2/bind"},
+		{http.MethodPost, "/api/admin/session/remove"},
+	}
+	blockedReads := []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/api/admin/download/backup"},
+		{http.MethodHead, "/api/admin/download/backup"},
+		{http.MethodGet, "/api/admin/download/export"},
+		{http.MethodGet, "/api/admin/session/get"},
+		{http.MethodGet, "/api/admin/settings/oidc"},
+		{http.MethodGet, "/api/admin/settings/message-sender"},
+	}
+
+	for _, tc := range blockedWrites {
+		if !isHighRiskAPIKeyRoute(tc.method, tc.path) {
+			t.Fatalf("expected %s %s to be blocked for API keys", tc.method, tc.path)
+		}
+	}
+	for _, tc := range blockedReads {
+		if !isHighRiskAPIKeyRoute(tc.method, tc.path) {
+			t.Fatalf("expected %s %s to be blocked for API keys", tc.method, tc.path)
+		}
+	}
+	if isHighRiskAPIKeyRoute(http.MethodGet, "/api/admin/client/list") {
+		t.Fatal("GET /api/admin/client/list should remain allowed for API keys")
+	}
+	if isHighRiskAPIKeyRoute(http.MethodGet, "/api/admin/theme/list") {
+		t.Fatal("GET /api/admin/theme/list should remain allowed for API keys")
+	}
+}
+
+func TestIdentityMiddlewareRateLimitsFailedAPIKeysAndResetsOnValid(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	_ = dbcore.GetDBInstance()
+	apiKeyAuthLimiter.ResetForTests()
+	t.Cleanup(apiKeyAuthLimiter.ResetForTests)
+
+	origValidate := validateAPIKeyFunc
+	t.Cleanup(func() { validateAPIKeyFunc = origValidate })
+	const validKey = "valid-super-secret-api-key-0123456789abcdef"
+	validateAPIKeyFunc = func(candidate string) (bool, bool, error) {
+		return candidate == validKey, false, nil
+	}
+
+	router := gin.New()
+	router.Use(IdentityMiddleware())
+	router.GET("/test", func(c *gin.Context) {
+		c.String(http.StatusOK, GetRole(c))
+	})
+
+	for i := 0; i < 20; i++ {
+		req := httptest.NewRequest(http.MethodGet, "/test", nil)
+		req.RemoteAddr = "198.51.100.77:1234"
+		req.Header.Set("Authorization", "Bearer wrong-key")
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		if w.Code != http.StatusOK || w.Body.String() != RoleGuest {
+			t.Fatalf("attempt %d: expected guest 200 before limit, got %d %q", i+1, w.Code, w.Body.String())
+		}
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/test", nil)
+	req.RemoteAddr = "198.51.100.77:1234"
+	req.Header.Set("Authorization", "Bearer wrong-key")
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	if w.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 on 21st failed API key attempt, got %d", w.Code)
+	}
+	if w.Header().Get("Retry-After") == "" {
+		t.Fatal("expected Retry-After header on rate-limited API key response")
+	}
+
+	// Valid key from a clean IP resets counter across repeated calls.
+	for i := 0; i < 25; i++ {
+		vreq := httptest.NewRequest(http.MethodGet, "/test", nil)
+		vreq.RemoteAddr = "198.51.100.78:1234"
+		vreq.Header.Set("Authorization", "Bearer "+validKey)
+		vw := httptest.NewRecorder()
+		router.ServeHTTP(vw, vreq)
+		if vw.Code != http.StatusOK || vw.Body.String() != RoleAdmin {
+			t.Fatalf("valid attempt %d: expected admin 200, got %d %q", i+1, vw.Code, vw.Body.String())
+		}
+	}
+}
+
+func TestRotateCSRFCookieAlwaysIssuesFreshToken(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	router := gin.New()
+	router.POST("/rotate", func(c *gin.Context) {
+		if err := RotateCSRFCookie(c); err != nil {
+			c.Status(http.StatusInternalServerError)
+			return
+		}
+		c.Status(http.StatusOK)
+	})
+
+	req := httptest.NewRequest(http.MethodPost, "/rotate", nil)
+	req.AddCookie(&http.Cookie{Name: csrfCookieName, Value: "pre-auth-fixed-token"})
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", w.Code)
+	}
+	var rotated *http.Cookie
+	for _, cookie := range w.Result().Cookies() {
+		if cookie.Name == csrfCookieName {
+			rotated = cookie
+		}
+	}
+	if rotated == nil || rotated.Value == "" || rotated.Value == "pre-auth-fixed-token" {
+		t.Fatalf("expected fresh rotated CSRF token, got %#v", rotated)
+	}
+}

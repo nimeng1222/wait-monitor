@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"net/url"
 	"os"
@@ -27,14 +28,34 @@ func AllowPrivateWebhookEnabled() bool {
 	return allowPrivateWebhook()
 }
 
-const maxWebhookErrorBodyBytes = 64 << 10 // 64 KiB
+const maxWebhookErrorBodyBytes = 512 // review-2026-12-10: cap remote error body to 512 bytes
 
 func newWebhookClient() *http.Client {
 	client := httpguard.NewCredentialClient(30 * time.Second) // review-2026-10-24 S05
 	if allowPrivateWebhook() {
-		client.Transport = http.DefaultTransport
+		// review-2026-12-10: retain explicit transport + DisableKeepAlives even
+		// when private webhooks are allowed instead of using http.DefaultTransport.
+		client.Transport = &http.Transport{
+			DialContext:           httpguard.NewDialContext(true, 30*time.Second),
+			DisableKeepAlives:     true,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ResponseHeaderTimeout: 15 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
+		}
 	}
 	return client
+}
+
+func validateWebhookURLScheme(rawURL string) (*url.URL, error) {
+	parsed, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return nil, fmt.Errorf("invalid URL: %w", err)
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if (scheme != "http" && scheme != "https") || parsed.Hostname() == "" {
+		return nil, fmt.Errorf("webhook URL must use http or https scheme with a valid host")
+	}
+	return parsed, nil
 }
 
 type WebhookSender struct {
@@ -118,16 +139,22 @@ func (w *WebhookSender) SendTextMessage(message, title string) error {
 }
 
 func (w *WebhookSender) createPOSTRequest(message, title string) (*http.Request, error) {
+	if _, err := validateWebhookURLScheme(w.Addition.URL); err != nil {
+		return nil, err
+	}
 	contentType := w.Addition.ContentType
 	if contentType == "" {
 		contentType = "application/json"
 	}
 
-	// 用户自定义模板，按 Content-Type 决定如何替换占位符
+	// 用户自定义模板，按 Content-Type 决定如何替换占位符（单遍替换防二次展开）
 	var body string
-	if isJSONContentType(contentType) {
+	switch {
+	case isJSONContentType(contentType):
 		body = w.replaceTemplateJSON(w.Addition.Body, message, title)
-	} else {
+	case isFormURLEncodedContentType(contentType):
+		body = w.replaceTemplateForm(w.Addition.Body, message, title)
+	default:
 		body = w.replaceTemplate(w.Addition.Body, message, title)
 	}
 
@@ -141,12 +168,12 @@ func (w *WebhookSender) createPOSTRequest(message, title string) (*http.Request,
 }
 
 func (w *WebhookSender) createGETRequest(message, title string) (*http.Request, error) {
-	// review-2026-11-30 P2-9: URL-escape placeholder values in GET URLs so message/title
-	// contents cannot inject extra query parameters or break URL parsing.
-	URL := w.replaceTemplate(w.Addition.URL, url.QueryEscape(message), url.QueryEscape(title))
-	u, err := url.Parse(URL)
+	// review-2026-11-30 P2-9 / review-2026-12-10: URL-escape placeholder values in GET URLs
+	// with single-pass replacement and validate http/https scheme.
+	renderedURL := w.replaceTemplate(w.Addition.URL, url.QueryEscape(message), url.QueryEscape(title))
+	u, err := validateWebhookURLScheme(renderedURL)
 	if err != nil {
-		return nil, fmt.Errorf("invalid URL: %v", err)
+		return nil, err
 	}
 
 	req, err := http.NewRequest("GET", u.String(), nil)
@@ -157,25 +184,47 @@ func (w *WebhookSender) createGETRequest(message, title string) (*http.Request, 
 	return req, nil
 }
 
-// replaceTemplate 替换模板中的 {{message}} 和 {{title}} 占位符（不做转义）
+// replaceTemplate 替换模板中的 {{message}} 和 {{title}} 占位符（单遍替换，不做转义）
 func (w *WebhookSender) replaceTemplate(template, message, title string) string {
-	result := template
-	result = strings.ReplaceAll(result, "{{message}}", message)
-	result = strings.ReplaceAll(result, "{{title}}", title)
-	return result
+	return strings.NewReplacer(
+		"{{message}}", message,
+		"{{title}}", title,
+	).Replace(template)
 }
 
-// replaceTemplateJSON 在 JSON 场景下替换占位符，使用 \uXXXX 形式进行转义（尤其换行/控制字符）
+// replaceTemplateJSON 在 JSON 场景下使用单遍替换并按 \uXXXX 形式转义占位符
 func (w *WebhookSender) replaceTemplateJSON(template, message, title string) string {
-	result := template
-	result = strings.ReplaceAll(result, "{{message}}", jsonUnicodeEscapeString(message))
-	result = strings.ReplaceAll(result, "{{title}}", jsonUnicodeEscapeString(title))
-	return result
+	return strings.NewReplacer(
+		"{{message}}", jsonUnicodeEscapeString(message),
+		"{{title}}", jsonUnicodeEscapeString(title),
+	).Replace(template)
 }
 
-// isJSONContentType 判断是否为 JSON 内容类型
+// replaceTemplateForm 在 application/x-www-form-urlencoded 场景下对占位符值做 URL 编码
+func (w *WebhookSender) replaceTemplateForm(template, message, title string) string {
+	return strings.NewReplacer(
+		"{{message}}", url.QueryEscape(message),
+		"{{title}}", url.QueryEscape(title),
+	).Replace(template)
+}
+
+// isJSONContentType 判断是否为 JSON 或 +json 媒体类型（如 application/problem+json）
 func isJSONContentType(ct string) bool {
-	return strings.Contains(strings.ToLower(ct), "application/json")
+	mediaType, _, err := mime.ParseMediaType(strings.TrimSpace(ct))
+	if err != nil {
+		lower := strings.ToLower(ct)
+		return strings.Contains(lower, "application/json") || strings.Contains(lower, "+json")
+	}
+	lower := strings.ToLower(mediaType)
+	return lower == "application/json" || strings.HasSuffix(lower, "+json")
+}
+
+func isFormURLEncodedContentType(ct string) bool {
+	mediaType, _, err := mime.ParseMediaType(strings.TrimSpace(ct))
+	if err != nil {
+		return strings.Contains(strings.ToLower(ct), "application/x-www-form-urlencoded")
+	}
+	return strings.EqualFold(mediaType, "application/x-www-form-urlencoded")
 }
 
 // jsonUnicodeEscapeString 将字符串按 JSON 规则进行转义，并尽量使用 \uXXXX 形式（尤其控制字符、引号和反斜杠）

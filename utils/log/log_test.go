@@ -3,12 +3,15 @@ package log
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	wait_utils "github.com/wait/wait/utils"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 	gormlogger "gorm.io/gorm/logger"
@@ -115,5 +118,70 @@ func TestLogHandlerDoesNotInterpretPercentFormatSpecifiers(t *testing.T) {
 	}
 	if !strings.Contains(text, "/api/%s%d%x") || !strings.Contains(text, "100%s") {
 		t.Fatalf("literal percent strings were altered: %q", text)
+	}
+}
+
+// review-2026-12-10: verify mutex-serialized writes across clones, non-TTY ANSI omission,
+// WAIT_LOG_FORMAT=json structured output, and GORM release default Warn level.
+func TestLogHandlerThreadSafetyNoANSIOnNonTTYAndJSONFormat(t *testing.T) {
+	var output bytes.Buffer
+	base := NewHandler(&output, slog.LevelDebug)
+	loggerA := slog.New(base.WithGroup("A"))
+	loggerB := slog.New(base.WithAttrs([]slog.Attr{slog.String("worker", "B")}))
+
+	const goroutines = 16
+	const perGoroutine = 25
+	var wg sync.WaitGroup
+	wg.Add(goroutines)
+	for g := 0; g < goroutines; g++ {
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < perGoroutine; i++ {
+				if id%2 == 0 {
+					loggerA.Info("event", slog.Int("g", id), slog.Int("i", i))
+				} else {
+					loggerB.Warn("event", slog.Int("g", id), slog.Int("i", i))
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	text := output.String()
+	if strings.Contains(text, "\033[") {
+		t.Fatalf("expected non-TTY bytes.Buffer output to omit ANSI escapes, got %q", text[:min(len(text), 200)])
+	}
+	lines := strings.Split(strings.TrimSpace(text), "\n")
+	if len(lines) != goroutines*perGoroutine {
+		t.Fatalf("expected %d intact log lines, got %d", goroutines*perGoroutine, len(lines))
+	}
+
+	// WAIT_LOG_FORMAT=json produces valid JSON objects via slog.NewJSONHandler.
+	t.Setenv("WAIT_LOG_FORMAT", "json")
+	var jsonOut bytes.Buffer
+	jsonLogger := slog.New(NewConfiguredHandler(&jsonOut, slog.LevelInfo))
+	jsonLogger.Info("structured message", slog.String("component", "db"))
+
+	var parsed map[string]any
+	if err := json.Unmarshal(jsonOut.Bytes(), &parsed); err != nil {
+		t.Fatalf("expected valid JSON log line, got %q: %v", jsonOut.String(), err)
+	}
+	if parsed["msg"] != "structured message" || parsed["component"] != "db" {
+		t.Fatalf("unexpected JSON log payload: %#v", parsed)
+	}
+}
+
+func TestNewGormLoggerDefaultsToWarnOnReleaseBuilds(t *testing.T) {
+	origHash := wait_utils.VersionHash
+	t.Cleanup(func() { wait_utils.VersionHash = origHash })
+
+	wait_utils.VersionHash = "unknown"
+	if lvl := NewGormLogger().LogLevel; lvl != gormlogger.Info {
+		t.Fatalf("dev build GORM log level = %v, want Info", lvl)
+	}
+
+	wait_utils.VersionHash = "abc1234"
+	if lvl := NewGormLogger().LogLevel; lvl != gormlogger.Warn {
+		t.Fatalf("release build GORM log level = %v, want Warn", lvl)
 	}
 }

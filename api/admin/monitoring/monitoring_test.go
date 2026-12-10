@@ -70,3 +70,38 @@ func TestMuteIncidentInputModes(t *testing.T) {
 		}
 	}
 }
+
+// review-2026-12-10 M-M1: explicit DTO prevents callers from mass-assigning
+// server-managed status/runtime fields when creating or updating synthetic checks.
+func TestBindSyntheticCheckIgnoresServerManagedFields(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	payload := `{
+		"id": 999,
+		"name": "public-check",
+		"type": "http",
+		"target": "https://example.com",
+		"open_ai_relay_id": 42,
+		"last_status": "healthy",
+		"last_success": true,
+		"last_message": "spoofed",
+		"last_latency_ms": 1,
+		"consecutive_failures": 99,
+		"consecutive_successes": 88
+	}`
+	c.Request = httptest.NewRequest("POST", "/api/admin/monitoring/checks", strings.NewReader(payload))
+	c.Request.Header.Set("Content-Type", "application/json")
+
+	check, ok := bindSyntheticCheck(c, true, true)
+	if !ok {
+		t.Fatal("expected valid request to bind")
+	}
+	if check.Id != 0 || check.OpenAIRelayID != 0 || check.LastStatus != "" || check.LastSuccess ||
+		check.LastMessage != "" || check.LastLatencyMS != 0 ||
+		check.ConsecutiveFailures != 0 || check.ConsecutiveSuccesses != 0 {
+		t.Fatalf("server-managed fields were mass-assigned: %+v", check)
+	}
+	if check.Name != "public-check" || check.Target != "https://example.com" {
+		t.Fatalf("expected user-editable fields to bind, got %+v", check)
+	}
+}

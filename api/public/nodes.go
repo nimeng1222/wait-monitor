@@ -8,7 +8,8 @@ import (
 )
 
 func GetNodesInformation(c *gin.Context) {
-	clientList, err := clients.GetAllClientBasicInfo()
+	// review-2026-12-10: read from TTL-cached client basic info instead of full table scan per request.
+	clientList, err := clients.GetAllClientBasicInfoCached()
 	if err != nil {
 		api.RespondErrorInternal(c, 500, "Failed to retrieve client information", err)
 		return

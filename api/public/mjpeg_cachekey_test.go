@@ -1,6 +1,10 @@
 package public
 
-import "testing"
+import (
+	"errors"
+	"net/http"
+	"testing"
+)
 
 // review-2026-07-26 P0-2：帧缓存 key 由 lang + tz_offset 拼成，两者都来自 query。
 // 修复前它们的取值域是无限的，攻击者每次换一个值就能让 2 秒缓存永远 miss，
@@ -77,5 +81,53 @@ func TestGetLangPackUsesNormalizedLang(t *testing.T) {
 	}
 	if getLangPack("whatever").Server != langEN.Server {
 		t.Error("getLangPack should fall back to the English pack")
+	}
+}
+
+type failingMJPEGWriter struct {
+	header http.Header
+}
+
+func (f *failingMJPEGWriter) Header() http.Header {
+	if f.header == nil {
+		f.header = http.Header{}
+	}
+	return f.header
+}
+func (f *failingMJPEGWriter) WriteHeader(int) {}
+func (f *failingMJPEGWriter) Write([]byte) (int, error) {
+	return 0, errors.New("broken pipe")
+}
+
+// review-2026-12-10 M-M8: verify MJPEG auth-scoped cache keys, per-IP + admin
+// quota isolation, and write error propagation.
+func TestMJPEGAuthScopeCacheKeyQuotaAndWriteError(t *testing.T) {
+	tz := 8
+	guestKey := mjpegFrameCacheKey("guest", "en", &tz, true)
+	adminKey := mjpegFrameCacheKey("admin", "en", &tz, true)
+	if guestKey == adminKey {
+		t.Fatalf("guest and admin MJPEG cache keys must be distinct: %q", guestKey)
+	}
+
+	// Per-IP guest cap (max 2) rejects 3rd stream from same IP, while admin pool stays independent.
+	l1, ok1 := publicMjpegQuota.Acquire("203.0.113.55")
+	l2, ok2 := publicMjpegQuota.Acquire("203.0.113.55")
+	if !ok1 || !ok2 {
+		t.Fatal("expected first two guest MJPEG streams from same IP to be admitted")
+	}
+	defer l1.Release()
+	defer l2.Release()
+	if _, ok3 := publicMjpegQuota.Acquire("203.0.113.55"); ok3 {
+		t.Fatal("expected 3rd concurrent guest MJPEG stream from same IP to be rejected")
+	}
+	adminLease, okAdmin := adminMjpegQuota.Acquire("203.0.113.55")
+	if !okAdmin {
+		t.Fatal("expected admin MJPEG quota pool to stay independent of guest per-IP cap")
+	}
+	adminLease.Release()
+
+	// writeMJPEGFrame returns underlying write errors so loops exit cleanly.
+	if err := writeMJPEGFrame(&failingMJPEGWriter{}, []byte("jpeg")); err == nil {
+		t.Fatal("expected writeMJPEGFrame to propagate write error")
 	}
 }

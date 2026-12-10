@@ -3,12 +3,15 @@ package tasks
 import (
 	"context"
 	"errors"
-	"slices"
+	"log/slog"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/wait/wait/database/dbcore"
 	"github.com/wait/wait/database/models"
 	"github.com/wait/wait/utils"
+	logutil "github.com/wait/wait/utils/log"
 	"github.com/wait/wait/utils/ratelimit"
 	"gorm.io/gorm"
 )
@@ -41,6 +44,7 @@ func AddPingTask(clients []string, name string, target, task_type string, interv
 	if err != nil {
 		return 0, err
 	}
+	InvalidatePingTaskMembershipCache()
 	ReloadPingSchedule()
 	return task.Id, nil
 }
@@ -56,6 +60,7 @@ func DeletePingTask(id []uint) error {
 	if result.RowsAffected == 0 {
 		return gorm.ErrRecordNotFound
 	}
+	InvalidatePingTaskMembershipCache()
 	ReloadPingSchedule()
 	return nil
 }
@@ -78,6 +83,7 @@ func EditPingTask(tasks []*models.PingTask) error {
 	}); err != nil {
 		return err
 	}
+	InvalidatePingTaskMembershipCache()
 	ReloadPingSchedule()
 	return nil
 }
@@ -128,19 +134,126 @@ func UpdatePingTaskOrder(order map[uint]int) error {
 	if err != nil {
 		return err
 	}
+	InvalidatePingTaskMembershipCache()
 	ReloadPingSchedule()
 	return nil
 }
 
 // review-2026-09-20 R06: both transports share validation and admission quotas.
+// review-2026-12-10: cached PingTask membership + bounded async batch writer.
 var (
 	ErrInvalidPingResult = errors.New("invalid or unassigned ping result")
 	ErrPingRateLimited   = errors.New("ping result quota exceeded")
+	ErrPingQueueFull     = errors.New("ping record write queue full")
 	pingNodeLimiter      = ratelimit.New(ratelimit.WithMaxBurst(1200))
 	pingGlobalLimiter    = ratelimit.New(ratelimit.WithMaxBurst(120000))
+
+	pingMembershipMu     sync.RWMutex
+	pingMembershipDB     *gorm.DB
+	pingMembershipLoaded bool
+	pingMembershipCache  = make(map[uint]map[string]struct{})
+	pingMembershipNeg    = make(map[uint]time.Time)
+
+	pingWriterMu            sync.Mutex
+	pingWriter              *pingRecordWriter
+	pingDroppedTotal        atomic.Uint64
+	pingLastDropWarnNanos   atomic.Int64
+	pingWriterFlushInterval = 2 * time.Second
 )
 
-func SavePingRecord(record models.PingRecord) error {
+const (
+	pingMembershipNegTTL       = 30 * time.Second
+	pingMembershipNegMaxSize   = 4096
+	pingWriterQueueCapacity    = 4096
+	pingWriterBatchSize        = 256
+	pingWriterDropWarnInterval = time.Second
+)
+
+// InvalidatePingTaskMembershipCache clears the cached task->clients membership map.
+// Called automatically on PingTask writes and ReloadPingSchedule. review-2026-12-10
+func InvalidatePingTaskMembershipCache() {
+	pingMembershipMu.Lock()
+	pingMembershipLoaded = false
+	pingMembershipDB = nil
+	pingMembershipCache = make(map[uint]map[string]struct{})
+	pingMembershipNeg = make(map[uint]time.Time)
+	pingMembershipMu.Unlock()
+}
+
+func isPingTaskClientAssigned(db *gorm.DB, taskID uint, clientUUID string) (bool, error) {
+	if db == nil {
+		return false, errors.New("database not initialized")
+	}
+
+	// Fast path: cached membership lookup with zero DB queries.
+	pingMembershipMu.RLock()
+	if pingMembershipLoaded && pingMembershipDB == db {
+		if members, ok := pingMembershipCache[taskID]; ok {
+			_, assigned := members[clientUUID]
+			pingMembershipMu.RUnlock()
+			return assigned, nil
+		}
+		if exp, neg := pingMembershipNeg[taskID]; neg && time.Now().Before(exp) {
+			pingMembershipMu.RUnlock()
+			return false, nil
+		}
+	}
+	pingMembershipMu.RUnlock()
+
+	pingMembershipMu.Lock()
+	defer pingMembershipMu.Unlock()
+
+	if !pingMembershipLoaded || pingMembershipDB != db {
+		var allTasks []models.PingTask
+		if err := db.Find(&allTasks).Error; err != nil {
+			return false, err
+		}
+		cache := make(map[uint]map[string]struct{}, len(allTasks))
+		for _, t := range allTasks {
+			members := make(map[string]struct{}, len(t.Clients))
+			for _, c := range t.Clients {
+				members[c] = struct{}{}
+			}
+			cache[t.Id] = members
+		}
+		pingMembershipCache = cache
+		pingMembershipNeg = make(map[uint]time.Time)
+		pingMembershipDB = db
+		pingMembershipLoaded = true
+	}
+
+	if members, ok := pingMembershipCache[taskID]; ok {
+		_, assigned := members[clientUUID]
+		return assigned, nil
+	}
+	if exp, neg := pingMembershipNeg[taskID]; neg && time.Now().Before(exp) {
+		return false, nil
+	}
+
+	// Single-task fallback handles PingTasks inserted directly outside AddPingTask
+	// (e.g. unit tests seeding via db.Create) without penalizing steady-state hits.
+	var task models.PingTask
+	if err := db.First(&task, taskID).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			if len(pingMembershipNeg) >= pingMembershipNegMaxSize {
+				pingMembershipNeg = make(map[uint]time.Time)
+			}
+			pingMembershipNeg[taskID] = time.Now().Add(pingMembershipNegTTL)
+			return false, nil
+		}
+		return false, err
+	}
+	members := make(map[string]struct{}, len(task.Clients))
+	for _, c := range task.Clients {
+		members[c] = struct{}{}
+	}
+	pingMembershipCache[taskID] = members
+	delete(pingMembershipNeg, taskID)
+	_, assigned := members[clientUUID]
+	return assigned, nil
+}
+
+func validateAndPreparePingRecord(record *models.PingRecord) error {
 	if ok, _ := pingNodeLimiter.Allow(record.Client); !ok {
 		return ErrPingRateLimited
 	}
@@ -152,20 +265,220 @@ func SavePingRecord(record models.PingRecord) error {
 		return ErrInvalidPingResult
 	}
 	db := dbcore.GetDBInstance()
-	var task models.PingTask
-	if err := db.First(&task, record.TaskId).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return ErrInvalidPingResult
-		}
+	assigned, err := isPingTaskClientAssigned(db, record.TaskId, record.Client)
+	if err != nil {
 		return err
 	}
-	if !slices.Contains(task.Clients, record.Client) {
+	if !assigned {
 		return ErrInvalidPingResult
 	}
 	if record.Time.ToTime().After(now) {
 		record.Time = models.FromTime(now)
 	}
-	return db.Create(&record).Error
+	return nil
+}
+
+func SavePingRecord(record models.PingRecord) error {
+	if err := validateAndPreparePingRecord(&record); err != nil {
+		return err
+	}
+	return dbcore.GetDBInstance().Create(&record).Error
+}
+
+type pingRecordWriter struct {
+	queue   chan models.PingRecord
+	flushCh chan chan error
+	stopCh  chan struct{}
+	doneCh  chan struct{}
+}
+
+func (w *pingRecordWriter) run(flushInterval time.Duration) {
+	defer close(w.doneCh)
+	batch := make([]models.PingRecord, 0, pingWriterBatchSize)
+
+	flushBatch := func() error {
+		if len(batch) == 0 {
+			return nil
+		}
+		db := dbcore.GetDBInstance()
+		if db == nil {
+			logutil.Warn("PING", "ping record batch dropped: database not ready",
+				slog.Int("dropped", len(batch)),
+			)
+			batch = batch[:0]
+			return errors.New("database not initialized")
+		}
+		err := db.CreateInBatches(&batch, pingWriterBatchSize).Error
+		if err != nil {
+			logutil.Error("PING", "failed to flush ping record batch",
+				slog.Int("count", len(batch)),
+				slog.String("error", err.Error()),
+			)
+		}
+		batch = batch[:0]
+		return err
+	}
+
+	drainAndFlush := func() error {
+		var firstErr error
+		// Cap per-flush drain to queue capacity so a continuous producer cannot starve callers.
+		for drained := 0; drained < pingWriterQueueCapacity; drained++ {
+			select {
+			case rec := <-w.queue:
+				batch = append(batch, rec)
+				if len(batch) >= pingWriterBatchSize {
+					if err := flushBatch(); err != nil && firstErr == nil {
+						firstErr = err
+					}
+				}
+			default:
+				if err := flushBatch(); err != nil && firstErr == nil {
+					firstErr = err
+				}
+				return firstErr
+			}
+		}
+		if err := flushBatch(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		return firstErr
+	}
+
+	if flushInterval <= 0 {
+		flushInterval = 2 * time.Second
+	}
+	ticker := time.NewTicker(flushInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case rec := <-w.queue:
+			batch = append(batch, rec)
+			if len(batch) >= pingWriterBatchSize {
+				_ = flushBatch()
+			}
+		case <-ticker.C:
+			_ = flushBatch()
+		case reply := <-w.flushCh:
+			reply <- drainAndFlush()
+		case <-w.stopCh:
+			_ = drainAndFlush()
+			return
+		}
+	}
+}
+
+func notePingQueueFullDrop() {
+	total := pingDroppedTotal.Add(1)
+	now := time.Now().UnixNano()
+	last := pingLastDropWarnNanos.Load()
+	if now-last < int64(pingWriterDropWarnInterval) {
+		return
+	}
+	if !pingLastDropWarnNanos.CompareAndSwap(last, now) {
+		return
+	}
+	logutil.Warn("PING", "ping record write queue full, dropping sample",
+		slog.Uint64("dropped_total", total),
+	)
+}
+
+func getOrStartPingRecordWriter() *pingRecordWriter {
+	pingWriterMu.Lock()
+	defer pingWriterMu.Unlock()
+	if pingWriter == nil {
+		w := &pingRecordWriter{
+			queue:   make(chan models.PingRecord, pingWriterQueueCapacity),
+			flushCh: make(chan chan error, 16),
+			stopCh:  make(chan struct{}),
+			doneCh:  make(chan struct{}),
+		}
+		pingWriter = w
+		go w.run(pingWriterFlushInterval)
+	}
+	return pingWriter
+}
+
+// StartPingRecordWriter idempotently starts the background ping record batch writer.
+// review-2026-12-10
+func StartPingRecordWriter() {
+	_ = getOrStartPingRecordWriter()
+}
+
+// EnqueuePingRecord validates record against cached PingTask membership and quotas,
+// then enqueues it for batched CreateInBatches persistence (every 2s or 256 rows).
+// review-2026-12-10
+func EnqueuePingRecord(record models.PingRecord) error {
+	if err := validateAndPreparePingRecord(&record); err != nil {
+		return err
+	}
+	w := getOrStartPingRecordWriter()
+	select {
+	case w.queue <- record:
+		return nil
+	default:
+		notePingQueueFullDrop()
+		return ErrPingQueueFull
+	}
+}
+
+// SavePingRecordAsync is an alias for EnqueuePingRecord for async transport callers.
+// review-2026-12-10
+func SavePingRecordAsync(record models.PingRecord) error {
+	return EnqueuePingRecord(record)
+}
+
+// FlushPingRecordWriter drains and persists all currently queued ping records,
+// honoring ctx cancellation/deadline. Safe to call repeatedly or during shutdown.
+// review-2026-12-10
+func FlushPingRecordWriter(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	pingWriterMu.Lock()
+	w := pingWriter
+	pingWriterMu.Unlock()
+	if w == nil {
+		return nil
+	}
+	reply := make(chan error, 1)
+	select {
+	case w.flushCh <- reply:
+	case <-w.doneCh:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	select {
+	case err := <-reply:
+		return err
+	case <-w.doneCh:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// StopPingRecordWriter flushes queued ping records and stops the background worker.
+// review-2026-12-10
+func StopPingRecordWriter(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	pingWriterMu.Lock()
+	w := pingWriter
+	pingWriter = nil
+	pingWriterMu.Unlock()
+	if w == nil {
+		return nil
+	}
+	close(w.stopCh)
+	select {
+	case <-w.doneCh:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // review-2026-09-20 performance: bound each writer transaction, not GORM DELETE Limit.
@@ -207,6 +520,7 @@ func DeleteAllPingRecords() error {
 	return result.Error
 }
 func ReloadPingSchedule() error {
+	InvalidatePingTaskMembershipCache()
 	db := dbcore.GetDBInstance()
 	var pingTasks []models.PingTask
 	if err := db.Find(&pingTasks).Error; err != nil {
@@ -229,7 +543,7 @@ func GetPingRecordsLimited(ctx context.Context, uuid string, taskId int, start, 
 }
 
 func getPingRecords(ctx context.Context, uuid string, taskId int, start, end time.Time, maxCount int) ([]models.PingRecord, error) {
-	db := dbcore.GetDBInstance()
+	db := dbcore.GetReadDB()
 	var records []models.PingRecord
 	dbQuery := db.WithContext(ctx).Model(&models.PingRecord{})
 	if uuid != "" {
@@ -276,7 +590,7 @@ func PublicPingRecords(ctx context.Context, uuids []string, taskID int, start, e
 // so row-budget tests do not depend on scanning 50,001 rows within three seconds.
 // review-2026-11-30 P1-8: bind LocalTime bounds for SQLite format/timezone accuracy.
 func queryPublicPingRecords(ctx context.Context, uuids []string, taskID int, start, end time.Time) ([]models.PingRecord, error) {
-	query := dbcore.GetDBInstance().WithContext(ctx).Model(&models.PingRecord{}).Where("time >= ? AND time <= ?", models.FromTime(start), models.FromTime(end))
+	query := dbcore.GetReadDB().WithContext(ctx).Model(&models.PingRecord{}).Where("time >= ? AND time <= ?", models.FromTime(start), models.FromTime(end))
 	if len(uuids) > 0 {
 		query = query.Where("client IN ?", uuids)
 	}

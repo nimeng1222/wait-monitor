@@ -213,3 +213,38 @@ func TestUnicodeEmoji(t *testing.T) {
 	}
 	t.Logf("Emoji for %s: %s", ISOCode, emoji)
 }
+
+// review-2026-12-10: geojs and ipinfo cap HTTP response reads to 64 KiB so
+// compromised or misbehaving external GeoIP endpoints cannot exhaust memory.
+func TestExternalGeoIPCapsResponseBodySize(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := config.SetDb(db); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.SetMany(map[string]any{config.GeoIpEnabledKey: true, config.GeoIpAllowExternalKey: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	oversizedJSON := `{"country":"` + strings.Repeat("A", 128<<10) + `","country_code":"US"}`
+	transport := geoIPRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: 200,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader(oversizedJSON)),
+			Request:    req,
+		}, nil
+	})
+	ipinfo, _ := geoip.NewIPInfoService()
+	geojs, _ := geoip.NewGeoJSService()
+	ipinfo.Client.Transport = transport
+	geojs.Client.Transport = transport
+
+	for _, provider := range []geoip.GeoIPService{ipinfo, geojs} {
+		if _, err := provider.GetGeoInfo(net.ParseIP("8.8.8.8")); err == nil {
+			t.Fatalf("%s accepted oversized (>64KiB) response body", provider.Name())
+		}
+	}
+}

@@ -29,6 +29,13 @@ func EnsureCSRFCookie(c *gin.Context) error {
 		return nil
 	}
 
+	return RotateCSRFCookie(c)
+}
+
+// RotateCSRFCookie always generates and sets a fresh csrf_token cookie,
+// eliminating pre-auth CSRF token fixation across login and OAuth boundaries.
+// review-2026-12-10
+func RotateCSRFCookie(c *gin.Context) error {
 	token, err := generateCSRFToken()
 	if err != nil {
 		return err

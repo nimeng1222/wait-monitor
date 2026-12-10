@@ -2,6 +2,8 @@ package cloudflare
 
 import (
 	"fmt"
+	"net/url"
+	"regexp"
 	"strings"
 	"time"
 
@@ -11,6 +13,42 @@ import (
 	"github.com/wait/wait/utils"
 	"github.com/wait/wait/utils/oauth/factory"
 )
+
+var (
+	cloudflareTeamLabelPattern  = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
+	cloudflareTeamDomainPattern = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.cloudflareaccess\.com$`)
+)
+
+// normalizeCloudflareTeamDomain validates TeamDomain to prevent SSRF or URL
+// injection when constructing the Cloudflare Access certs/issuer endpoint.
+// review-2026-12-10
+func normalizeCloudflareTeamDomain(raw string) (string, error) {
+	trimmed := strings.ToLower(strings.TrimSpace(raw))
+	if trimmed == "" {
+		return "", fmt.Errorf("team_domain is required")
+	}
+	if strings.Contains(trimmed, "://") {
+		parsed, err := url.Parse(trimmed)
+		if err != nil || parsed.Scheme != "https" || parsed.User != nil ||
+			parsed.RawQuery != "" || parsed.Fragment != "" ||
+			(parsed.Path != "" && parsed.Path != "/") || parsed.Port() != "" {
+			return "", fmt.Errorf("invalid Cloudflare Access team_domain")
+		}
+		host := strings.ToLower(parsed.Hostname())
+		if !cloudflareTeamDomainPattern.MatchString(host) {
+			return "", fmt.Errorf("team_domain must be a valid *.cloudflareaccess.com domain")
+		}
+		return "https://" + host, nil
+	}
+	trimmed = strings.TrimSuffix(trimmed, "/")
+	if cloudflareTeamLabelPattern.MatchString(trimmed) {
+		return "https://" + trimmed + ".cloudflareaccess.com", nil
+	}
+	if cloudflareTeamDomainPattern.MatchString(trimmed) {
+		return "https://" + trimmed, nil
+	}
+	return "", fmt.Errorf("invalid Cloudflare Access team_domain")
+}
 
 func (c *Cloudflare) GetName() string {
 	return "CloudflareAccess"
@@ -56,10 +94,9 @@ func (c *Cloudflare) OnCallback(ctx *gin.Context, state string, query map[string
 	}
 
 	// 验证 JWT
-	teamDomain := c.Addition.TeamDomain
-	// 如果不是完整的URL，则默认添加 https 前缀和 cloudflareaccess.com 后缀
-	if !strings.HasPrefix(teamDomain, "https://") {
-		teamDomain = "https://" + teamDomain + ".cloudflareaccess.com"
+	teamDomain, err := normalizeCloudflareTeamDomain(c.Addition.TeamDomain)
+	if err != nil {
+		return factory.OidcCallback{}, err
 	}
 
 	certsURL := fmt.Sprintf("%s/cdn-cgi/access/certs", teamDomain)
@@ -100,8 +137,8 @@ func (c *Cloudflare) OnCallback(ctx *gin.Context, state string, query map[string
 }
 
 func (c *Cloudflare) Init() error {
-	if c.Addition.TeamDomain == "" {
-		return fmt.Errorf("team_domain is required")
+	if _, err := normalizeCloudflareTeamDomain(c.Addition.TeamDomain); err != nil {
+		return err
 	}
 	if c.Addition.PolicyAUD == "" {
 		return fmt.Errorf("policy_aud is required")

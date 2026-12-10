@@ -33,10 +33,12 @@ import (
 const tokenHashPrefix = "sha256:"
 
 var (
-	// review-2026-11-30: allow migrateLegacyClientTokens to retry if an earlier
-	// DB query or update failed instead of permanently latching via sync.Once.
+	// review-2026-11-30 / review-2026-12-10: allow migrateLegacyClientTokens to retry
+	// if an earlier DB query or update failed, and track the DB pointer so test DB
+	// swaps via OverrideDBForTest do not skip migration.
 	tokenMigrationMu   sync.Mutex
 	tokenMigrationDone bool
+	tokenMigrationDB   *gorm.DB
 )
 
 // tokenStorageValue 返回 token 的存储值：已哈希则原样，否则计算 sha256 哈希。
@@ -73,30 +75,52 @@ func TokenMatches(stored, presented string) bool {
 	return false
 }
 
-// migrateLegacyClientTokens 一次性将存量明文 token 迁移为哈希（幂等）。
-// review-2026-11-30: retries on transient DB errors until every row succeeds.
-func migrateLegacyClientTokens(db *gorm.DB) {
+// migrateLegacyClientTokensErr hashes any legacy plaintext client tokens in db.
+// Idempotent per *gorm.DB pointer; retries on transient errors until all rows succeed.
+// review-2026-12-10
+func migrateLegacyClientTokensErr(db *gorm.DB) error {
 	tokenMigrationMu.Lock()
 	defer tokenMigrationMu.Unlock()
-	if tokenMigrationDone || db == nil {
-		return
+	if db == nil {
+		return nil
+	}
+	if tokenMigrationDone && tokenMigrationDB == db {
+		return nil
 	}
 	var clients []models.Client
 	if err := db.Select("uuid, token").Find(&clients).Error; err != nil {
-		return
+		return err
 	}
-	allSucceeded := true
+	var firstErr error
 	for _, c := range clients {
 		if c.Token == "" || strings.HasPrefix(c.Token, tokenHashPrefix) {
 			continue
 		}
 		if err := db.Model(&models.Client{}).Where("uuid = ?", c.UUID).Update("token", tokenStorageValue(c.Token)).Error; err != nil {
-			allSucceeded = false
+			if firstErr == nil {
+				firstErr = err
+			}
 		}
 	}
-	if allSucceeded {
-		tokenMigrationDone = true
+	if firstErr != nil {
+		return firstErr
 	}
+	tokenMigrationDone = true
+	tokenMigrationDB = db
+	return nil
+}
+
+// migrateLegacyClientTokens 一次性将存量明文 token 迁移为哈希（幂等）。
+// review-2026-11-30: retries on transient DB errors until every row succeeds.
+func migrateLegacyClientTokens(db *gorm.DB) {
+	_ = migrateLegacyClientTokensErr(db)
+}
+
+// MigrateLegacyClientTokens performs startup migration of any legacy plaintext
+// client tokens to SHA-256 hashes. Resets automatically when the underlying DB
+// instance pointer changes (e.g., OverrideDBForTest). review-2026-12-10
+func MigrateLegacyClientTokens() error {
+	return migrateLegacyClientTokensErr(dbcore.GetDBInstance())
 }
 
 const (

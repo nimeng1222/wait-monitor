@@ -64,3 +64,42 @@ func TestCloudflareUninitializedStateCacheFailsClosed(t *testing.T) {
 		t.Fatal("expected uninitialized Cloudflare provider to fail closed")
 	}
 }
+
+// review-2026-12-10: Cloudflare Access team_domain must be a valid subdomain
+// label or <label>.cloudflareaccess.com hostname, preventing SSRF/JWKS hijack.
+func TestCloudflareTeamDomainValidation(t *testing.T) {
+	valid := map[string]string{
+		"my-team":                           "https://my-team.cloudflareaccess.com",
+		"My-Team.cloudflareaccess.com":      "https://my-team.cloudflareaccess.com",
+		"https://team.cloudflareaccess.com": "https://team.cloudflareaccess.com",
+		"a1":                                "https://a1.cloudflareaccess.com",
+	}
+	for input, want := range valid {
+		got, err := normalizeCloudflareTeamDomain(input)
+		if err != nil || got != want {
+			t.Fatalf("normalizeCloudflareTeamDomain(%q) = (%q, %v), want (%q, nil)", input, got, err, want)
+		}
+	}
+
+	invalid := []string{
+		"",
+		"evil.com",
+		"team.cloudflareaccess.com.evil.com",
+		"http://team.cloudflareaccess.com",
+		"https://evil.com",
+		"https://team.cloudflareaccess.com/path",
+		"https://team.cloudflareaccess.com:8443",
+		"team/path",
+		"user@team.cloudflareaccess.com",
+		"-bad-label",
+		"bad-label-",
+		"127.0.0.1",
+	}
+	for _, input := range invalid {
+		c := &Cloudflare{Addition: Addition{TeamDomain: input, PolicyAUD: "aud"}}
+		if err := c.Init(); err == nil {
+			_ = c.Destroy()
+			t.Fatalf("expected invalid TeamDomain %q to be rejected by Init()", input)
+		}
+	}
+}

@@ -1,7 +1,9 @@
 package public
 
 import (
+	"context"
 	"errors"
+	"net/http"
 	"slices"
 	"strconv"
 	"strings"
@@ -15,16 +17,46 @@ import (
 )
 
 const (
-	// maxHoursPublic is the maximum time window for public API record queries.
-	maxHoursPublic      = 168 // 7 days
-	maxPingBatchHours   = 24
-	maxPingBatchClients = 50
+	// review-2026-12-10 M-M6: align anonymous guest history window to 24h while
+	// preserving 168h (7 days) for administrators, and bound concurrent queries/rows.
+	maxHoursPublic            = 24  // guest max window (hours)
+	maxHoursAdmin             = 168 // admin max window (7 days)
+	maxPublicLoadRows         = 10000
+	publicHistoryMaxConc      = 4
+	maxPingBatchHours         = 24
+	maxPingBatchClients       = 50
 )
 
 var (
-	getRecordsByClientAndTime    = records.GetRecordsByClientAndTime
-	getGPURecordsByClientAndTime = records.GetGPURecordsByClientAndTime
+	// Test seams (nil in production -> uses context-aware bounded DB queries).
+	getRecordsByClientAndTime    func(uuid string, start, end time.Time) ([]models.Record, error)
+	getGPURecordsByClientAndTime func(uuid string, start, end time.Time) ([]models.GPURecord, error)
+
+	publicHistoryQuerySlots = make(chan struct{}, publicHistoryMaxConc)
 )
+
+func maxRecordHoursForRequest(c *gin.Context) int {
+	if api.GetRole(c) == api.RoleAdmin {
+		return maxHoursAdmin
+	}
+	return maxHoursPublic
+}
+
+func tryAcquirePublicHistorySlot(ctx context.Context) bool {
+	if ctx != nil && ctx.Err() != nil {
+		return false
+	}
+	select {
+	case publicHistoryQuerySlots <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func releasePublicHistorySlot() {
+	<-publicHistoryQuerySlots
+}
 
 func GetRecordsByUUID(c *gin.Context) {
 	uuid := c.Query("uuid")
@@ -58,8 +90,9 @@ func GetRecordsByUUID(c *gin.Context) {
 	if hoursInt <= 0 {
 		hoursInt = 4
 	}
-	if hoursInt > maxHoursPublic {
-		hoursInt = maxHoursPublic
+	maxHours := maxRecordHoursForRequest(c)
+	if hoursInt > maxHours {
+		hoursInt = maxHours
 	}
 
 	// 验证 load_type 参数
@@ -74,7 +107,20 @@ func GetRecordsByUUID(c *gin.Context) {
 		return
 	}
 
-	clientRecords, err := getRecordsByClientAndTime(uuid, time.Now().Add(-time.Duration(hoursInt)*time.Hour), time.Now())
+	if !tryAcquirePublicHistorySlot(c.Request.Context()) {
+		api.RespondError(c, http.StatusTooManyRequests, "Too many concurrent history queries")
+		return
+	}
+	defer releasePublicHistorySlot()
+
+	endTime := time.Now()
+	startTime := endTime.Add(-time.Duration(hoursInt) * time.Hour)
+	var clientRecords []models.Record
+	if getRecordsByClientAndTime != nil {
+		clientRecords, err = getRecordsByClientAndTime(uuid, startTime, endTime)
+	} else {
+		clientRecords, err = records.GetRecordsByClientAndTimeWithContext(c.Request.Context(), uuid, startTime, endTime, maxPublicLoadRows)
+	}
 	if err != nil {
 		api.RespondErrorInternal(c, 500, "Failed to fetch records", err)
 		return
@@ -98,7 +144,12 @@ func GetRecordsByUUID(c *gin.Context) {
 
 	// 自动检测是否有GPU数据并附加到响应中
 	if loadType == "" || loadType == "all" || loadType == "gpu" {
-		gpuRecords, err := getGPURecordsByClientAndTime(uuid, time.Now().Add(-time.Duration(hoursInt)*time.Hour), time.Now())
+		var gpuRecords []models.GPURecord
+		if getGPURecordsByClientAndTime != nil {
+			gpuRecords, err = getGPURecordsByClientAndTime(uuid, startTime, endTime)
+		} else {
+			gpuRecords, err = records.GetGPURecordsByClientAndTimeWithContext(c.Request.Context(), uuid, startTime, endTime, maxPublicLoadRows)
+		}
 		if err == nil && len(gpuRecords) > 0 {
 			// 新 Agent 按稳定 ID 分组；旧 Agent 没有 ID 时兼容索引。
 			gpuDevices := make(map[string]interface{})
@@ -484,8 +535,9 @@ func GetPingRecords(c *gin.Context) {
 	if hoursInt <= 0 {
 		hoursInt = 4
 	}
-	if hoursInt > maxHoursPublic {
-		hoursInt = maxHoursPublic
+	maxHours := maxRecordHoursForRequest(c)
+	if hoursInt > maxHours {
+		hoursInt = maxHours
 	}
 
 	endTime := time.Now()
@@ -511,10 +563,6 @@ func GetPingRecords(c *gin.Context) {
 		api.RespondError(c, 422, err.Error())
 		return
 	}
-	if errors.Is(err, tasks.ErrPingHistoryTooLarge) {
-		api.RespondError(c, 422, err.Error())
-		return
-	}
 	if err != nil {
 		api.RespondErrorInternal(c, 500, "Failed to fetch ping records", err)
 		return
@@ -527,10 +575,21 @@ func GetPingRecords(c *gin.Context) {
 		min   int
 		max   int
 	})
+	// review-2026-12-10: accumulate per-task stats in a single pass over records
+	// instead of O(T * R) rescanning per ping task.
+	taskAccumulators := make(map[uint]*pingAccumulator)
 
 	for _, r := range records {
 		if hiddenMap[r.Client] {
 			continue // 跳过隐藏的节点
+		}
+		if uuid == "" || r.Client == uuid {
+			acc := taskAccumulators[r.TaskId]
+			if acc == nil {
+				acc = &pingAccumulator{}
+				taskAccumulators[r.TaskId] = acc
+			}
+			acc.add(r.Value)
 		}
 		toTime := r.Time.ToTime()
 		rec := RecordsResp{
@@ -615,7 +674,10 @@ func GetPingRecords(c *gin.Context) {
 				}
 			}
 
-			aggregate := summarizePingTaskRecords(records, t.Id, uuid, hiddenMap)
+			var aggregate pingTaskAggregate
+			if acc := taskAccumulators[t.Id]; acc != nil {
+				aggregate = acc.summary()
+			}
 
 			taskInfo := gin.H{
 				"id":       t.Id,

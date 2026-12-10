@@ -9,16 +9,33 @@ import (
 	"github.com/wait/wait/ws"
 )
 
+const (
+	// review-2026-12-10: bound concurrent ping dispatch workers and use a single
+	// scheduler goroutine across all intervals so distinct task intervals cannot
+	// spawn unbounded goroutines.
+	maxConcurrentPingExecutions = 64
+	minPingScheduleIntervalSec  = 1
+)
+
 // PingTaskManager 管理定时器和任务
 type PingTaskManager struct {
 	mu         sync.Mutex
 	baseCtx    context.Context
 	cancelFunc context.CancelFunc
 	tasks      map[int][]models.PingTask
+	execSlots  chan struct{}
 }
 
 var manager = &PingTaskManager{
-	tasks: make(map[int][]models.PingTask),
+	tasks:     make(map[int][]models.PingTask),
+	execSlots: make(chan struct{}, maxConcurrentPingExecutions),
+}
+
+func (m *PingTaskManager) ensureExecSlotsLocked() chan struct{} {
+	if m.execSlots == nil {
+		m.execSlots = make(chan struct{}, maxConcurrentPingExecutions)
+	}
+	return m.execSlots
 }
 
 // SetBaseContext binds the manager's reload contexts to a parent shutdown
@@ -61,21 +78,26 @@ func (m *PingTaskManager) Reload(pingTasks []models.PingTask) error {
 	m.cancelFunc = cancel
 
 	m.tasks = make(map[int][]models.PingTask)
+	slots := m.ensureExecSlotsLocked()
 
 	// 按Interval分组任务
 	taskGroups := make(map[int][]models.PingTask)
 	for _, task := range pingTasks {
-		if task.Interval <= 0 {
+		if task.Interval < minPingScheduleIntervalSec {
 			continue
 		}
 		taskGroups[task.Interval] = append(taskGroups[task.Interval], task)
 	}
-
-	// 为每个唯一的Interval创建协程
-	for interval, tasks := range taskGroups {
-		m.tasks[interval] = tasks
-		go m.runPreciseLoop(ctx, time.Duration(interval)*time.Second, tasks)
+	for interval, group := range taskGroups {
+		m.tasks[interval] = group
 	}
+	if len(taskGroups) == 0 {
+		return nil
+	}
+
+	// Single scheduler loop drives all distinct intervals with one timer,
+	// dispatching tasks through the bounded execSlots semaphore. review-2026-12-10
+	go m.runScheduleLoop(ctx, taskGroups, slots)
 	return nil
 }
 
@@ -92,29 +114,62 @@ func nextPingTick(prevNext, now time.Time, interval time.Duration) (nextTick tim
 	return nextTick, wait
 }
 
-func (m *PingTaskManager) runPreciseLoop(ctx context.Context, interval time.Duration, tasks []models.PingTask) {
-	// Start the first timer.
-	timer := time.NewTimer(interval)
+func (m *PingTaskManager) runScheduleLoop(ctx context.Context, taskGroups map[int][]models.PingTask, slots chan struct{}) {
+	now := time.Now()
+	nextTicks := make(map[int]time.Time, len(taskGroups))
+	for intervalSec := range taskGroups {
+		nextTicks[intervalSec] = now.Add(time.Duration(intervalSec) * time.Second)
+	}
 
-	// This will be the reference point for all future ticks.
-	// By adding the interval to this time, we avoid accumulating execution delays.
-	nextTick := time.Now().Add(interval)
+	nearestWait := func(current time.Time) time.Duration {
+		var minWait time.Duration
+		first := true
+		for _, ts := range nextTicks {
+			w := ts.Sub(current)
+			if w < 0 {
+				w = 0
+			}
+			if first || w < minWait {
+				minWait = w
+				first = false
+			}
+		}
+		return minWait
+	}
+
+	timer := time.NewTimer(nearestWait(now))
 	defer timer.Stop()
 
 	for {
 		select {
-		case <-timer.C:
-			onlineClients := ws.GetConnectedClients()
-			for _, task := range tasks {
-				go executePingTask(ctx, task, onlineClients)
-			}
-
-			var wait time.Duration
-			nextTick, wait = nextPingTick(nextTick, time.Now(), interval)
-			timer.Reset(wait)
-
 		case <-ctx.Done():
 			return
+		case <-timer.C:
+			tickNow := time.Now()
+			var dueTasks []models.PingTask
+			for intervalSec, group := range taskGroups {
+				if !nextTicks[intervalSec].After(tickNow) {
+					dueTasks = append(dueTasks, group...)
+					next, _ := nextPingTick(nextTicks[intervalSec], tickNow, time.Duration(intervalSec)*time.Second)
+					nextTicks[intervalSec] = next
+				}
+			}
+			if len(dueTasks) > 0 {
+				onlineClients := ws.GetConnectedClients()
+				for _, task := range dueTasks {
+					t := task
+					select {
+					case slots <- struct{}{}:
+						go func() {
+							defer func() { <-slots }()
+							executePingTask(ctx, t, onlineClients)
+						}()
+					case <-ctx.Done():
+						return
+					}
+				}
+			}
+			timer.Reset(nearestWait(time.Now()))
 		}
 	}
 }

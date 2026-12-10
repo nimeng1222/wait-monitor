@@ -45,6 +45,8 @@ var forbiddenPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("5f00::/16"),
 	netip.MustParsePrefix("fc00::/7"),
 	netip.MustParsePrefix("fe80::/10"),
+	netip.MustParsePrefix("fec0::/10"),       // review-2026-12-10: deprecated IPv6 site-local
+	netip.MustParsePrefix("::ffff:0:0:0/96"), // review-2026-12-10: RFC 2765 IPv4-translated
 	netip.MustParsePrefix("ff00::/8"),
 }
 
@@ -85,30 +87,49 @@ func resolvePublicHost(ctx context.Context, host string) ([]net.IP, error) {
 	return ips, nil
 }
 
+// NewDialContext returns a DialContext function with optional SSRF IP filtering
+// and configurable dial timeout, shared by HTTP, SMTP, and webhook transports.
+// When allowPrivate is false, the target is resolved and every IP is checked
+// against IsForbiddenIP before dialing the verified IP directly (no DNS rebinding).
+// review-2026-12-10
+func NewDialContext(allowPrivate bool, timeout time.Duration) func(ctx context.Context, network, address string) (net.Conn, error) {
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	return func(ctx context.Context, network, address string) (net.Conn, error) {
+		dialer := &net.Dialer{Timeout: timeout}
+		if allowPrivate {
+			return dialer.DialContext(ctx, network, address)
+		}
+		host, port, err := net.SplitHostPort(address)
+		if err != nil {
+			return nil, err
+		}
+		ips, err := resolvePublicHost(ctx, host)
+		if err != nil {
+			return nil, err
+		}
+		var lastErr error
+		for _, ip := range ips {
+			conn, derr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+			if derr == nil {
+				return conn, nil
+			}
+			lastErr = derr
+		}
+		if lastErr != nil {
+			return nil, lastErr
+		}
+		return nil, fmt.Errorf("failed to connect to %s", address)
+	}
+}
+
+var defaultPublicOnlyDial = NewDialContext(false, 30*time.Second)
+
 // PublicOnlyDialContext 在建立连接前解析并校验目标 IP，拒绝内网地址，
 // 再按已校验 IP 拨号，消除 DNS-rebinding 窗口。
 func PublicOnlyDialContext(ctx context.Context, network, address string) (net.Conn, error) {
-	host, port, err := net.SplitHostPort(address)
-	if err != nil {
-		return nil, err
-	}
-	ips, err := resolvePublicHost(ctx, host)
-	if err != nil {
-		return nil, err
-	}
-	dialer := &net.Dialer{Timeout: 30 * time.Second}
-	var lastErr error
-	for _, ip := range ips {
-		conn, derr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
-		if derr == nil {
-			return conn, nil
-		}
-		lastErr = derr
-	}
-	if lastErr != nil {
-		return nil, lastErr
-	}
-	return nil, fmt.Errorf("failed to connect to %s", address)
+	return defaultPublicOnlyDial(ctx, network, address)
 }
 
 // NewSafeClient 返回一个禁止访问内网地址、并对重定向再次校验协议的 HTTP client。
@@ -116,8 +137,11 @@ func NewSafeClient(timeout time.Duration) *http.Client {
 	return &http.Client{
 		Timeout: timeout,
 		Transport: &http.Transport{
-			DialContext:       PublicOnlyDialContext,
-			DisableKeepAlives: true,
+			DialContext:           PublicOnlyDialContext,
+			DisableKeepAlives:     true,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ResponseHeaderTimeout: 15 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
 		},
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 10 {

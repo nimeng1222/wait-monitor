@@ -19,6 +19,8 @@ import (
 	"github.com/wait/wait/config"
 	database "github.com/wait/wait/database"
 	"github.com/wait/wait/database/auditlog"
+	"github.com/wait/wait/database/tasks"
+	"github.com/wait/wait/utils"
 	"github.com/wait/wait/utils/cloudflared"
 	"github.com/wait/wait/utils/geoip"
 	logutil "github.com/wait/wait/utils/log"
@@ -97,7 +99,14 @@ func RunServer() error {
 	stopCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	go DoScheduledWork(stopCtx)
+	// review-2026-12-10: start batched ping record writer on startup.
+	tasks.StartPingRecordWriter()
+
+	scheduledWorkWG.Add(1)
+	go func() {
+		defer scheduledWorkWG.Done()
+		DoScheduledWork(stopCtx)
+	}()
 	go messageSender.Initialize()
 	go oauth.Initialize()
 
@@ -113,34 +122,53 @@ func RunServer() error {
 	logDangerousSecurityOverrides()
 
 	r := gin.New()
-	// 信任代理配置（review-P1 #16 + cloudflared 场景修正）：
-	// - 默认 nil（不信任任何代理）：Gin 默认信任 0.0.0.0/0，c.ClientIP() 会直接采用
-	//   X-Forwarded-For / X-Real-IP 头，可被任意客户端伪造，进而绕过基于 IP 的登录
-	//   限流（loginAttemptsByIP）并污染审计日志。直连部署必须保持 nil。
-	// - cloudflared tunnel 启用时信任 loopback：此时所有请求的 RemoteAddr 都是
-	//   127.0.0.1（cloudflared 本地反代），若仍不信任任何代理，c.ClientIP() 对所有
-	//   访客都是 127.0.0.1 —— 登录限流退化为全员共享一个桶，审计日志 IP 全部失真。
-	//   cloudflared 在边缘覆盖客户端伪造的 XFF 并写入真实访客 IP；外网无法把 TCP
-	//   RemoteAddr 伪装成 loopback，因此信任 127.0.0.1/::1 不会重新引入伪造风险。
-	// 其他反代（nginx 等）部署同理需要显式配置对应网段；这里有意不读环境变量自动
-	// 信任任意网段：信任配置错误会重新引入绕过风险，宁可默认严格。
-	trustedProxies := []string(nil)
-	if cloudflaredEnabled {
-		trustedProxies = []string{"127.0.0.1/32", "::1/128"}
+	// review-2026-12-10: wire WAIT_TRUSTED_PROXIES into Gin trusted proxies (merging
+	// loopback when cloudflared is enabled). Nil keeps strict direct-connect behavior.
+	trustedProxies := buildTrustedProxies(cloudflaredEnabled)
+	if err := r.SetTrustedProxies(trustedProxies); err != nil {
+		log.Printf("Failed to configure trusted proxies %v: %v", trustedProxies, err)
 	}
-	_ = r.SetTrustedProxies(trustedProxies)
 	r.Use(logutil.GinLogger())
 	r.Use(logutil.GinRecovery())
+	// review-2026-12-10: register SecurityHeadersMiddleware BEFORE CORS/Identity/PrivateSite
+	// so aborted 401/403/429/204 responses still include CSP/HSTS/nosniff/X-Frame-Options.
+	r.Use(SecurityHeadersMiddleware())
 	r.Use(DynamicCORSMiddleware())
 	r.Use(api.IdentityMiddleware())
 	r.Use(removeInitialAdminCredentialsAfterFirstSuccessLogin())
 	r.Use(api.PrivateSiteMiddleware())
-	r.Use(SecurityHeadersMiddleware())
 	r.Any("/ping", pingHandler)
 
 	RegisterRoutes(r)
 
 	return listenAndServe(r, stopCtx, stop)
+}
+
+func buildTrustedProxies(cloudflaredEnabled bool) []string {
+	envProxies := utils.TrustedProxiesFromEnv()
+	if len(envProxies) == 0 && !cloudflaredEnabled {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(envProxies)+2)
+	merged := make([]string, 0, len(envProxies)+2)
+	add := func(entry string) {
+		if entry == "" {
+			return
+		}
+		if _, ok := seen[entry]; ok {
+			return
+		}
+		seen[entry] = struct{}{}
+		merged = append(merged, entry)
+	}
+	for _, entry := range envProxies {
+		add(entry)
+	}
+	if cloudflaredEnabled {
+		add("127.0.0.1/32")
+		add("::1/128")
+	}
+	return merged
 }
 
 func subscribeConfigChanges() {
@@ -193,5 +221,12 @@ func logDangerousSecurityOverrides() {
 	}
 	if api.LegacyClientTokenTransportEnabled() {
 		log.Printf("[DANGER] WAIT_ALLOW_LEGACY_CLIENT_TOKEN_TRANSPORT=true; agent endpoints may accept tokens via URL query or request body")
+	}
+	// review-2026-12-10: surface trusted-proxy overrides prominently at startup.
+	if trusted := strings.TrimSpace(os.Getenv("WAIT_TRUSTED_PROXIES")); trusted != "" {
+		log.Printf("[SECURITY] WAIT_TRUSTED_PROXIES configured: %s", trusted)
+	}
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("WAIT_TRUST_PROXY_HEADERS")), "true") {
+		log.Printf("[DANGER] WAIT_TRUST_PROXY_HEADERS=true; forwarded proxy headers are trusted globally")
 	}
 }

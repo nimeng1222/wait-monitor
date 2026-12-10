@@ -180,6 +180,24 @@ func feedTrafficState(uuid string, report common.Report) {
 	trafficstate.SyncReport(uuid, client, &report)
 }
 
+// IngestDecodedClientReport validates quotas, prepares, caches, and updates
+// traffic state for an already-decoded client report without redundant JSON
+// unmarshalling on the WebSocket hot path. review-2026-12-10
+func IngestDecodedClientReport(uuid string, report common.Report, payloadBytes int64) (common.Report, error) {
+	if err := reportAdmission.allow(uuid, payloadBytes); err != nil {
+		return common.Report{}, err
+	}
+	prepared, err := prepareClientReport(uuid, report, time.Now())
+	if err != nil {
+		return common.Report{}, err
+	}
+	if err := appendClientReport(uuid, prepared); err != nil {
+		return common.Report{}, err
+	}
+	feedTrafficState(uuid, prepared)
+	return prepared, nil
+}
+
 // IngestClientReportJSON is the shared REST/WebSocket admission path. Bytes
 // are charged before decoding so malformed authenticated traffic cannot bypass
 // the cumulative quota. review-2026-08-16 P1-9

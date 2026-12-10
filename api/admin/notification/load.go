@@ -1,13 +1,33 @@
 package notification
 
 import (
+	"math"
 	"net/http"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/wait/wait/api"
 	"github.com/wait/wait/database/models"
 	"github.com/wait/wait/database/notification"
+	"github.com/wait/wait/utils/notifier"
 )
+
+func validateLoadRuleParams(metric string, threshold, ratio float32, interval int) (string, string) {
+	normalized := strings.ToLower(strings.TrimSpace(metric))
+	if !notifier.IsAllowedLoadMetric(normalized) {
+		return "", "Invalid metric; allowed values are cpu, ram, load, disk, net_in, net_out, swap, temp, process, connections, connections_udp"
+	}
+	if math.IsNaN(float64(threshold)) || math.IsInf(float64(threshold), 0) || threshold < 0 {
+		return "", "Threshold must be a finite non-negative number"
+	}
+	if math.IsNaN(float64(ratio)) || math.IsInf(float64(ratio), 0) || ratio <= 0 || ratio > 1 {
+		return "", "Ratio must be between 0 and 1"
+	}
+	if interval > 4*60 || interval <= 0 {
+		return "", "Interval must be between 1 and 240 minutes"
+	}
+	return normalized, ""
+}
 
 // POST body: clients []string, name string, metric string, threshold float32, ratio float32, interval int
 func AddLoadNotification(c *gin.Context) {
@@ -25,16 +45,13 @@ func AddLoadNotification(c *gin.Context) {
 		return
 	}
 
-	if req.Interval > 4*60 || req.Interval <= 0 {
-		api.RespondError(c, http.StatusBadRequest, "Interval must be between 1 and 240 minutes")
-		return
-	}
-	if req.Ratio <= 0 || req.Ratio > 1 {
-		api.RespondError(c, http.StatusBadRequest, "Ratio must be between 0 and 1")
+	normalizedMetric, errMsg := validateLoadRuleParams(req.Metric, req.Threshold, req.Ratio, req.Interval)
+	if errMsg != "" {
+		api.RespondError(c, http.StatusBadRequest, errMsg)
 		return
 	}
 
-	if taskID, err := notification.AddLoadNotification(req.Clients, req.Name, req.Metric, req.Threshold, req.Ratio, req.Interval); err != nil {
+	if taskID, err := notification.AddLoadNotification(req.Clients, req.Name, normalizedMetric, req.Threshold, req.Ratio, req.Interval); err != nil {
 		api.RespondErrorInternal(c, http.StatusInternalServerError, "Request failed", err)
 	} else {
 		api.RespondSuccess(c, gin.H{"task_id": taskID})
@@ -88,14 +105,12 @@ func EditLoadNotification(c *gin.Context) {
 			api.RespondError(c, http.StatusBadRequest, "Notification entry must not be null")
 			return
 		}
-		if n.Interval > 4*60 || n.Interval <= 0 {
-			api.RespondError(c, http.StatusBadRequest, "Interval must be between 1 and 240 minutes")
+		normalizedMetric, errMsg := validateLoadRuleParams(n.Metric, n.Threshold, n.Ratio, n.Interval)
+		if errMsg != "" {
+			api.RespondError(c, http.StatusBadRequest, errMsg)
 			return
 		}
-		if n.Ratio <= 0 || n.Ratio > 1 {
-			api.RespondError(c, http.StatusBadRequest, "Ratio must be between 0 and 1")
-			return
-		}
+		n.Metric = normalizedMetric
 	}
 
 	if err := notification.EditLoadNotification(req.Notifications); err != nil {

@@ -25,10 +25,20 @@ import (
 // trafficFlushWG tracks the periodic traffic-state flush goroutine so graceful
 // shutdown can wait for it to stop before running the final synchronous flush
 // after HTTP requests finish draining. review-2026-11-30 P2-5
-var trafficFlushWG sync.WaitGroup
+// scheduledWorkWG tracks DoScheduledWork and its periodic background workers
+// (including heavy cleanup) so shutdown waits cleanly before closing SQLite.
+// review-2026-12-10
+var (
+	trafficFlushWG  sync.WaitGroup
+	scheduledWorkWG sync.WaitGroup
+)
 
 func waitTrafficFlush() {
 	trafficFlushWG.Wait()
+}
+
+func waitScheduledWork() {
+	scheduledWorkWG.Wait()
 }
 
 // DoScheduledWork runs all periodic background tasks.
@@ -40,24 +50,35 @@ func DoScheduledWork(ctx context.Context) {
 	defer utils.StopPingSchedule()
 	notifier.SetLoadNotificationContext(ctx)
 	defer notifier.StopLoadNotificationSchedule()
+	notifier.SetOfflineNotificationContext(ctx)
+	defer notifier.CancelAllOfflineGraceTimers()
 
 	tasks.ReloadPingSchedule()
 	d_notification.ReloadLoadNotificationSchedule()
-	go synthetic.Run(ctx)
+
+	spawnScheduled := func(fn func(context.Context)) {
+		scheduledWorkWG.Add(1)
+		go func() {
+			defer scheduledWorkWG.Done()
+			fn(ctx)
+		}()
+	}
+
+	spawnScheduled(synthetic.Run)
 
 	// records.CompactRecord() // called on tick, not startup
-	go notifier.CheckExpireScheduledWork(ctx)
+	spawnScheduled(notifier.CheckExpireScheduledWork)
 
 	// 第二期：告警持续未恢复达到 route 配置时长后升级到第二渠道。
 	// 内联评估只覆盖有自然发送点的来源，巡检兜底 offline 这类一次性通知。
-	go messageSender.RunEscalationSweep(ctx)
+	spawnScheduled(messageSender.RunEscalationSweep)
 
 	// 30 分钟一次的重清理（DELETE 四张表 + 压缩 + auditlog）放在独立 goroutine，
 	// 不再阻塞每分钟的 SaveClientReportToDB（drain）。
 	// 原设计两者共用一个 select 串行执行，清理大表跑起来会卡住 drain，
 	// api.Records 由 drain 做分钟裁剪；将重清理隔离后也能避免缓存触及全局硬上限，
 	// 或历史图表因过时样本被裁掉而出现缺口（review-P0 #1 / review-2026-08-16 P1-9）。
-	go runHeavyCleanup(ctx)
+	spawnScheduled(runHeavyCleanup)
 
 	// 流量状态机内存态定期批量落库（review-2026-10-25 N01 / review-2026-11-30 P2-5）：
 	// 上报只更新内存，这里每 10s 用一个事务把脏条目 upsert；受 trafficFlushWG 跟踪，
@@ -177,7 +198,8 @@ func runHeavyCleanupOnce(ctx context.Context) {
 	if err := accounts.DeleteExpiredSessions(); err != nil {
 		log.Printf("[scheduled] DeleteExpiredSessions failed: %v", err)
 	}
-	// 大量 DELETE 之后跑一次 incremental_vacuum 回收磁盘空间（review-P1 #11）。
-	// 对 auto_vacuum=INCREMENTAL 的库生效；对老库（NONE）是 no-op，无副作用。
+	// 大量 DELETE 之后跑一次 incremental_vacuum 回收磁盘空间（review-P1 #11），
+	// 并执行 PRAGMA optimize 刷新查询规划器统计信息（review-2026-12-10）。
 	dbcore.RunIncrementalVacuum()
+	dbcore.RunOptimize()
 }

@@ -83,13 +83,16 @@ func getRecords(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpc
 	isAdmin := permission == "admin"
 	hidden := map[string]bool{}
 	if !isAdmin {
-		// 仅查询 hidden 集合（SELECT uuid WHERE hidden），避免为过滤 hidden 而全表扫描（review-fix P-M2）。
-		hiddenMap, err := clients.GetHiddenClientUUIDMap()
+		// review-2026-12-10: use cached hidden client set invalidated on client mutations.
+		hiddenSet, err := clients.GetHiddenClientUUIDMapCached()
 		if err != nil {
 			log.Printf("[jsonRpc] getRecords get client info failed: %v", err)
 			return nil, rpc.MakeError(rpc.InternalError, "Failed to get client info", nil)
 		}
-		hidden = hiddenMap
+		hidden = make(map[string]bool, len(hiddenSet))
+		for uuid := range hiddenSet {
+			hidden[uuid] = true
+		}
 		if params.UUID != "" && hidden[params.UUID] {
 			return nil, rpc.MakeError(rpc.InvalidParams, "UUID not found", params.UUID)
 		}
@@ -318,6 +321,19 @@ func getRecords(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpc
 					}
 				}
 				if !assigned {
+					continue
+				}
+			}
+			// review-2026-12-10: hide ping tasks assigned exclusively to hidden nodes from non-admins.
+			if !isAdmin && len(t.Clients) > 0 {
+				hasVisible := false
+				for _, clientUUID := range t.Clients {
+					if !hidden[clientUUID] {
+						hasVisible = true
+						break
+					}
+				}
+				if !hasVisible {
 					continue
 				}
 			}

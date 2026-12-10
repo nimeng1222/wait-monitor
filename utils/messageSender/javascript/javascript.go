@@ -18,6 +18,9 @@ const (
 	// maxConcurrentJSAsyncOps bounds concurrent fetch/XHR/setTimeout operations
 	// spawned during a single script execution (review-2026-11-30 P1-2).
 	maxConcurrentJSAsyncOps = 32
+	// review-2026-12-10: cap console output bytes and setTimeout delay per invocation.
+	maxJSConsoleBytes   = 16 << 10 // 16 KiB
+	maxJSTimeoutMillis  = 300_000  // 5 minutes; prevents time.Duration overflow
 )
 
 var (
@@ -30,12 +33,15 @@ var (
 
 type JavaScriptSender struct {
 	Addition
-	runtimeMu          sync.Mutex
-	vm                 *goja.Runtime
-	noopProgram        *goja.Program
-	scheduledCallbacks chan func() error
-	execCtx            context.Context
-	asyncSlots         chan struct{}
+	runtimeMu             sync.Mutex
+	vm                    *goja.Runtime
+	scriptProgram         *goja.Program
+	compiledScriptSource  string
+	noopProgram           *goja.Program
+	scheduledCallbacks    chan func() error
+	execCtx               context.Context
+	asyncSlots            chan struct{}
+	consoleBytesRemaining int
 }
 
 func (j *JavaScriptSender) GetName() string {
@@ -49,93 +55,95 @@ func (j *JavaScriptSender) GetConfiguration() factory.Configuration {
 func (j *JavaScriptSender) Init() error {
 	j.runtimeMu.Lock()
 	defer j.runtimeMu.Unlock()
-	return j.initLocked()
+	// Validate script syntax, top-level execution limits, and presence of sendMessage
+	// in an isolated fresh VM that is torn down immediately after Init().
+	return j.withFreshRuntimeLocked(func() error { return nil })
 }
 
-func (j *JavaScriptSender) initLocked() error {
+// withFreshRuntimeLocked creates a brand-new *goja.Runtime for each invocation
+// (review-2026-12-10), preventing cross-invocation heap leaks or poisoned VM state,
+// evaluates the user script under execution limits, verifies sendMessage exists,
+// invokes fn, and tears down all per-invocation runtime references before returning.
+func (j *JavaScriptSender) withFreshRuntimeLocked(fn func() error) error {
 	if j.Addition.Script == "" {
 		return errors.New("JavaScript script is empty")
 	}
+	if j.scriptProgram == nil || j.compiledScriptSource != j.Addition.Script {
+		compiled, err := goja.Compile("script.js", j.Addition.Script, false)
+		if err != nil {
+			return fmt.Errorf("failed to compile JavaScript script: %w", err)
+		}
+		j.scriptProgram = compiled
+		j.compiledScriptSource = j.Addition.Script
+	}
+	if j.noopProgram == nil {
+		if prog, errc := goja.Compile("noop.js", "void 0", false); errc == nil {
+			j.noopProgram = prog
+		}
+	}
 
-	// 创建 JavaScript 运行时
 	j.vm = goja.New()
 	j.vm.SetMaxCallStackSize(1024)
 	j.scheduledCallbacks = make(chan func() error, maxConcurrentJSAsyncOps)
-
-	// 预编译一个 no-op 程序,用于驱动微任务队列
-	prog, errc := goja.Compile("noop.js", "void 0", false)
-	if errc == nil {
-		j.noopProgram = prog
-	}
+	j.consoleBytesRemaining = maxJSConsoleBytes
+	defer func() {
+		j.vm = nil
+		j.scheduledCallbacks = nil
+		j.execCtx = nil
+		j.asyncSlots = nil
+		j.consoleBytesRemaining = 0
+	}()
 
 	// review-2026-11-30 P1-2: deliberately do NOT enable goja_nodejs/require.
-	// The default require.Registry reads arbitrary files from the host filesystem
-	// (e.g. require("./data/initial-admin-credentials.json")), which breaks the
-	// sandbox contract for notification scripts.
-
-	// 注入全局对象和函数
 	j.setupGlobals()
 
 	// review-2026-11-30 P1-2: run top-level script evaluation under execution
 	// timeout & memory limits so malicious top-level loops cannot hang the server.
 	err := j.runWithExecutionLimits(func() error {
-		_, runErr := j.vm.RunString(j.Addition.Script)
+		_, runErr := j.vm.RunProgram(j.scriptProgram)
 		return runErr
 	})
 	if err != nil {
-		j.vm = nil
-		j.noopProgram = nil
-		j.scheduledCallbacks = nil
 		return fmt.Errorf("failed to load JavaScript script: %w", err)
 	}
 
-	// 验证 sendMessage 函数是否存在
 	sendMessage := j.vm.Get("sendMessage")
 	if sendMessage == nil || goja.IsUndefined(sendMessage) {
-		j.vm = nil
-		j.noopProgram = nil
-		j.scheduledCallbacks = nil
 		return errors.New("sendMessage function not defined in script")
 	}
-
-	// 验证是否可调用
 	if _, ok := goja.AssertFunction(sendMessage); !ok {
-		j.vm = nil
-		j.noopProgram = nil
-		j.scheduledCallbacks = nil
 		return errors.New("sendMessage is not a function")
 	}
 
-	// sendEvent 函数是可选的,不强制要求存在
-
-	return nil
+	if fn == nil {
+		return nil
+	}
+	return fn()
 }
 
 func (j *JavaScriptSender) Destroy() error {
 	j.runtimeMu.Lock()
 	defer j.runtimeMu.Unlock()
 	j.vm = nil
+	j.scriptProgram = nil
+	j.compiledScriptSource = ""
 	j.noopProgram = nil
 	j.scheduledCallbacks = nil
 	j.execCtx = nil
 	j.asyncSlots = nil
+	j.consoleBytesRemaining = 0
 	return nil
 }
 
 func (j *JavaScriptSender) SendTextMessage(message, title string) error {
 	j.runtimeMu.Lock()
 	defer j.runtimeMu.Unlock()
-	return j.sendTextMessageLocked(message, title)
+	return j.withFreshRuntimeLocked(func() error {
+		return j.invokeSendMessageOnCurrentVMLocked(message, title)
+	})
 }
 
-func (j *JavaScriptSender) sendTextMessageLocked(message, title string) error {
-	if j.vm == nil {
-		if err := j.initLocked(); err != nil {
-			return err
-		}
-	}
-
-	// 获取 sendMessage 函数
+func (j *JavaScriptSender) invokeSendMessageOnCurrentVMLocked(message, title string) error {
 	sendMessageFunc, ok := goja.AssertFunction(j.vm.Get("sendMessage"))
 	if !ok {
 		return errors.New("sendMessage is not a callable function")
@@ -153,30 +161,24 @@ func (j *JavaScriptSender) sendTextMessageLocked(message, title string) error {
 func (j *JavaScriptSender) SendEvent(event models.EventMessage) error {
 	j.runtimeMu.Lock()
 	defer j.runtimeMu.Unlock()
-	return j.sendEventLocked(event)
+	return j.withFreshRuntimeLocked(func() error {
+		return j.invokeSendEventOnCurrentVMLocked(event)
+	})
 }
 
-func (j *JavaScriptSender) sendEventLocked(event models.EventMessage) error {
-	if j.vm == nil {
-		if err := j.initLocked(); err != nil {
-			return err
-		}
-	}
-
+func (j *JavaScriptSender) invokeSendEventOnCurrentVMLocked(event models.EventMessage) error {
 	// 检查是否定义了 sendEvent 函数
 	sendEventValue := j.vm.Get("sendEvent")
 	if sendEventValue == nil || goja.IsUndefined(sendEventValue) {
-		// 如果没有定义 sendEvent,则回退到使用 SendTextMessage
 		return j.fallbackToTextMessageLocked(event)
 	}
 
 	sendEventFunc, ok := goja.AssertFunction(sendEventValue)
 	if !ok {
-		// 如果 sendEvent 不是函数,回退到 SendTextMessage
 		return j.fallbackToTextMessageLocked(event)
 	}
 
-	// 将 EventMessage 转换为 JavaScript 对象
+	// 将 EventMessage 转换为 JavaScript 对象（models.Client.Token 已标记 json:"-"）
 	eventJSON, err := json.Marshal(event)
 	if err != nil {
 		return fmt.Errorf("failed to marshal event: %v", err)
@@ -223,7 +225,7 @@ func (j *JavaScriptSender) fallbackToTextMessageLocked(event models.EventMessage
 			event.Time.Format(time.RFC3339))
 	}
 
-	return j.sendTextMessageLocked(message, event.Event)
+	return j.invokeSendMessageOnCurrentVMLocked(message, event.Event)
 }
 
 // runMicrotasks 安全地推动 goja 的微任务队列(例如 Promise 回调)
@@ -247,26 +249,33 @@ func (j *JavaScriptSender) runMicrotasks() error {
 	return j.drainScheduledCallbacks()
 }
 
+func (j *JavaScriptSender) writeConsoleOutput(prefix string, args []goja.Value) {
+	if j.consoleBytesRemaining <= 0 {
+		return
+	}
+	parts := make([]any, 0, len(args))
+	for _, arg := range args {
+		parts = append(parts, arg.Export())
+	}
+	line := prefix + fmt.Sprintln(parts...)
+	if len(line) > j.consoleBytesRemaining {
+		line = line[:j.consoleBytesRemaining] + "\n"
+		j.consoleBytesRemaining = 0
+	} else {
+		j.consoleBytesRemaining -= len(line)
+	}
+	fmt.Print(line)
+}
+
 func (j *JavaScriptSender) setupGlobals() {
-	// 注入 console.log
+	// 注入 console.log / console.error（按单次执行预算限流输出字节数，review-2026-12-10）
 	console := j.vm.NewObject()
 	console.Set("log", func(call goja.FunctionCall) goja.Value {
-		var args []interface{}
-		for _, arg := range call.Arguments {
-			args = append(args, arg.Export())
-		}
-		fmt.Println(args...)
+		j.writeConsoleOutput("", call.Arguments)
 		return goja.Undefined()
 	})
 	console.Set("error", func(call goja.FunctionCall) goja.Value {
-		fmt.Print("Error: ")
-		for i, arg := range call.Arguments {
-			if i > 0 {
-				fmt.Print(" ")
-			}
-			fmt.Print(arg.Export())
-		}
-		fmt.Println()
+		j.writeConsoleOutput("Error: ", call.Arguments)
 		return goja.Undefined()
 	})
 	j.vm.Set("console", console)
@@ -286,6 +295,10 @@ func (j *JavaScriptSender) setupGlobals() {
 		delay := call.Argument(1).ToInteger()
 		if delay < 0 {
 			delay = 0
+		}
+		// review-2026-12-10: clamp delay to prevent time.Duration int64 overflow.
+		if delay > maxJSTimeoutMillis {
+			delay = maxJSTimeoutMillis
 		}
 		// review-2026-11-30 P1-2: bound concurrent timers and tie them to the
 		// active execution context so they terminate immediately on timeout/return.

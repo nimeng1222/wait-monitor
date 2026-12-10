@@ -1,10 +1,15 @@
 package admin
 
 import (
+	"archive/zip"
 	"database/sql"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/gin-gonic/gin"
 )
 
 func TestBackupExcludesSecretKeyFiles(t *testing.T) {
@@ -274,5 +279,112 @@ func TestCopyDataToTempExcludingDBUsesStrictAllowlistAndSkipsSymlinks(t *testing
 		if _, err := os.Lstat(filepath.Join(dest, blocked)); !os.IsNotExist(err) {
 			t.Fatalf("expected disallowed/symlink file %s to be skipped, lstat err=%v", blocked, err)
 		}
+	}
+}
+
+// review-2026-12-10 M-M7 (Option 2A): users.two_factor is ALWAYS cleared in both
+// recoverable backups and sanitized exports; sanitized exports also clear
+// clipboards, tasks, and task_results.
+func TestBackupOption2AClears2FAAlwaysAndSanitizedClearsOperationalTables(t *testing.T) {
+	for _, sanitizedExport := range []bool{false, true} {
+		path := createBackupSanitizerFixture(t)
+		seed, err := sql.Open("sqlite3", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, stmt := range []string{
+			`CREATE TABLE clipboards (id INTEGER PRIMARY KEY, name TEXT, text TEXT)`,
+			`CREATE TABLE tasks (task_id TEXT PRIMARY KEY, command TEXT)`,
+			`CREATE TABLE task_results (task_id TEXT, client TEXT, result TEXT)`,
+			`INSERT INTO clipboards (id, name, text) VALUES (1, 'deploy', 'secret-cmd')`,
+			`INSERT INTO tasks (task_id, command) VALUES ('t1', 'echo secret')`,
+			`INSERT INTO task_results (task_id, client, result) VALUES ('t1', 'client-1', 'secret-output')`,
+		} {
+			if _, err := seed.Exec(stmt); err != nil {
+				seed.Close()
+				t.Fatal(err)
+			}
+		}
+		seed.Close()
+
+		if err := sanitizeBackupDatabase(path, sanitizedExport); err != nil {
+			t.Fatalf("sanitizeBackupDatabase(%v): %v", sanitizedExport, err)
+		}
+
+		db, err := sql.Open("sqlite3", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var twoFactor string
+		if err := db.QueryRow(`SELECT two_factor FROM users WHERE uuid = 'user-1'`).Scan(&twoFactor); err != nil {
+			db.Close()
+			t.Fatal(err)
+		}
+		if twoFactor != "" {
+			db.Close()
+			t.Fatalf("sanitizedExport=%v: expected users.two_factor cleared (Option 2A), got %q", sanitizedExport, twoFactor)
+		}
+		for _, table := range []string{"clipboards", "tasks", "task_results"} {
+			var count int
+			if err := db.QueryRow("SELECT COUNT(*) FROM " + table).Scan(&count); err != nil {
+				db.Close()
+				t.Fatal(err)
+			}
+			if sanitizedExport && count != 0 {
+				db.Close()
+				t.Fatalf("sanitizedExport=true: expected %s cleared, got %d rows", table, count)
+			}
+			if !sanitizedExport && count != 1 {
+				db.Close()
+				t.Fatalf("sanitizedExport=false: expected %s preserved, got %d rows", table, count)
+			}
+		}
+		db.Close()
+	}
+}
+
+// review-2026-12-10 M-M7: global single-flight lock returns 429 when a backup is
+// already running, and buildBackupZipFile produces a valid 0o600 archive with markup.
+func TestDownloadBackupSingleFlightLockAndZipBuilder(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	downloadBackupMu.Lock()
+	defer downloadBackupMu.Unlock()
+
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodGet, "/api/admin/download/backup", nil)
+	c.Request.RemoteAddr = "198.51.100.44:12345"
+
+	DownloadBackup(c)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 when backup lock is held, got %d (body=%s)", rec.Code, rec.Body.String())
+	}
+
+	staging := t.TempDir()
+	if err := os.WriteFile(filepath.Join(staging, "wait.db"), []byte("sqlite-bytes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	zipPath := filepath.Join(t.TempDir(), "backup.zip")
+	if err := buildBackupZipFile(staging, zipPath); err != nil {
+		t.Fatalf("buildBackupZipFile failed: %v", err)
+	}
+	info, err := os.Stat(zipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		t.Fatalf("expected 0o600 zip permissions, got %o", info.Mode().Perm())
+	}
+	zr, err := zip.OpenReader(zipPath)
+	if err != nil {
+		t.Fatalf("open generated zip: %v", err)
+	}
+	defer zr.Close()
+	names := make(map[string]bool)
+	for _, f := range zr.File {
+		names[f.Name] = true
+	}
+	if !names["wait.db"] || !names["wait-backup-markup"] {
+		t.Fatalf("expected wait.db and wait-backup-markup in zip, got %v", names)
 	}
 }

@@ -11,8 +11,12 @@ wait-monitor 是一个轻量级、自托管的服务器监控系统，由服务�
 #### 1) 一键脚本部署（原版）
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/nimeng1222/wait-release/v0.1.72/install-wait.sh -o install-wait.sh
-sudo bash install-wait.sh
+tmpdir="$(umask 077 && mktemp -d)"
+curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL \
+  https://raw.githubusercontent.com/nimeng1222/wait-release/v0.1.80/install-wait.sh \
+  -o "${tmpdir}/install-wait.sh"
+sudo bash "${tmpdir}/install-wait.sh"
+rm -rf "${tmpdir}"
 ```
 
 #### 2) Docker 部署（本地自建镜像）
@@ -63,8 +67,12 @@ wait-monitor is a lightweight, self-hosted server monitoring system composed of 
 #### 1) One-click install script (original)
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/nimeng1222/wait-release/v0.1.72/install-wait.sh -o install-wait.sh
-sudo bash install-wait.sh
+tmpdir="$(umask 077 && mktemp -d)"
+curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL \
+  https://raw.githubusercontent.com/nimeng1222/wait-release/v0.1.80/install-wait.sh \
+  -o "${tmpdir}/install-wait.sh"
+sudo bash "${tmpdir}/install-wait.sh"
+rm -rf "${tmpdir}"
 ```
 
 #### 2) Docker deployment (local build)

@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"os"
 	"sort"
+	"strings"
 	"time"
 
 	"gorm.io/gorm"
@@ -45,7 +47,21 @@ var maxClientHistoryRowsPerTier = 50000
 
 // GetGPURecordsByClientAndTime 获取GPU记录数据
 func GetGPURecordsByClientAndTime(uuid string, start, end time.Time) ([]models.GPURecord, error) {
-	db := dbcore.GetDBInstance()
+	return GetGPURecordsByClientAndTimeWithContext(context.Background(), uuid, start, end, maxClientHistoryRowsPerTier)
+}
+
+// GetGPURecordsByClientAndTimeWithContext fetches GPU records using the read-only
+// SQLite pool with request context cancellation and explicit per-tier row bounds.
+// review-2026-12-10
+func GetGPURecordsByClientAndTimeWithContext(ctx context.Context, uuid string, start, end time.Time, maxRows int) ([]models.GPURecord, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	limit := maxRows
+	if limit <= 0 || limit > maxClientHistoryRowsPerTier {
+		limit = maxClientHistoryRowsPerTier
+	}
+	db := dbcore.GetReadDB().WithContext(ctx)
 
 	fourHoursAgo := time.Now().Add(-4*time.Hour - time.Minute)
 	endParam := models.FromTime(end)
@@ -59,7 +75,7 @@ func GetGPURecordsByClientAndTime(uuid string, start, end time.Time) ([]models.G
 		// review-2026-11-30 P1-8: bind LocalTime parameters so SQLite compares matching format/TZ,
 		// and bound rows per tier (ORDER BY time DESC + Limit) before merge sorts ascending.
 		err := db.Where("client = ? AND time >= ? AND time <= ?", uuid, models.FromTime(recentStart), endParam).
-			Order("time DESC, device_id ASC, device_index ASC").Limit(maxClientHistoryRowsPerTier).Find(&recentRecords).Error
+			Order("time DESC, device_id ASC, device_index ASC").Limit(limit).Find(&recentRecords).Error
 		if err != nil {
 			log.Printf("Error fetching recent GPU records for client %s between %s and %s: %v", uuid, recentStart, end, err)
 			return nil, err
@@ -68,7 +84,7 @@ func GetGPURecordsByClientAndTime(uuid string, start, end time.Time) ([]models.G
 
 	var longTermRecords []models.GPURecord
 	err := db.Table("gpu_records_long_term").Where("client = ? AND time >= ? AND time <= ?", uuid, models.FromTime(start), endParam).
-		Order("time DESC, device_id ASC, device_index ASC").Limit(maxClientHistoryRowsPerTier).Find(&longTermRecords).Error
+		Order("time DESC, device_id ASC, device_index ASC").Limit(limit).Find(&longTermRecords).Error
 	if err != nil {
 		// review Low：同 GetRecordsByClientAndTime，不再静默返回 partial data。
 		log.Printf("Error fetching long-term GPU records for client %s between %s and %s: %v", uuid, start, end, err)
@@ -100,13 +116,13 @@ func mergeGPURecordHistory(recentRecords, longTermRecords []models.GPURecord) []
 }
 
 func GetLatestRecord(uuid string) (Record []models.Record, err error) {
-	db := dbcore.GetDBInstance()
+	db := dbcore.GetReadDB()
 	err = db.Where("client = ?", uuid).Order("time DESC").Limit(1).Find(&Record).Error
 	return
 }
 
 func GetFirstRecordAtOrAfter(uuid string, start, end time.Time) (models.Record, bool, error) {
-	return getFirstRecordAtOrAfterDB(dbcore.GetDBInstance(), uuid, start, end)
+	return getFirstRecordAtOrAfterDB(dbcore.GetReadDB(), uuid, start, end)
 }
 
 // getFirstRecordAtOrAfterDB 是 GetFirstRecordAtOrAfter 的核心实现，db 显式
@@ -234,7 +250,21 @@ func DeleteRecordBefore(before time.Time) error {
 }
 
 func GetRecordsByClientAndTime(uuid string, start, end time.Time) ([]models.Record, error) {
-	db := dbcore.GetDBInstance()
+	return GetRecordsByClientAndTimeWithContext(context.Background(), uuid, start, end, maxClientHistoryRowsPerTier)
+}
+
+// GetRecordsByClientAndTimeWithContext fetches client records using the read-only
+// SQLite pool with request context cancellation and explicit per-tier row bounds.
+// review-2026-12-10
+func GetRecordsByClientAndTimeWithContext(ctx context.Context, uuid string, start, end time.Time, maxRows int) ([]models.Record, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	limit := maxRows
+	if limit <= 0 || limit > maxClientHistoryRowsPerTier {
+		limit = maxClientHistoryRowsPerTier
+	}
+	db := dbcore.GetReadDB().WithContext(ctx)
 
 	fourHoursAgo := time.Now().Add(-4*time.Hour - time.Minute)
 	endParam := models.FromTime(end)
@@ -247,7 +277,7 @@ func GetRecordsByClientAndTime(uuid string, start, end time.Time) ([]models.Reco
 		}
 		// review-2026-11-30 P1-8: bind LocalTime parameters and bound per-tier row reads.
 		err := db.Where("client = ? AND time >= ? AND time <= ?", uuid, models.FromTime(recentStart), endParam).
-			Order("time DESC").Limit(maxClientHistoryRowsPerTier).Find(&recentRecords).Error
+			Order("time DESC").Limit(limit).Find(&recentRecords).Error
 		if err != nil {
 			log.Printf("Error fetching recent records for client %s between %s and %s: %v", uuid, recentStart, end, err)
 			return nil, err
@@ -256,7 +286,7 @@ func GetRecordsByClientAndTime(uuid string, start, end time.Time) ([]models.Reco
 
 	var long_term []models.Record
 	err := db.Table("records_long_term").Where("client = ? AND time >= ? AND time <= ?", uuid, models.FromTime(start), endParam).
-		Order("time DESC").Limit(maxClientHistoryRowsPerTier).Find(&long_term).Error
+		Order("time DESC").Limit(limit).Find(&long_term).Error
 	if err != nil {
 		// review Low：原实现返回 (recentRecords, nil) 静默吞错，调用方拿到残缺历史
 		// 曲线却显示成"正常"，比直接 500 更糟（用户无法判断完整性）。改为返回 error，
@@ -337,7 +367,7 @@ func getLoadRecordsCombinedStreamContext(ctx context.Context, callerDB *gorm.DB,
 	}
 	db := callerDB
 	if db == nil {
-		db = dbcore.GetDBInstance()
+		db = dbcore.GetReadDB()
 	}
 	db = db.WithContext(ctx)
 	fourHoursAgo := time.Now().Add(-4*time.Hour - time.Minute)
@@ -498,6 +528,61 @@ func GetLoadRecordsCombinedStreamContext(ctx context.Context, callerDB *gorm.DB,
 	return getLoadRecordsCombinedStreamContext(ctx, callerDB, uuid, start, end, maxCount, callback)
 }
 
+// walTruncateThresholdBytes is the -wal size threshold above which routine
+// scheduled compaction escalates from PASSIVE to TRUNCATE checkpointing.
+// Package-level var allows unit tests to verify escalation cleanly. review-2026-12-10
+var walTruncateThresholdBytes int64 = 64 << 20
+
+// CheckpointWALTruncate executes PRAGMA wal_checkpoint(TRUNCATE) on SQLite.
+// Intended for graceful shutdown rather than routine periodic cleanup.
+// review-2026-12-10
+func CheckpointWALTruncate() error {
+	if flags.DatabaseType != "sqlite" && flags.DatabaseType != "" {
+		return nil
+	}
+	db := dbcore.GetDBInstance()
+	if db == nil {
+		return nil
+	}
+	return db.Exec("PRAGMA wal_checkpoint(TRUNCATE);").Error
+}
+
+func sqliteWALPath(dbFile string) string {
+	trimmed := strings.TrimSpace(dbFile)
+	if trimmed == "" || trimmed == ":memory:" {
+		return ""
+	}
+	lower := strings.ToLower(trimmed)
+	if strings.HasPrefix(lower, "file::memory:") || strings.Contains(lower, "mode=memory") {
+		return ""
+	}
+	if strings.HasPrefix(lower, "file:") {
+		trimmed = trimmed[len("file:"):]
+	}
+	if idx := strings.IndexByte(trimmed, '?'); idx >= 0 {
+		trimmed = trimmed[:idx]
+	}
+	trimmed = strings.TrimSpace(trimmed)
+	if trimmed == "" {
+		return ""
+	}
+	return trimmed + "-wal"
+}
+
+func checkpointWALRoutine(db *gorm.DB, dbFile string) string {
+	if flags.DatabaseType != "sqlite" && flags.DatabaseType != "" {
+		return ""
+	}
+	if walPath := sqliteWALPath(dbFile); walPath != "" {
+		if info, err := os.Stat(walPath); err == nil && info.Size() > walTruncateThresholdBytes {
+			db.Exec("PRAGMA wal_checkpoint(TRUNCATE);")
+			return "TRUNCATE"
+		}
+	}
+	db.Exec("PRAGMA wal_checkpoint(PASSIVE);")
+	return "PASSIVE"
+}
+
 // 压缩数据库
 func CompactRecord() error {
 	db := dbcore.GetDBInstance()
@@ -513,9 +598,9 @@ func CompactRecord() error {
 		return err
 	}
 
-	if flags.DatabaseType == "sqlite" {
-		db.Exec("PRAGMA wal_checkpoint(TRUNCATE);")
-	}
+	// review-2026-12-10: use non-blocking PASSIVE checkpoint during routine compaction;
+	// only escalate to TRUNCATE when -wal exceeds 64 MiB.
+	checkpointWALRoutine(db, flags.DatabaseFile)
 	//log.Printf("Record compaction completed")
 	return nil
 }

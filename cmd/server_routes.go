@@ -44,10 +44,10 @@ var registerLimiter = ratelimit.New(
 func RegisterRoutes(r *gin.Engine) {
 	// Public routes
 	r.POST("/api/login", loginIPLimiter.Middleware(), api.LimitPublicRequestBody(1<<20), public_api.Login)
-	r.GET("/api/me", public_api.GetMe)
-	r.GET("/api/clients", api.GetClients)
+	r.GET("/api/me", publicReadLimiter.Middleware(), public_api.GetMe)
+	r.GET("/api/clients", publicReadLimiter.Middleware(), api.GetClients)
 	r.GET("/api/nodes", publicReadLimiter.Middleware(), public_api.GetNodesInformation)
-	r.GET("/api/public", public_api.GetPublicSettings)
+	r.GET("/api/public", publicReadLimiter.Middleware(), public_api.GetPublicSettings)
 	r.GET("/api/public/incidents/summary", publicReadLimiter.Middleware(), public_api.GetPublicIncidentSummary)
 	// 未认证端点，每次调用都会往 provider 的 state 缓存里写一条记录。
 	// review-2026-07-26 P1-7
@@ -56,8 +56,8 @@ func RegisterRoutes(r *gin.Engine) {
 	// OAuth 登录的第二因素（review-2026-07-26 P1-3）。回调只会把用户置为
 	// "待验证"，会话要等这里校验通过才签发。
 	r.GET("/api/oauth/2fa", publicReadLimiter.Middleware(), public_api.OAuth2FAStatus)
-	r.POST("/api/oauth/2fa", publicReadLimiter.Middleware(), api.LimitPublicRequestBody(1<<20), public_api.OAuth2FAVerify)
-	r.POST("/api/oauth/2fa/cancel", publicReadLimiter.Middleware(), api.LimitPublicRequestBody(1<<20), public_api.OAuth2FACancel)
+	r.POST("/api/oauth/2fa", publicReadLimiter.Middleware(), api.RequireCSRF(), api.LimitPublicRequestBody(1<<20), public_api.OAuth2FAVerify)
+	r.POST("/api/oauth/2fa/cancel", publicReadLimiter.Middleware(), api.RequireCSRF(), api.LimitPublicRequestBody(1<<20), public_api.OAuth2FACancel)
 	r.POST("/api/logout", api.RequireCSRF(), public_api.Logout)
 	r.GET("/api/version", public_api.GetVersion)
 	r.GET("/api/recent/:uuid", publicReadLimiter.Middleware(), public_api.GetClientRecentRecords)
@@ -67,7 +67,7 @@ func RegisterRoutes(r *gin.Engine) {
 	r.GET("/api/records/ping/batch", publicReadLimiter.Middleware(), public_api.GetPingRecordsBatch)
 	r.GET("/api/task/ping", publicReadLimiter.Middleware(), public_api.GetPublicPingTasks)
 	r.GET("/api/rpc2", publicReadLimiter.Middleware(), jsonRpc.OnRpcRequest)
-	r.POST("/api/rpc2", publicReadLimiter.Middleware(), api.LimitPublicRequestBody(1<<20), jsonRpc.OnRpcRequest)
+	r.POST("/api/rpc2", publicReadLimiter.Middleware(), api.RequireCSRF(), api.LimitPublicRequestBody(1<<20), jsonRpc.OnRpcRequest)
 	// MJPEG 是全部公开路由里最贵的一个（未认证、无限流式响应、2s 一帧 1280px JPEG），
 	// 上一轮给 6 个公开读接口挂限流时漏掉了它。review-2026-07-26 P0-2
 	r.GET("/api/mjpeg_live", publicReadLimiter.Middleware(), public_api.MjpegLiveHandler)
@@ -177,10 +177,9 @@ func RegisterRoutes(r *gin.Engine) {
 
 		two_factorGroup := adminJSON.Group("/2fa")
 		{
-			// review-2026-11-30 P3: register POST for CSRF-protected 2FA secret generation
-			// while retaining GET for backwards compatibility with existing frontend clients.
+			// review-2026-12-10: removed legacy GET /api/admin/2fa/generate; only
+			// CSRF-protected POST is allowed for 2FA secret generation.
 			two_factorGroup.POST("/generate", admin.Generate2FA)
-			two_factorGroup.GET("/generate", admin.Generate2FA)
 			two_factorGroup.POST("/enable", admin.Enable2FA)
 			two_factorGroup.POST("/disable", admin.Disable2FA)
 		}

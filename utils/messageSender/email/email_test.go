@@ -56,6 +56,7 @@ func readQuotedPrintable(data []byte) (string, error) {
 // when UseSSL=false and the server does not advertise STARTTLS, credentials must
 // never be sent in plaintext over the wire.
 func TestEmailSenderRefusesPlaintextAuthWithoutSTARTTLS(t *testing.T) {
+	t.Setenv("WAIT_ALLOW_PRIVATE_SMTP", "true")
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen: %v", err)
@@ -113,5 +114,67 @@ func TestEmailSenderRefusesPlaintextAuthWithoutSTARTTLS(t *testing.T) {
 	}
 	if <-authReceived {
 		t.Fatal("SMTP client sent AUTH credentials over a plaintext connection")
+	}
+}
+
+// review-2026-12-10 M-H4: SMTP sender blocks loopback/private targets by default
+// for both STARTTLS and implicit TLS (465), allows them only with explicit env override,
+// and scrubs raw SMTP host/banner strings from returned errors.
+func TestEmailSenderBlocksPrivateTargetsAndScrubsErrors(t *testing.T) {
+	t.Setenv("WAIT_ALLOW_PRIVATE_SMTP", "")
+	t.Setenv("WAIT_ALLOW_PRIVATE_WEBHOOK", "")
+
+	for _, useSSL := range []bool{false, true} {
+		sender := &EmailSender{
+			Addition: Addition{
+				Host:     "127.0.0.1",
+				Port:     465,
+				Username: "user@example.com",
+				Password: "secret",
+				Sender:   "user@example.com",
+				Receiver: "dest@example.com",
+				UseSSL:   useSSL,
+			},
+		}
+		err := sender.SendTextMessage("body", "title")
+		if err == nil || !strings.Contains(err.Error(), "private/internal") {
+			t.Fatalf("useSSL=%v: expected private/internal block, got %v", useSSL, err)
+		}
+	}
+
+	// Verify banner scrubbing removes raw internal SMTP banner/host details.
+	t.Setenv("WAIT_ALLOW_PRIVATE_SMTP", "true")
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+	go func() {
+		conn, acceptErr := ln.Accept()
+		if acceptErr != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = conn.Write([]byte("421 internal-mx-01.corp.local ESMTP secret-banner-999\r\n"))
+	}()
+	host, portStr, _ := net.SplitHostPort(ln.Addr().String())
+	port, _ := strconv.Atoi(portStr)
+	sender := &EmailSender{
+		Addition: Addition{
+			Host:     host,
+			Port:     port,
+			Username: "user@example.com",
+			Password: "secret",
+			Sender:   "user@example.com",
+			Receiver: "dest@example.com",
+			UseSSL:   false,
+		},
+	}
+	err = sender.SendTextMessage("body", "title")
+	if err == nil {
+		t.Fatal("expected error from rejecting SMTP banner")
+	}
+	if strings.Contains(err.Error(), "internal-mx-01") || strings.Contains(err.Error(), "secret-banner-999") {
+		t.Fatalf("SMTP error leaked internal banner: %v", err)
 	}
 }

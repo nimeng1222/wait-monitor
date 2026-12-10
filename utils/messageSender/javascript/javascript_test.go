@@ -233,3 +233,55 @@ func TestJavaScriptSenderBoundsConcurrentAsyncOps(t *testing.T) {
 		t.Fatalf("expected async op cap to reject excess fetch cleanly, got %v", err)
 	}
 }
+
+// review-2026-12-10: each JS invocation runs in a fresh Goja runtime (no cross-call
+// state leakage), caps console output, clamps huge setTimeout delays, and limits
+// outbound fetch/XHR body & header sizes.
+func TestJavaScriptSenderFreshRuntimeIsolationAndResourceCaps(t *testing.T) {
+	sender := &JavaScriptSender{
+		Addition: Addition{
+			Script: `
+				function sendMessage() {
+					if (globalThis.__leakedCounter) {
+						throw new Error("state leaked across invocations");
+					}
+					globalThis.__leakedCounter = 1;
+					// Oversized console output should not panic or allocate unbounded logs.
+					for (let i = 0; i < 200; i++) {
+						console.log("x".repeat(512));
+					}
+					// Huge setTimeout delay should clamp instead of overflowing int64 duration.
+					setTimeout(() => {}, 1e18);
+					return true;
+				}
+			`,
+		},
+	}
+	defer sender.Destroy()
+
+	if err := sender.SendTextMessage("first", "t"); err != nil {
+		t.Fatalf("first invocation failed: %v", err)
+	}
+	if err := sender.SendTextMessage("second", "t"); err != nil {
+		t.Fatalf("second invocation failed (fresh runtime check): %v", err)
+	}
+
+	// Oversized fetch request body must be rejected before outbound network call.
+	bigBodySender := &JavaScriptSender{
+		Addition: Addition{
+			Script: `
+				function sendMessage() {
+					const big = "a".repeat(2 * 1024 * 1024);
+					return fetch("https://example.com/hook", { method: "POST", body: big }).then(
+						() => false,
+						(err) => String(err).includes("body exceeds")
+					);
+				}
+			`,
+		},
+	}
+	defer bigBodySender.Destroy()
+	if err := bigBodySender.SendTextMessage("hi", "t"); err != nil {
+		t.Fatalf("expected oversized fetch body to reject cleanly, got %v", err)
+	}
+}

@@ -90,7 +90,7 @@ func runLatestWorker(queue <-chan latestEntry, stop <-chan struct{}, done chan<-
 		// 单写者的 fsync 次数（review-fix P-H2）。个别行失败不回滚整批，
 		// 保持原有 best-effort 语义；失败按批聚合记一条日志（DB 连接故障时
 		// 逐行打日志会造成一批最多 256 条的日志洪峰）。
-		now := time.Now()
+		now := models.FromTime(time.Now())
 		rowFailures := 0
 		var lastRowErr error
 		if err := db.Transaction(func(tx *gorm.DB) error {

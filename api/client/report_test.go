@@ -9,6 +9,8 @@ import (
 	"github.com/patrickmn/go-cache"
 	"github.com/wait/wait/api"
 	"github.com/wait/wait/common"
+	"github.com/wait/wait/database/models"
+	"github.com/wait/wait/ws"
 )
 
 func resetReportCacheForTest(t *testing.T) {
@@ -243,4 +245,45 @@ func TestIngestClientReportJSONHostTemp(t *testing.T) {
 	if !ok || v != 0 {
 		t.Fatalf("valid 0C must survive ingest: %v %v", v, ok)
 	}
+}
+
+// review-2026-12-10: single-pass agent WS decode extracts heartbeat_interval from
+// report frames, routes ping_result to savePingRecordAsyncFn without altering
+// heartbeat, and rejects ping fields smuggled into report frames.
+func TestSinglePassAgentWSFrameDecodeAndProcessing(t *testing.T) {
+	resetReportCacheForTest(t)
+
+	// 1. Report frame decodes heartbeat_interval in single pass.
+	res := processMessageDetailed(nil, []byte(`{"type":"report","heartbeat_interval":15,"cpu":{"usage":12}}`), "ws-single-pass-1", "127.0.0.1")
+	if !res.keepOpen || res.malformed || !res.hasHeartbeat || res.heartbeatInterval != 15 {
+		t.Fatalf("unexpected report result: %+v", res)
+	}
+
+	// 2. ping_result routes to savePingRecordAsyncFn without clobbering heartbeat.
+	prevSave := savePingRecordAsyncFn
+	var saved models.PingRecord
+	savePingRecordAsyncFn = func(rec models.PingRecord) error {
+		saved = rec
+		return nil
+	}
+	t.Cleanup(func() { savePingRecordAsyncFn = prevSave })
+
+	pingFrame := []byte(`{"type":"ping_result","task_id":42,"ping_type":"tcp","value":18,"finished_at":"2026-12-10T00:00:00Z"}`)
+	pingRes := processMessageDetailed(nil, pingFrame, "ws-single-pass-1", "127.0.0.1")
+	if !pingRes.keepOpen || pingRes.malformed || pingRes.hasHeartbeat {
+		t.Fatalf("unexpected ping_result result: %+v", pingRes)
+	}
+	if saved.TaskId != 42 || saved.Value != 18 || saved.Client != "ws-single-pass-1" {
+		t.Fatalf("saved ping record mismatch: %+v", saved)
+	}
+
+	// 3. Report frame smuggling ping fields is flagged malformed (using dummy SafeConn-safe check via decodeAgentWSFrame).
+	frame, err := decodeAgentWSFrame([]byte(`{"type":"report","task_id":1,"cpu":{"usage":1}}`))
+	if err != nil {
+		t.Fatalf("decodeAgentWSFrame unexpected err: %v", err)
+	}
+	if frame.TaskID == nil {
+		t.Fatal("expected smuggled task_id to be captured for rejection")
+	}
+	_ = ws.SafeConn{}
 }

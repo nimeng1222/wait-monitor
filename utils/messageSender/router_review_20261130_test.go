@@ -257,3 +257,54 @@ func TestEscalationUnconfirmedCleanupAndCancelledPass(t *testing.T) {
 	cancel()
 	runEscalationPassContext(ctx)
 }
+
+type failingURLSender struct {
+	*mockSender
+	sendErr error
+}
+
+func (f *failingURLSender) SendTextMessage(string, string) error {
+	return f.sendErr
+}
+
+func (f *failingURLSender) SendEvent(models.EventMessage) error {
+	return f.sendErr
+}
+
+// review-2026-12-10: SendVia scrubs credentials from provider errors, and
+// parseTemplate performs single-pass substitution without re-expanding placeholders
+// injected inside event fields.
+func TestSendViaScrubsErrorsAndParseTemplateIsSinglePass(t *testing.T) {
+	enableNotifications(t)
+	const provName = "review-20261210-scrub-sendvia"
+	s := &failingURLSender{
+		mockSender: newMockSender(provName),
+		sendErr: &url.Error{
+			Op:  "Post",
+			URL: "https://user:topsecret@hooks.example.com/secret-token-123?key=abc",
+			Err: errors.New("connection refused"),
+		},
+	}
+	installMock(t, provName, s)
+
+	err := SendVia(provName, "hello", "title")
+	if err == nil {
+		t.Fatal("expected SendVia error")
+	}
+	if strings.Contains(err.Error(), "topsecret") || strings.Contains(err.Error(), "secret-token-123") {
+		t.Fatalf("SendVia leaked credentials in error: %v", err)
+	}
+
+	ev := models.EventMessage{
+		Event:   "Offline",
+		Message: "node says {{client}} {{emoji}}",
+		Emoji:   "🚨",
+		Clients: []models.Client{{Name: "prod-node-1"}},
+		Time:    time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC),
+	}
+	rendered := parseTemplate("{{message}} | {{client}}", ev)
+	want := "node says {{client}} {{emoji}} | prod-node-1"
+	if rendered != want {
+		t.Fatalf("parseTemplate single-pass mismatch:\n got: %q\nwant: %q", rendered, want)
+	}
+}

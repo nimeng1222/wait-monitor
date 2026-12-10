@@ -4,7 +4,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/wait/wait/database/dbcore"
 	"github.com/wait/wait/database/models"
+	"gorm.io/gorm"
 )
 
 // client 表 TTL 缓存（review-P1 #9 / #13）。
@@ -30,10 +32,12 @@ import (
 const clientCacheTTL = 30 * time.Second
 
 type clientCacheEntry struct {
-	clients []models.Client
-	byUUID  map[string]models.Client // review-2026-11-30 P2-15: O(1) lookup by UUID
-	err     error
-	expiry  time.Time
+	db          *gorm.DB
+	clients     []models.Client
+	byUUID      map[string]models.Client // review-2026-11-30 P2-15: O(1) lookup by UUID
+	hiddenUUIDs map[string]struct{}      // review-2026-12-10: O(1) hidden node set
+	err         error
+	expiry      time.Time
 }
 
 var (
@@ -54,8 +58,9 @@ func InvalidateClientCache() {
 
 // loadClientCacheEntry returns a fresh cached entry, singleflight-coalescing DB reloads.
 func loadClientCacheEntry() *clientCacheEntry {
+	currentDB := dbcore.GetDBInstance()
 	clientCacheMu.RLock()
-	if clientCacheVal != nil && time.Now().Before(clientCacheVal.expiry) {
+	if clientCacheVal != nil && clientCacheVal.db == currentDB && time.Now().Before(clientCacheVal.expiry) {
 		entry := clientCacheVal
 		clientCacheMu.RUnlock()
 		return entry
@@ -67,8 +72,9 @@ func loadClientCacheEntry() *clientCacheEntry {
 	clientCacheFlight.Lock()
 	defer clientCacheFlight.Unlock()
 
+	currentDB = dbcore.GetDBInstance()
 	clientCacheMu.RLock()
-	if clientCacheVal != nil && time.Now().Before(clientCacheVal.expiry) {
+	if clientCacheVal != nil && clientCacheVal.db == currentDB && time.Now().Before(clientCacheVal.expiry) {
 		entry := clientCacheVal
 		clientCacheMu.RUnlock()
 		return entry
@@ -78,10 +84,15 @@ func loadClientCacheEntry() *clientCacheEntry {
 	// 慢路径：重新查库。此时已持有 flight 锁，同一时刻只有一个查询在跑。
 	all, err := GetAllClientBasicInfo()
 	var byUUID map[string]models.Client
+	var hiddenUUIDs map[string]struct{}
 	if err == nil {
 		byUUID = make(map[string]models.Client, len(all))
+		hiddenUUIDs = make(map[string]struct{})
 		for _, c := range all {
 			byUUID[c.UUID] = c
+			if c.Hidden {
+				hiddenUUIDs[c.UUID] = struct{}{}
+			}
 		}
 	}
 
@@ -91,10 +102,12 @@ func loadClientCacheEntry() *clientCacheEntry {
 		ttl = 5 * time.Second
 	}
 	entry := &clientCacheEntry{
-		clients: all,
-		byUUID:  byUUID,
-		err:     err,
-		expiry:  time.Now().Add(ttl),
+		db:          currentDB,
+		clients:     all,
+		byUUID:      byUUID,
+		hiddenUUIDs: hiddenUUIDs,
+		err:         err,
+		expiry:      time.Now().Add(ttl),
 	}
 	clientCacheMu.Lock()
 	clientCacheVal = entry
@@ -120,4 +133,19 @@ func GetClientBasicInfoCachedByUUID(uuid string) (models.Client, bool, error) {
 	}
 	c, ok := entry.byUUID[uuid]
 	return c, ok, nil
+}
+
+// GetHiddenClientUUIDMapCached returns a copy of the cached set of hidden client
+// UUIDs backed by the shared clientCacheEntry (invalidated on every client write).
+// review-2026-12-10
+func GetHiddenClientUUIDMapCached() (map[string]struct{}, error) {
+	entry := loadClientCacheEntry()
+	if entry.err != nil {
+		return nil, entry.err
+	}
+	out := make(map[string]struct{}, len(entry.hiddenUUIDs))
+	for k := range entry.hiddenUUIDs {
+		out[k] = struct{}{}
+	}
+	return out, nil
 }

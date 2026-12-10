@@ -152,14 +152,16 @@ func CreateSession(uuid string, expires int, userAgent, ip, login_method string)
 	session := utils.GenerateRandomString(32)
 	storedSession := sessionStorageValue(session)
 
+	now := time.Now()
 	sessionRecord := models.Session{
 		UUID:         uuid,
 		Session:      storedSession,
-		Expires:      models.FromTime(time.Now().Add(time.Duration(expires) * time.Second)),
+		Expires:      models.FromTime(now.Add(time.Duration(expires) * time.Second)),
 		UserAgent:    userAgent,
 		Ip:           ip,
 		LoginMethod:  login_method,
-		LatestOnline: models.FromTime(time.Now()),
+		LatestOnline: models.FromTime(now),
+		CreatedAt:    models.Now(),
 	}
 	go func() {
 		LoginNotification, _ := config.GetAs[bool](config.LoginNotificationKey, false)
@@ -296,7 +298,8 @@ func DeleteSessionsByUUID(uuid string) error {
 func DeleteExpiredSessions() error {
 	db := dbcore.GetDBInstance()
 	var expired []models.Session
-	now := time.Now()
+	// review-2026-12-10: bind LocalTime so SQLite text comparison matches stored format/timezone.
+	now := models.FromTime(time.Now())
 	if err := db.Where("expires <= ?", now).Find(&expired).Error; err != nil {
 		return err
 	}

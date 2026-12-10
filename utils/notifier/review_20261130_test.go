@@ -415,3 +415,49 @@ func TestExpireLeadDaysParsingAndTransientRetryBackoff(t *testing.T) {
 		t.Fatalf("expected 1 expiration notification after retry recovery, got %d", got)
 	}
 }
+
+// review-2026-12-10: cancellable offline grace timer exits promptly on reconnect/clear,
+// load metric validation uses strict allowlist (no reflect fallback), and batched record query works.
+func TestOfflineGraceTimerCancellationAndLoadAllowlist(t *testing.T) {
+	// Ensure allowlist accepts known metrics and rejects arbitrary Record fields.
+	for _, good := range []string{"cpu", "ram", "load", "disk", "net_in", "net_out", "swap", "temp", "process", "connections", "connections_udp"} {
+		if !IsAllowedLoadMetric(good) {
+			t.Fatalf("expected metric %q to be allowed", good)
+		}
+	}
+	for _, bad := range []string{"Client", "Time", "client", "", "unknown_field"} {
+		if IsAllowedLoadMetric(bad) {
+			t.Fatalf("expected metric %q to be rejected", bad)
+		}
+		if got := getMetricValue(models.Record{Cpu: 50, Client: "abc"}, bad, models.Client{}); got != 0 {
+			t.Fatalf("expected getMetricValue(%q) to return 0, got %v", bad, got)
+		}
+	}
+
+	// Cancellable grace wait exits well before full grace duration when cancelled via ClearClientState.
+	clientUUID := "cancel-grace-test-node"
+	t.Cleanup(func() { ClearClientState(clientUUID) })
+
+	start := time.Now()
+	ctx, cancel := context.WithCancel(context.Background())
+	state := &notificationState{connectionID: 1, graceCancel: cancel}
+	clientStates.Store(clientUUID, state)
+
+	done := make(chan bool, 1)
+	go func() {
+		done <- waitOfflineGrace(ctx, 10*time.Second)
+	}()
+	time.Sleep(20 * time.Millisecond)
+	ClearClientState(clientUUID)
+	select {
+	case completed := <-done:
+		if completed {
+			t.Fatal("expected cancelled grace timer to return completed=false")
+		}
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("grace timer cancellation took too long: %v", elapsed)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("grace timer did not exit after ClearClientState")
+	}
+}

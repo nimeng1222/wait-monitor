@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -124,5 +125,64 @@ func TestRemoveClientClearsCachedReportsAndSampleCount(t *testing.T) {
 	}
 	if afterSamples != beforeSamples-2 {
 		t.Fatalf("expected RecordsSampleCount decremented by 2: before=%d after=%d", beforeSamples, afterSamples)
+	}
+}
+
+// review-2026-12-10: AddClient rejects malformed JSON and invalid names with 400,
+// EditClient returns 400 on validation errors (not 500), and parseClientListPage caps page.
+func TestAdminClientInputValidationAndPageCap(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	_ = dbcore.GetDBInstance()
+
+	existingUUID, _, err := clients.CreateClientWithName("edit-validation-target")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = clients.DeleteClient(existingUUID) })
+
+	r := gin.New()
+	r.Use(func(c *gin.Context) { c.Set("uuid", "admin-validator"); c.Next() })
+	r.POST("/add", AddClient)
+	r.POST("/edit/:uuid", EditClient)
+
+	// 1. Malformed JSON on AddClient -> 400 (must not silently create client).
+	wBadJSON := httptest.NewRecorder()
+	reqBad := httptest.NewRequest(http.MethodPost, "/add", bytes.NewBufferString("{bad-json"))
+	reqBad.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(wBadJSON, reqBad)
+	if wBadJSON.Code != http.StatusBadRequest {
+		t.Fatalf("malformed AddClient JSON: got %d want 400", wBadJSON.Code)
+	}
+
+	// 2. Control char or >128 runes name on AddClient -> 400.
+	for _, badName := range []string{"bad\nname", strings.Repeat("a", 129)} {
+		b, _ := json.Marshal(map[string]string{"name": badName})
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/add", bytes.NewReader(b))
+		req.Header.Set("Content-Type", "application/json")
+		r.ServeHTTP(w, req)
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("AddClient bad name %q: got %d want 400", badName, w.Code)
+		}
+	}
+
+	// 3. EditClient validation errors return 400 (not 500).
+	for _, body := range []string{
+		`{"traffic_reset_type":"bogus"}`,
+		`{"traffic_limit":-10}`,
+		`{"name":"bad\rname"}`,
+	} {
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/edit/"+existingUUID, bytes.NewBufferString(body))
+		req.Header.Set("Content-Type", "application/json")
+		r.ServeHTTP(w, req)
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("EditClient %s: got %d want 400 (body=%s)", body, w.Code, w.Body.String())
+		}
+	}
+
+	// 4. parseClientListPage caps huge page numbers.
+	if got := parseClientListPage("999999999"); got != maxClientListPage {
+		t.Fatalf("parseClientListPage cap = %d, want %d", got, maxClientListPage)
 	}
 }

@@ -456,3 +456,272 @@ func TestInitializeDatabaseRejectsUnsupportedType(t *testing.T) {
 		t.Fatalf("expected unsupported database type error, got %v", err)
 	}
 }
+
+// review-2026-12-10: verify file-backed SQLite sets 0700 parent dir, 0600 db files,
+// tunes PRAGMAs, opens a distinct read-only pool, and drops legacy redundant indexes.
+func TestFileBackedSQLiteWALReadWriteSplitPermissionsAndIndexes(t *testing.T) {
+	oldType := flags.DatabaseType
+	oldFile := flags.DatabaseFile
+	t.Cleanup(func() {
+		ResetDBForTest()
+		flags.DatabaseType = oldType
+		flags.DatabaseFile = oldFile
+	})
+
+	ResetDBForTest()
+	subDir := filepath.Join(t.TempDir(), "dbdata")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatalf("mkdir dbdata: %v", err)
+	}
+	dbPath := filepath.Join(subDir, "wait.db")
+	flags.DatabaseType = "sqlite"
+	flags.DatabaseFile = dbPath
+
+	// Pre-seed legacy redundant indexes before startup migration to verify DROP INDEX IF EXISTS.
+	preDB, err := sql.Open("sqlite3", dbPath)
+	if err != nil {
+		t.Fatalf("open pre-seed db: %v", err)
+	}
+	preStmts := []string{
+		`CREATE TABLE records (client TEXT, time TEXT)`,
+		`CREATE INDEX idx_records_client ON records (client)`,
+		`CREATE TABLE records_long_term (client TEXT, time TEXT)`,
+		`CREATE INDEX idx_records_long_term_client ON records_long_term (client)`,
+		`CREATE INDEX idx_records_long_term_client_time ON records_long_term (client, time)`,
+		`CREATE TABLE ping_records (client TEXT, task_id INTEGER, time TEXT, value INTEGER)`,
+		`CREATE INDEX idx_ping_records_client ON ping_records (client)`,
+		`CREATE INDEX idx_ping_records_task_id ON ping_records (task_id)`,
+		`CREATE TABLE synthetic_results (id INTEGER PRIMARY KEY, check_id INTEGER, checked_at TEXT, success INTEGER, status TEXT)`,
+		`CREATE INDEX idx_synthetic_results_check_id ON synthetic_results (check_id)`,
+		`CREATE INDEX idx_synthetic_results_success ON synthetic_results (success)`,
+		`CREATE INDEX idx_synthetic_results_status ON synthetic_results (status)`,
+	}
+	for _, stmt := range preStmts {
+		if _, err := preDB.Exec(stmt); err != nil {
+			preDB.Close()
+			t.Fatalf("pre-seed stmt %q: %v", stmt, err)
+		}
+	}
+	if err := preDB.Close(); err != nil {
+		t.Fatalf("close pre-seed db: %v", err)
+	}
+
+	writer := GetDBInstance()
+	if writer == nil {
+		t.Fatal("expected non-nil writer DB")
+	}
+	reader := GetReadDB()
+	if reader == nil {
+		t.Fatal("expected non-nil read DB")
+	}
+	if reader == writer {
+		t.Fatal("expected file-backed GetReadDB() to return a distinct read-only pool")
+	}
+
+	// Verify directory 0o700 and file 0o600 permissions.
+	dirInfo, err := os.Stat(subDir)
+	if err != nil {
+		t.Fatalf("stat db dir: %v", err)
+	}
+	if perms := dirInfo.Mode().Perm(); perms != 0o700 {
+		t.Fatalf("expected db parent dir perms 0700, got %#o", perms)
+	}
+	for _, candidate := range []string{dbPath, dbPath + "-wal", dbPath + "-shm"} {
+		info, statErr := os.Stat(candidate)
+		if errors.Is(statErr, os.ErrNotExist) && candidate != dbPath {
+			continue
+		}
+		if statErr != nil {
+			t.Fatalf("stat %s: %v", candidate, statErr)
+		}
+		if perms := info.Mode().Perm(); perms != 0o600 {
+			t.Fatalf("expected %s perms 0600, got %#o", candidate, perms)
+		}
+	}
+
+	// Verify writer PRAGMAs.
+	var cacheSize int
+	if err := writer.Raw("PRAGMA cache_size;").Scan(&cacheSize).Error; err != nil {
+		t.Fatalf("pragma cache_size: %v", err)
+	}
+	if cacheSize != -16000 {
+		t.Fatalf("writer cache_size = %d, want -16000", cacheSize)
+	}
+	var tempStore int
+	if err := writer.Raw("PRAGMA temp_store;").Scan(&tempStore).Error; err != nil {
+		t.Fatalf("pragma temp_store: %v", err)
+	}
+	if tempStore != 2 { // 2 == MEMORY
+		t.Fatalf("writer temp_store = %d, want 2 (MEMORY)", tempStore)
+	}
+
+	// Verify read pool rejects writes (query_only + mode=ro) while reading writer commits.
+	if err := writer.Create(&models.User{UUID: "u-rw-test", Username: "rwtest", Passwd: "x"}).Error; err != nil {
+		t.Fatalf("writer insert failed: %v", err)
+	}
+	var readUser models.User
+	if err := reader.Where("uuid = ?", "u-rw-test").First(&readUser).Error; err != nil {
+		t.Fatalf("reader select failed: %v", err)
+	}
+	if readUser.Username != "rwtest" {
+		t.Fatalf("reader got username %q, want rwtest", readUser.Username)
+	}
+	if err := reader.Create(&models.User{UUID: "u-ro-fail", Username: "rofail", Passwd: "x"}).Error; err == nil {
+		t.Fatal("expected read-only pool to reject INSERT")
+	}
+
+	// Verify RunOptimize runs cleanly.
+	RunOptimize()
+
+	// Verify legacy redundant indexes were dropped and no duplicate non-unique records_long_term (client,time) index remains.
+	var existingIndexes []string
+	if err := writer.Raw(`SELECT name FROM sqlite_master WHERE type = 'index' AND name NOT LIKE 'sqlite_autoindex_%'`).Scan(&existingIndexes).Error; err != nil {
+		t.Fatalf("list sqlite indexes: %v", err)
+	}
+	idxSet := make(map[string]bool, len(existingIndexes))
+	for _, name := range existingIndexes {
+		idxSet[name] = true
+	}
+	for _, dropped := range []string{
+		"idx_records_client",
+		"idx_records_long_term_client",
+		"idx_records_long_term_client_time",
+		"idx_ping_records_client",
+		"idx_ping_records_task_id",
+		"idx_synthetic_results_check_id",
+		"idx_synthetic_results_success",
+		"idx_synthetic_results_status",
+	} {
+		if idxSet[dropped] {
+			t.Fatalf("expected redundant index %q to be dropped; indexes=%v", dropped, existingIndexes)
+		}
+	}
+
+	// Check records_long_term indexes explicitly: only one composite (client,time) index (the unique one).
+	type indexListRow struct {
+		Seq     int
+		Name    string
+		Unique  int
+		Origin  string
+		Partial int
+	}
+	var ltIndexes []indexListRow
+	if err := writer.Raw(`PRAGMA index_list('records_long_term')`).Scan(&ltIndexes).Error; err != nil {
+		t.Fatalf("pragma index_list records_long_term: %v", err)
+	}
+	nonUniqueClientTime := 0
+	uniqueClientTime := 0
+	for _, row := range ltIndexes {
+		var cols []struct {
+			Name string
+		}
+		_ = writer.Raw(`PRAGMA index_info('` + row.Name + `')`).Scan(&cols)
+		if len(cols) == 2 && cols[0].Name == "client" && cols[1].Name == "time" {
+			if row.Unique == 1 {
+				uniqueClientTime++
+			} else {
+				nonUniqueClientTime++
+			}
+		}
+	}
+	if uniqueClientTime != 1 || nonUniqueClientTime != 0 {
+		t.Fatalf("records_long_term (client,time) indexes: unique=%d non_unique=%d list=%+v", uniqueClientTime, nonUniqueClientTime, ltIndexes)
+	}
+
+	// Verify required new indexes exist on sessions, tasks, task_results.
+	hasColIndex := func(table, col string) bool {
+		var list []indexListRow
+		_ = writer.Raw(`PRAGMA index_list('` + table + `')`).Scan(&list)
+		for _, row := range list {
+			var cols []struct {
+				Name string
+			}
+			_ = writer.Raw(`PRAGMA index_info('` + row.Name + `')`).Scan(&cols)
+			if len(cols) >= 1 && cols[0].Name == col {
+				return true
+			}
+		}
+		return false
+	}
+	for _, req := range [][2]string{
+		{"sessions", "uuid"},
+		{"sessions", "expires"},
+		{"tasks", "created_at"},
+		{"task_results", "created_at"},
+	} {
+		if !hasColIndex(req[0], req[1]) {
+			t.Fatalf("expected index on %s(%s)", req[0], req[1])
+		}
+	}
+}
+
+func TestGetReadDBFallsBackForInMemoryAndOverride(t *testing.T) {
+	memDB, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("open memory db: %v", err)
+	}
+	restore := OverrideDBForTest(memDB)
+	defer restore()
+
+	if got := GetReadDB(); got != memDB {
+		t.Fatalf("expected GetReadDB() to fall back to overridden DB, got %p want %p", got, memDB)
+	}
+}
+
+// review-2026-12-10: verify zipDirectoryExcluding skips symlinks, excludes sensitive
+// host files (.wait-secrets.key, initial-admin-credentials.json), and writes 0o600 zip.
+func TestZipDirectoryExcludingSkipsSymlinksSecretsAndSets0600(t *testing.T) {
+	root := t.TempDir()
+	srcDir := filepath.Join(root, "data")
+	if err := os.MkdirAll(srcDir, 0o700); err != nil {
+		t.Fatalf("mkdir src: %v", err)
+	}
+	outsideFile := filepath.Join(root, "outside.txt")
+	if err := os.WriteFile(outsideFile, []byte("top-secret-outside"), 0o600); err != nil {
+		t.Fatalf("write outside: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "keep.txt"), []byte("keep-me"), 0o600); err != nil {
+		t.Fatalf("write keep: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, secretKeyFileName), []byte("secret-key-bytes"), 0o600); err != nil {
+		t.Fatalf("write secret key: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, initialAdminCredsFileName), []byte(`{"password":"admin"}`), 0o600); err != nil {
+		t.Fatalf("write initial creds: %v", err)
+	}
+	if err := os.Symlink(outsideFile, filepath.Join(srcDir, "evil-link.txt")); err != nil {
+		t.Fatalf("create symlink: %v", err)
+	}
+
+	dstZip := filepath.Join(root, "out.zip")
+	if err := zipDirectoryExcluding(srcDir, dstZip, nil); err != nil {
+		t.Fatalf("zipDirectoryExcluding failed: %v", err)
+	}
+
+	info, err := os.Stat(dstZip)
+	if err != nil {
+		t.Fatalf("stat dstZip: %v", err)
+	}
+	if perms := info.Mode().Perm(); perms != 0o600 {
+		t.Fatalf("expected dstZip perms 0600, got %#o", perms)
+	}
+
+	zr, err := zip.OpenReader(dstZip)
+	if err != nil {
+		t.Fatalf("open dstZip: %v", err)
+	}
+	defer zr.Close()
+
+	entries := make(map[string]bool, len(zr.File))
+	for _, f := range zr.File {
+		entries[f.Name] = true
+	}
+	if !entries["keep.txt"] {
+		t.Fatalf("expected keep.txt in zip, got %v", entries)
+	}
+	for _, forbidden := range []string{"evil-link.txt", secretKeyFileName, initialAdminCredsFileName} {
+		if entries[forbidden] {
+			t.Fatalf("forbidden entry %q found in zip: %v", forbidden, entries)
+		}
+	}
+}

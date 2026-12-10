@@ -13,6 +13,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -34,6 +35,7 @@ const (
 	backupDatabaseFileName    = "wait.db"
 	backupFaviconFileName     = "favicon.ico"
 	secretKeyFileName         = ".wait-secrets.key"
+	initialAdminCredsFileName = "initial-admin-credentials.json"
 )
 
 var (
@@ -411,7 +413,9 @@ func normalizeTaskResultRows(db *gorm.DB) error {
 	})
 }
 
-// zipDirectoryExcluding 将 srcDir 打包为 dstZip，exclude 是绝对路径集合需要排除
+// zipDirectoryExcluding 将 srcDir 打包为 dstZip，exclude 是绝对路径集合需要排除。
+// review-2026-12-10: skip symlinks and non-regular files, always exclude secret
+// key and initial admin credentials, and create the zip with 0o600 permissions.
 func zipDirectoryExcluding(srcDir, dstZip string, exclude map[string]struct{}) error {
 	// 规范化排除路径为绝对路径
 	normExclude := make(map[string]struct{}, len(exclude))
@@ -420,34 +424,56 @@ func zipDirectoryExcluding(srcDir, dstZip string, exclude map[string]struct{}) e
 		normExclude[abs] = struct{}{}
 	}
 
-	out, err := os.Create(dstZip)
+	out, err := os.OpenFile(dstZip, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
 		return err
 	}
-	defer out.Close()
+	closed := false
+	defer func() {
+		if !closed {
+			_ = out.Close()
+		}
+	}()
 
 	zw := zip.NewWriter(out)
-	defer zw.Close()
+	zwClosed := false
+	defer func() {
+		if !zwClosed {
+			_ = zw.Close()
+		}
+	}()
 
 	absSrc, _ := filepath.Abs(srcDir)
-	walkErr := filepath.Walk(absSrc, func(path string, info os.FileInfo, err error) error {
+	walkErr := filepath.Walk(absSrc, func(p string, info os.FileInfo, err error) error {
 		if err != nil {
 			return err
 		}
-		// 排除 backup.zip 本身
-		if _, ok := normExclude[path]; ok {
+		// Skip symlinks unconditionally to prevent reading arbitrary files outside srcDir.
+		if info.Mode()&os.ModeSymlink != 0 {
+			return nil
+		}
+		// 排除 backup.zip 本身及显式排除路径
+		if _, ok := normExclude[p]; ok {
 			if info.IsDir() {
 				return filepath.SkipDir
 			}
 			return nil
 		}
 		// 计算 zip 内相对路径
-		rel, err := filepath.Rel(absSrc, path)
+		rel, err := filepath.Rel(absSrc, p)
 		if err != nil {
 			return err
 		}
 		// 根目录跳过
 		if rel == "." {
+			return nil
+		}
+		// Always exclude sensitive host-local credential material from safety/data zips.
+		base := filepath.Base(p)
+		if base == secretKeyFileName || base == initialAdminCredsFileName {
+			if info.IsDir() {
+				return filepath.SkipDir
+			}
 			return nil
 		}
 		// 替换为正斜杠
@@ -457,27 +483,35 @@ func zipDirectoryExcluding(srcDir, dstZip string, exclude map[string]struct{}) e
 			_, err := zw.Create(zipName + "/")
 			return err
 		}
+		// Skip non-regular files (FIFOs, sockets, device nodes).
+		if !info.Mode().IsRegular() {
+			return nil
+		}
 		// 普通文件
-		fh, err := os.Open(path)
+		fh, err := os.Open(p)
 		if err != nil {
 			return err
 		}
 		w, err := zw.Create(zipName)
 		if err != nil {
-			fh.Close()
+			_ = fh.Close()
 			return err
 		}
 		if _, err := io.Copy(w, fh); err != nil {
-			fh.Close()
+			_ = fh.Close()
 			return err
 		}
-		fh.Close()
-		return nil
+		return fh.Close()
 	})
 	if walkErr != nil {
 		return walkErr
 	}
-	return zw.Close()
+	zwClosed = true
+	if err := zw.Close(); err != nil {
+		return err
+	}
+	closed = true
+	return out.Close()
 }
 
 // unzipToDir 将 zipPath 解压到 dstDir，包含路径遍历保护
@@ -774,27 +808,218 @@ func MergeDatabase(db *gorm.DB) {
 }
 
 var (
-	instance *gorm.DB
-	initErr  error
-	once     sync.Once
+	dbMu         sync.RWMutex
+	instance     *gorm.DB
+	readInstance *gorm.DB
+	initErr      error
+	initialized  bool
 )
 
-func GetDBInstance() *gorm.DB {
-	once.Do(func() {
-		instance, initErr = initializeDatabase()
-	})
+func isMemorySQLiteDSN(dsn string) bool {
+	trimmed := strings.TrimSpace(dsn)
+	if trimmed == "" || trimmed == ":memory:" {
+		return true
+	}
+	lower := strings.ToLower(trimmed)
+	return strings.HasPrefix(lower, "file::memory:") || strings.Contains(lower, "mode=memory")
+}
 
+func sqliteFilePathFromDSN(dsn string) string {
+	if isMemorySQLiteDSN(dsn) {
+		return ""
+	}
+	trimmed := strings.TrimSpace(dsn)
+	if strings.HasPrefix(strings.ToLower(trimmed), "file:") {
+		trimmed = trimmed[len("file:"):]
+	}
+	if idx := strings.IndexByte(trimmed, '?'); idx >= 0 {
+		trimmed = trimmed[:idx]
+	}
+	return strings.TrimSpace(trimmed)
+}
+
+func ensureSQLiteParentDir(dbFilePath string) error {
+	if dbFilePath == "" {
+		return nil
+	}
+	dir := filepath.Dir(dbFilePath)
+	if dir == "" || dir == "." || dir == string(filepath.Separator) {
+		return nil
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("create sqlite parent directory %q: %w", dir, err)
+	}
+	cleanDir := filepath.Clean(dir)
+	cleanTmp := filepath.Clean(os.TempDir())
+	if cleanDir != cleanTmp && cleanDir != "/tmp" && cleanDir != "/var/tmp" {
+		if err := os.Chmod(cleanDir, 0o700); err != nil {
+			log.Printf("Failed to restrict permissions on sqlite directory %s: %v", cleanDir, err)
+		}
+	}
+	return nil
+}
+
+func secureSQLiteFiles(dbFilePath string) {
+	if dbFilePath == "" {
+		return
+	}
+	for _, candidate := range []string{dbFilePath, dbFilePath + "-wal", dbFilePath + "-shm"} {
+		if err := os.Chmod(candidate, 0o600); err != nil && !errors.Is(err, os.ErrNotExist) {
+			log.Printf("Failed to restrict permissions on sqlite file %s: %v", candidate, err)
+		}
+	}
+}
+
+func openSQLiteReadPool(dbFilePath string, logConfig *gorm.Config) (*gorm.DB, error) {
+	if dbFilePath == "" {
+		return nil, nil
+	}
+	if _, err := os.Stat(dbFilePath); err != nil {
+		return nil, nil
+	}
+	absPath, err := filepath.Abs(dbFilePath)
+	if err != nil {
+		return nil, err
+	}
+	dsnURL := &url.URL{Scheme: "file", Path: absPath}
+	q := dsnURL.Query()
+	q.Set("mode", "ro")
+	q.Set("_busy_timeout", "5000")
+	q.Set("_query_only", "1")
+	q.Set("_cache_size", "-16000")
+	dsnURL.RawQuery = q.Encode()
+
+	rdb, err := gorm.Open(sqlite.Open(dsnURL.String()), logConfig)
+	if err != nil {
+		return nil, err
+	}
+	sqlDB, err := rdb.DB()
+	if err != nil {
+		return nil, err
+	}
+	readConns := min(4, max(2, runtime.NumCPU()))
+	sqlDB.SetMaxOpenConns(readConns)
+	sqlDB.SetMaxIdleConns(readConns)
+	sqlDB.SetConnMaxLifetime(0)
+	sqlDB.SetConnMaxIdleTime(0)
+
+	rdb.Exec("PRAGMA query_only = ON;")
+	rdb.Exec("PRAGMA cache_size = -16000;")
+	rdb.Exec("PRAGMA temp_store = MEMORY;")
+	rdb.Exec("PRAGMA mmap_size = 134217728;")
+	return rdb, nil
+}
+
+func GetDBInstance() *gorm.DB {
+	dbMu.RLock()
+	if initialized {
+		db := instance
+		dbMu.RUnlock()
+		return db
+	}
+	dbMu.RUnlock()
+
+	dbMu.Lock()
+	defer dbMu.Unlock()
+	if initialized {
+		return instance
+	}
+	w, r, err := initializeDatabasePair()
+	instance = w
+	readInstance = r
+	initErr = err
+	initialized = true
 	return instance
+}
+
+// GetReadDB returns the read-only SQLite connection pool for file-backed WAL databases
+// so heavy read queries do not block the single writer connection. For in-memory or
+// test-overridden databases it falls back transparently to GetDBInstance().
+// review-2026-12-10
+func GetReadDB() *gorm.DB {
+	writer := GetDBInstance()
+	dbMu.RLock()
+	reader := readInstance
+	dbMu.RUnlock()
+	if reader != nil {
+		return reader
+	}
+	return writer
+}
+
+// CloseDB closes both the read-only pool and writer database connections.
+// review-2026-12-10
+func CloseDB() error {
+	dbMu.Lock()
+	r := readInstance
+	w := instance
+	readInstance = nil
+	instance = nil
+	dbMu.Unlock()
+
+	var errs []error
+	if r != nil && r != w {
+		if sqlDB, err := r.DB(); err == nil {
+			if cerr := sqlDB.Close(); cerr != nil {
+				errs = append(errs, cerr)
+			}
+		}
+	}
+	if w != nil {
+		if sqlDB, err := w.DB(); err == nil {
+			if cerr := sqlDB.Close(); cerr != nil {
+				errs = append(errs, cerr)
+			}
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// ResetDBForTest closes any open writer/read pools and resets singleton state so
+// the next GetDBInstance/GetReadDB call re-initializes from flags. Tests only.
+// review-2026-12-10
+func ResetDBForTest() {
+	_ = CloseDB()
+	dbMu.Lock()
+	initialized = false
+	initErr = nil
+	dbMu.Unlock()
 }
 
 // OverrideDBForTest 把单例临时替换为测试数据库（典型用法：内存 SQLite），
 // 返回还原函数供 defer 调用。仅供测试使用，生产代码不得调用。
-// review-2026-10-05
+// review-2026-10-05 / review-2026-12-10
 func OverrideDBForTest(db *gorm.DB) (restore func()) {
-	once.Do(func() {}) // 标记 once 已完成，防止还原后 GetDBInstance 重新初始化覆盖注入
+	dbMu.Lock()
 	old := instance
+	oldRead := readInstance
+	oldInitialized := initialized
+	oldInitErr := initErr
 	instance = db
-	return func() { instance = old }
+	readInstance = nil
+	initialized = true
+	initErr = nil
+	dbMu.Unlock()
+	return func() {
+		dbMu.Lock()
+		instance = old
+		readInstance = oldRead
+		initialized = oldInitialized
+		initErr = oldInitErr
+		dbMu.Unlock()
+	}
+}
+
+// RunOptimize executes SQLite PRAGMA optimize on the writer database to refresh
+// query planner statistics without full ANALYZE overhead. review-2026-12-10
+func RunOptimize() {
+	db := GetDBInstance()
+	if db == nil {
+		return
+	}
+	if err := db.Exec("PRAGMA optimize;").Error; err != nil {
+		log.Printf("PRAGMA optimize failed: %v", err)
+	}
 }
 
 // RunIncrementalVacuum 触发一次 SQLite incremental_vacuum，回收 DELETE 留下的空闲页。
@@ -813,8 +1038,11 @@ func RunIncrementalVacuum() {
 
 func GetDB() (*gorm.DB, error) {
 	db := GetDBInstance()
-	if initErr != nil {
-		return nil, initErr
+	dbMu.RLock()
+	err := initErr
+	dbMu.RUnlock()
+	if err != nil {
+		return nil, err
 	}
 	if db == nil {
 		return nil, errors.New("database not initialized")
@@ -822,9 +1050,27 @@ func GetDB() (*gorm.DB, error) {
 	return db, nil
 }
 
-func initializeDatabase() (database *gorm.DB, returnErr error) {
+func initializeDatabase() (*gorm.DB, error) {
+	w, r, err := initializeDatabasePair()
+	if err != nil {
+		return nil, err
+	}
+	dbMu.Lock()
+	oldRead := readInstance
+	readInstance = r
+	dbMu.Unlock()
+	if oldRead != nil && oldRead != r {
+		if sqlDB, dbErr := oldRead.DB(); dbErr == nil {
+			_ = sqlDB.Close()
+		}
+	}
+	return w, nil
+}
+
+func initializeDatabasePair() (database *gorm.DB, readDB *gorm.DB, returnErr error) {
 	var err error
 	var openedDB *gorm.DB
+	var openedReadDB *gorm.DB
 
 	var pendingRestore *pendingBackupRestore
 	backupZipPath := filepath.Join(".", "data", "backup.zip")
@@ -832,20 +1078,27 @@ func initializeDatabase() (database *gorm.DB, returnErr error) {
 		restoredDBPath, pathErr := filepath.Abs(filepath.Join(".", "data", backupDatabaseFileName))
 		configuredDBPath, configuredPathErr := filepath.Abs(flags.DatabaseFile)
 		if pathErr != nil || configuredPathErr != nil || flags.DatabaseFile == "" || configuredDBPath != restoredDBPath {
-			return nil, fmt.Errorf("backup restore requires --database %s; configured path is %q", restoredDBPath, flags.DatabaseFile)
+			return nil, nil, fmt.Errorf("backup restore requires --database %s; configured path is %q", restoredDBPath, flags.DatabaseFile)
 		}
 		pendingRestore, err = stageBackupRestore(backupZipPath, "./data", "./backup")
 		if err != nil {
 			if errors.Is(err, ErrRestoreRollbackFailed) {
-				return nil, err
+				return nil, nil, err
 			}
 			log.Printf("[restore] backup restore aborted; continuing with current data: %v", err)
 			pendingRestore = nil
 		}
 	} else if !errors.Is(statErr, os.ErrNotExist) {
-		return nil, fmt.Errorf("inspect backup archive: %w", statErr)
+		return nil, nil, fmt.Errorf("inspect backup archive: %w", statErr)
 	}
 	defer func() {
+		if returnErr != nil {
+			if openedReadDB != nil {
+				if sqlDB, dbErr := openedReadDB.DB(); dbErr == nil {
+					_ = sqlDB.Close()
+				}
+			}
+		}
 		if pendingRestore == nil {
 			return
 		}
@@ -868,70 +1121,70 @@ func initializeDatabase() (database *gorm.DB, returnErr error) {
 	}
 
 	var db *gorm.DB
+	dbFilePath := sqliteFilePathFromDSN(flags.DatabaseFile)
 
 	// 根据数据库类型选择不同的连接方式
 	switch flags.DatabaseType {
 	case "sqlite", "":
+		// review-2026-12-10: ensure parent dir is 0o700 for file-backed SQLite DBs.
+		if err := ensureSQLiteParentDir(dbFilePath); err != nil {
+			return nil, nil, err
+		}
 		// SQLite 连接
-		// WAL 模式下的性能与可靠性优化（audit-P3）：
-		// - synchronous=NORMAL：WAL 模式下 NORMAL 足够安全（不会损坏，最多丢最后一次事务），
-		//   比默认 FULL 减少每次 commit 的 fsync，显著提升写入吞吐。
+		// WAL 模式下的性能与可靠性优化（audit-P3 / review-2026-12-10）：
+		// - synchronous=NORMAL：WAL 模式下 NORMAL 足够安全，减少每次 commit 的 fsync。
 		// - busy_timeout=5000：遇锁时等待最多 5 秒而非立即报错，缓解瞬时锁竞争。
-		// synchronous/busy_timeout 是 per-connection PRAGMA，连接池按 SetConnMaxLifetime(5min)
-		// 回收连接后设置即丢失，故放进 DSN 参数（_synchronous/_busy_timeout），
-		// 由驱动在每次新建连接时自动应用。
-		// 注意 mattn/go-sqlite3 仅当 '?' 前有非空文件名时才解析 DSN 参数，
-		// 空 DatabaseFile（临时库）保持原样（驱动默认即 NORMAL/5000，行为一致）。
+		// - _txlock=immediate（文件库）：提前拿写锁，避免 DEFERRED 事务升级时触发 SQLITE_BUSY 死锁。
+		// - _cache_size=-16000：16 MiB 页缓存；SetConnMaxLifetime(0) 避免 5 分钟回收导致缓存失效。
 		dsn := flags.DatabaseFile
 		if dsn != "" {
 			sep := "?"
 			if strings.Contains(dsn, "?") {
 				sep = "&"
 			}
-			dsn += sep + "_synchronous=NORMAL&_busy_timeout=5000"
+			params := "_synchronous=NORMAL&_busy_timeout=5000&_cache_size=-16000"
+			if dbFilePath != "" {
+				params += "&_txlock=immediate"
+			}
+			dsn += sep + params
 		}
 		db, err = gorm.Open(sqlite.Open(dsn), logConfig)
 		if err != nil {
-			return nil, fmt.Errorf("failed to connect to SQLite3 database: %w", err)
+			return nil, nil, fmt.Errorf("failed to connect to SQLite3 database: %w", err)
 		}
 		openedDB = db
 		log.Printf("Using SQLite database file: %s", flags.DatabaseFile)
-		// auto_vacuum=INCREMENTAL：删数据后能通过 incremental_vacuum 回收磁盘空间，
-		// 避免 DB 文件只涨不缩（review-P1 #11）。注意：auto_vacuum 只能在数据库
-		// 首次创建（空文件）时设置；对已有库改 PRAGMA 不会改变模式。但启动时的
-		// incremental_vacuum 调用对 INCREMENTAL 模式的库仍然有效，配合下方的
-		// scheduled.go 定期 incremental_vacuum 可以逐步回收空间。
-		// 对老库（auto_vacuum=NONE）这是 no-op，不会破坏数据。
+		// auto_vacuum=INCREMENTAL：删数据后能通过 incremental_vacuum 回收磁盘空间（review-P1 #11）。
 		db.Exec("PRAGMA auto_vacuum = INCREMENTAL;")
 		if err := db.Exec("PRAGMA journal_mode = WAL;").Error; err != nil {
 			log.Printf("Failed to enable WAL mode for SQLite: %v", err)
 		}
-		// wal_autocheckpoint=1000：每 1000 页（约 4MB）自动 checkpoint 一次，控制 -wal 文件增长。
-		// 驱动无对应 DSN 参数，只能走 PRAGMA；该设置同为 per-connection，
-		// 连接回收后新建连接回到 SQLite 默认值——恰好也是 1000，故无实际影响。
 		if err := db.Exec("PRAGMA wal_autocheckpoint = 1000;").Error; err != nil {
 			log.Printf("Failed to set wal_autocheckpoint for SQLite: %v", err)
 		}
+		// review-2026-12-10: tune page cache, temp store, and mmap on persistent writer conn.
+		db.Exec("PRAGMA cache_size = -16000;")
+		db.Exec("PRAGMA temp_store = MEMORY;")
+		db.Exec("PRAGMA mmap_size = 134217728;")
+
 		sqlDB, dbErr := db.DB()
 		if dbErr != nil {
-			return nil, fmt.Errorf("failed to access SQLite connection pool: %w", dbErr)
+			return nil, nil, fmt.Errorf("failed to access SQLite connection pool: %w", dbErr)
 		}
 		sqlDB.SetMaxOpenConns(1)
 		sqlDB.SetMaxIdleConns(1)
-		sqlDB.SetConnMaxLifetime(5 * time.Minute)
-		sqlDB.SetConnMaxIdleTime(5 * time.Minute)
+		sqlDB.SetConnMaxLifetime(0)
+		sqlDB.SetConnMaxIdleTime(0)
 		db.Exec("PRAGMA wal_checkpoint(TRUNCATE);")
-		// 启动时跑一次 incremental_vacuum：对 INCREMENTAL 模式的库，这会回收上次以来
-		// 由 DELETE 产生的空闲页（最多 1000 页 ≈ 4MB 一次）。对 NONE 模式库是 no-op。
-		// 放启动而非热路径，避免影响请求处理。
 		db.Exec("PRAGMA incremental_vacuum(1000);")
+		secureSQLiteFiles(dbFilePath)
 	default:
 		// MySQL/其它数据库后端曾经在此分支，但对应实现从未完成（gorm.io/driver/mysql 从未加入 go.mod）。
 		// 保留显式报错，避免用户被 --db-type/WAIT_DB_TYPE 误导后才发现不可用。仅 sqlite 受支持。
-		return nil, fmt.Errorf("unsupported database type %q: only sqlite is supported", flags.DatabaseType)
+		return nil, nil, fmt.Errorf("unsupported database type %q: only sqlite is supported", flags.DatabaseType)
 	}
 	if err := config.SetDb(db); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	MergeDatabase(db)
 	// 自动迁移模型
@@ -960,7 +1213,7 @@ func initializeDatabase() (database *gorm.DB, returnErr error) {
 		&models.NotificationRoute{},
 	)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create tables: %w", err)
+		return nil, nil, fmt.Errorf("failed to create tables: %w", err)
 	}
 	err = db.Table("records_long_term").AutoMigrate(
 		&models.Record{},
@@ -1007,6 +1260,16 @@ func initializeDatabase() (database *gorm.DB, returnErr error) {
 	// drop 已有索引）：client/device_index 单列查询均被上面的复合索引覆盖，删掉省写 I/O。
 	db.Exec("DROP INDEX IF EXISTS idx_gpu_records_client")
 	db.Exec("DROP INDEX IF EXISTS idx_gpu_records_device_index")
+	// review-2026-12-10: drop legacy redundant single-column indexes and duplicate
+	// non-unique composite index on records_long_term.
+	db.Exec("DROP INDEX IF EXISTS idx_records_client")
+	db.Exec("DROP INDEX IF EXISTS idx_records_long_term_client")
+	db.Exec("DROP INDEX IF EXISTS idx_records_long_term_client_time")
+	db.Exec("DROP INDEX IF EXISTS idx_ping_records_client")
+	db.Exec("DROP INDEX IF EXISTS idx_ping_records_task_id")
+	db.Exec("DROP INDEX IF EXISTS idx_synthetic_results_check_id")
+	db.Exec("DROP INDEX IF EXISTS idx_synthetic_results_success")
+	db.Exec("DROP INDEX IF EXISTS idx_synthetic_results_status")
 	err = db.AutoMigrate(
 		&models.Session{},
 	)
@@ -1031,6 +1294,20 @@ func initializeDatabase() (database *gorm.DB, returnErr error) {
 		log.Printf("Failed to create Subscription table, it may already exist: %v", err)
 	}
 
+	// Ensure -wal/-shm created during migrations also have 0o600 permissions.
+	secureSQLiteFiles(dbFilePath)
+
+	// review-2026-12-10: open dedicated read-only pool for file-backed WAL databases.
+	if dbFilePath != "" {
+		rdb, readErr := openSQLiteReadPool(dbFilePath, logConfig)
+		if readErr != nil {
+			log.Printf("Failed to open SQLite read-only pool, falling back to writer DB: %v", readErr)
+		} else {
+			openedReadDB = rdb
+			readDB = rdb
+		}
+	}
+
 	database = db
-	return database, nil
+	return database, readDB, nil
 }

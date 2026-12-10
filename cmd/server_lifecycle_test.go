@@ -56,6 +56,13 @@ func TestListenAndServeFlushesReportsAndTrafficStateAfterShutdownDrain(t *testin
 
 	prevReportFlush := flushClientReportsFn
 	prevTrafficFlush := flushTrafficStateFn
+	prevStopPing := stopPingWriterFn
+	prevCloseWS := closeWSGoingAwayFn
+	prevOptimize := runDBOptimizeFn
+	prevCheckpoint := checkpointWALFn
+	prevCloseDB := closeDBFn
+
+	var stopPingCalls, closeWSCalls, optimizeCalls, checkpointCalls, closeDBCalls atomic.Int32
 	flushClientReportsFn = func() error {
 		reportFlushCalls.Add(1)
 		reportFlushedAfterDrain.Store(reqDrained.Load())
@@ -66,9 +73,32 @@ func TestListenAndServeFlushesReportsAndTrafficStateAfterShutdownDrain(t *testin
 		trafficFlushedAfterDrain.Store(reqDrained.Load())
 		return nil
 	}
+	stopPingWriterFn = func(ctx context.Context) error {
+		stopPingCalls.Add(1)
+		return nil
+	}
+	closeWSGoingAwayFn = func() {
+		closeWSCalls.Add(1)
+	}
+	runDBOptimizeFn = func() {
+		optimizeCalls.Add(1)
+	}
+	checkpointWALFn = func() error {
+		checkpointCalls.Add(1)
+		return nil
+	}
+	closeDBFn = func() error {
+		closeDBCalls.Add(1)
+		return nil
+	}
 	t.Cleanup(func() {
 		flushClientReportsFn = prevReportFlush
 		flushTrafficStateFn = prevTrafficFlush
+		stopPingWriterFn = prevStopPing
+		closeWSGoingAwayFn = prevCloseWS
+		runDBOptimizeFn = prevOptimize
+		checkpointWALFn = prevCheckpoint
+		closeDBFn = prevCloseDB
 	})
 
 	reqEntered := make(chan struct{})
@@ -142,6 +172,10 @@ func TestListenAndServeFlushesReportsAndTrafficStateAfterShutdownDrain(t *testin
 	}
 	if trafficFlushCalls.Load() != 1 || !trafficFlushedAfterDrain.Load() {
 		t.Fatalf("expected traffic flush once after drain, calls=%d afterDrain=%v", trafficFlushCalls.Load(), trafficFlushedAfterDrain.Load())
+	}
+	if closeWSCalls.Load() != 1 || stopPingCalls.Load() != 1 || optimizeCalls.Load() != 1 || checkpointCalls.Load() != 1 || closeDBCalls.Load() != 1 {
+		t.Fatalf("expected shutdown sequence hooks once each: ws=%d ping=%d opt=%d wal=%d closeDB=%d",
+			closeWSCalls.Load(), stopPingCalls.Load(), optimizeCalls.Load(), checkpointCalls.Load(), closeDBCalls.Load())
 	}
 }
 

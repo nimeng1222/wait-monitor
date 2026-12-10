@@ -139,8 +139,19 @@ const (
 )
 
 var (
-	resolveClientUUIDByToken  = clients.GetClientUUIDByToken
-	loadHiddenClientUUIDMap   = clients.GetHiddenClientUUIDMap
+	resolveClientUUIDByToken = clients.GetClientUUIDByToken
+	// review-2026-12-10: reuse cached hidden client set invalidated on client mutations.
+	loadHiddenClientUUIDMap = func() (map[string]bool, error) {
+		cached, err := clients.GetHiddenClientUUIDMapCached()
+		if err != nil {
+			return nil, err
+		}
+		out := make(map[string]bool, len(cached))
+		for uuid := range cached {
+			out[uuid] = true
+		}
+		return out, nil
+	}
 	queryPingRecordsByClients = tasks.GetPingRecordsByClients
 )
 

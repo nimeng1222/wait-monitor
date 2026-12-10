@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"path"
 	"strconv"
 	"strings"
 	"time"
@@ -67,23 +68,48 @@ func legacyClientTokenTransportAllowedForPath(path string) bool {
 	}
 }
 
+// apiKeyAuthLimiter rate-limits failed API key attempts per IP (review-2026-12-10 M-H3).
+// Valid API key authentication resets the caller's counter.
+var apiKeyAuthLimiter = ratelimit.New(
+	ratelimit.WithMaxBurst(20),
+	ratelimit.WithWindow(time.Minute),
+)
+
 // IdentityMiddleware 统一身份识别中间件，在路由栈最外层运行。
 // 负责识别当前请求者身份（Admin / Client / Guest），并写入 Context。
 func IdentityMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		// 1. API Key 认证
+		// /api/clients/register uses Authorization: Bearer <auto_discovery_key>, not
+		// the panel API key, and is guarded by its own registerLimiter.
 		apiKeyHeader := c.GetHeader("Authorization")
-		if apiKeyValue, ok := validateAPIKeyHeader(apiKeyHeader); ok {
-			// 基于已验证 API Key 的 SHA-256 派生稳定审计 UUID（review-2026-07-21 N4）。
-			// 这样审计日志能区分 API Key 请求与用户会话请求；未来多 key 场景也能区分不同 key。
-			// 不暴露原始 key，仅用哈希前 16 字节格式化为 UUID。
-			apiKeyUUID := DeriveAPIKeyAuditUUID(apiKeyValue)
-			c.Set("role", RoleAdmin)
-			c.Set("api_key", apiKeyValue)
-			c.Set("uuid", apiKeyUUID)
-			auditlog.Log(c.ClientIP(), apiKeyUUID, fmt.Sprintf("authenticated via api key: %s %s", c.Request.Method, c.Request.URL.Path), "auth")
-			c.Next()
-			return
+		if _, hasBearer := extractBearerAPIKey(apiKeyHeader); hasBearer && c.Request.URL.Path != "/api/clients/register" {
+			clientIP := c.ClientIP()
+			if allowed, retryAfter := apiKeyAuthLimiter.Allow(clientIP); !allowed {
+				seconds := int((retryAfter + time.Second - 1) / time.Second)
+				if seconds < 1 {
+					seconds = 1
+				}
+				c.Header("Retry-After", strconv.Itoa(seconds))
+				auditlog.Log(clientIP, "", fmt.Sprintf("api key authentication rate limited: %s %s", c.Request.Method, c.Request.URL.Path), "auth")
+				RespondError(c, http.StatusTooManyRequests, "Too many API key authentication attempts, please retry later")
+				c.Abort()
+				return
+			}
+			if apiKeyValue, ok := validateAPIKeyHeader(apiKeyHeader); ok {
+				apiKeyAuthLimiter.Reset(clientIP)
+				// 基于已验证 API Key 的 SHA-256 派生稳定审计 UUID（review-2026-07-21 N4）。
+				// 这样审计日志能区分 API Key 请求与用户会话请求；未来多 key 场景也能区分不同 key。
+				// 不暴露原始 key，仅用哈希前 16 字节格式化为 UUID。
+				apiKeyUUID := DeriveAPIKeyAuditUUID(apiKeyValue)
+				c.Set("role", RoleAdmin)
+				c.Set("api_key", apiKeyValue)
+				c.Set("uuid", apiKeyUUID)
+				auditlog.Log(clientIP, apiKeyUUID, fmt.Sprintf("authenticated via api key: %s %s", c.Request.Method, c.Request.URL.Path), "auth")
+				c.Next()
+				return
+			}
+			auditlog.Log(clientIP, "", fmt.Sprintf("failed api key authentication: %s %s", c.Request.Method, c.Request.URL.Path), "auth")
 		}
 
 		// 2. Session 认证
@@ -188,16 +214,47 @@ func RequireAPIKeyPolicy() gin.HandlerFunc {
 	}
 }
 
-func isHighRiskAPIKeyRoute(method, path string) bool {
-	if method != http.MethodPost && method != http.MethodPut && method != http.MethodDelete && method != http.MethodPatch {
+func isHighRiskAPIKeyRoute(method, rawPath string) bool {
+	// Normalize dot segments and duplicate/trailing slashes before matching.
+	// review-2026-12-10 M-H1/M-H2
+	clean := strings.TrimRight(path.Clean("/"+strings.TrimSpace(rawPath)), "/")
+
+	switch method {
+	case http.MethodGet, http.MethodHead:
+		switch clean {
+		case "/api/admin/download/backup",
+			"/api/admin/download/export",
+			"/api/admin/session/get",
+			"/api/admin/settings/oidc",
+			"/api/admin/settings/message-sender":
+			return true
+		default:
+			return false
+		}
+	case http.MethodPost, http.MethodPut, http.MethodDelete, http.MethodPatch:
+		switch clean {
+		case "/api/admin/upload/backup",
+			"/api/admin/settings",
+			"/api/admin/theme",
+			"/api/admin/update/user",
+			"/api/admin/update/favicon",
+			"/api/admin/2fa",
+			"/api/admin/oauth2",
+			"/api/admin/session":
+			return true
+		}
+		for _, prefix := range []string{
+			"/api/admin/settings/",
+			"/api/admin/theme/",
+			"/api/admin/2fa/",
+			"/api/admin/oauth2/",
+			"/api/admin/session/",
+		} {
+			if strings.HasPrefix(clean, prefix) {
+				return true
+			}
+		}
 		return false
-	}
-	clean := strings.TrimRight(path, "/")
-	switch clean {
-	case "/api/admin/upload/backup",
-		"/api/admin/settings/message-sender",
-		"/api/admin/settings/oidc":
-		return true
 	default:
 		return false
 	}
@@ -303,9 +360,16 @@ func PrivateSiteMiddleware() gin.HandlerFunc {
 	}
 }
 
-func hasTempAccess(c *gin.Context) bool {
+// ValidateTempKeyCookie validates the caller's temp_key cookie against the
+// configured temporary share token using tempKeyCookieLimiter (rate-limiting
+// failed attempts per IP and resetting on success). review-2026-12-10 M-M5
+func ValidateTempKeyCookie(c *gin.Context) bool {
 	allowed, _ := checkTempAccess(c)
 	return allowed
+}
+
+func hasTempAccess(c *gin.Context) bool {
+	return ValidateTempKeyCookie(c)
 }
 
 func checkTempAccess(c *gin.Context) (bool, time.Duration) {

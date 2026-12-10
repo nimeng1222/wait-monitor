@@ -3,6 +3,8 @@ package cloudflared
 import (
 	"archive/tar"
 	"compress/gzip"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"net/http"
@@ -256,4 +258,137 @@ func writeTarGzBinary(path string) error {
 		return err
 	}
 	return nil
+}
+
+// review-2026-12-10 M-M2: verify SHA-256 verification (rejection + override),
+// WAIT_CLOUDFLARED_BINARY resolution, tar extraction allowlisting, and env scrubbing.
+func TestDownloadCloudflaredVerifiesSHA256AndAtomicInstall(t *testing.T) {
+	payload := []byte("fake-cloudflared-binary-payload")
+	sum := sha256.Sum256(payload)
+	validHex := hex.EncodeToString(sum[:])
+
+	prevHTTPGet := httpGet
+	httpGet = func(url string) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Status:     "200 OK",
+			Body:       io.NopCloser(strings.NewReader(string(payload))),
+		}, nil
+	}
+	t.Cleanup(func() { httpGet = prevHTTPGet })
+
+	// Mismatching SHA-256 must reject and leave no target file behind.
+	t.Setenv("WAIT_CLOUDFLARED_SHA256", strings.Repeat("0", 64))
+	badTarget := filepath.Join(t.TempDir(), "cloudflared")
+	if err := downloadCloudflared("https://example.invalid/cloudflared-linux-amd64", badTarget); err == nil || !strings.Contains(err.Error(), "SHA-256 mismatch") {
+		t.Fatalf("expected SHA-256 mismatch error, got %v", err)
+	}
+	if _, err := os.Stat(badTarget); !os.IsNotExist(err) {
+		t.Fatalf("expected mismatched download not to be installed, stat err=%v", err)
+	}
+
+	// Matching SHA-256 installs atomically.
+	t.Setenv("WAIT_CLOUDFLARED_SHA256", validHex)
+	okTarget := filepath.Join(t.TempDir(), "cloudflared")
+	if err := downloadCloudflared("https://example.invalid/cloudflared-linux-amd64", okTarget); err != nil {
+		t.Fatalf("expected matching SHA-256 download to succeed, got %v", err)
+	}
+	got, err := os.ReadFile(okTarget)
+	if err != nil || string(got) != string(payload) {
+		t.Fatalf("installed payload=%q err=%v", string(got), err)
+	}
+}
+
+func TestExtractTarGzBinaryOnlyExtractsCloudflaredRegularFile(t *testing.T) {
+	dir := t.TempDir()
+	archivePath := filepath.Join(dir, "bundle.tgz")
+	f, err := os.Create(archivePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gzw := gzip.NewWriter(f)
+	tw := tar.NewWriter(gzw)
+	// First entry: decoy file with different basename.
+	decoy := []byte("decoy-not-cloudflared")
+	_ = tw.WriteHeader(&tar.Header{Name: "README.txt", Typeflag: tar.TypeReg, Mode: 0o644, Size: int64(len(decoy))})
+	_, _ = tw.Write(decoy)
+	// Second entry: symlink named cloudflared (must be ignored!).
+	_ = tw.WriteHeader(&tar.Header{Name: "cloudflared", Typeflag: tar.TypeSymlink, Linkname: "/etc/passwd"})
+	// Third entry: actual regular binary in subdir.
+	bin := []byte("real-cloudflared")
+	_ = tw.WriteHeader(&tar.Header{Name: "bin/cloudflared", Typeflag: tar.TypeReg, Mode: 0o755, Size: int64(len(bin))})
+	_, _ = tw.Write(bin)
+	_ = tw.Close()
+	_ = gzw.Close()
+	_ = f.Close()
+
+	out := filepath.Join(dir, "cloudflared")
+	if err := extractTarGzBinary(archivePath, out); err != nil {
+		t.Fatalf("extractTarGzBinary failed: %v", err)
+	}
+	got, err := os.ReadFile(out)
+	if err != nil || string(got) != "real-cloudflared" {
+		t.Fatalf("extracted binary=%q err=%v", string(got), err)
+	}
+}
+
+func TestFilterCloudflaredEnvStripsSecretsAndKeepsToken(t *testing.T) {
+	env := filterCloudflaredEnv([]string{
+		"PATH=/usr/bin",
+		"WAIT_API_KEY=secret-api",
+		"WAIT_CLOUDFLARED_TOKEN=dup-token",
+		"ADMIN_PASSWORD=hunter2",
+		"TUNNEL_TOKEN=stale-token",
+		"GO_WANT_CLOUDFLARED_HELPER=1",
+		"CLOUDFLARED_HELPER_MODE=ready",
+	}, "fresh-token")
+
+	joined := strings.Join(env, "\n")
+	for _, forbidden := range []string{"WAIT_API_KEY", "WAIT_CLOUDFLARED_TOKEN", "ADMIN_PASSWORD", "stale-token"} {
+		if strings.Contains(joined, forbidden) {
+			t.Fatalf("sensitive env %q leaked into child env: %v", forbidden, env)
+		}
+	}
+	for _, required := range []string{"PATH=/usr/bin", "TUNNEL_TOKEN=fresh-token", "GO_WANT_CLOUDFLARED_HELPER=1", "CLOUDFLARED_HELPER_MODE=ready"} {
+		if !strings.Contains(joined, required) {
+			t.Fatalf("required env %q missing from child env: %v", required, env)
+		}
+	}
+}
+
+func TestRunCloudflaredUsesBinaryEnvOverride(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "sys-cloudflared")
+	if err := os.WriteFile(bin, []byte("stub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("WAIT_CLOUDFLARED_TOKEN", "override-token")
+	t.Setenv("WAIT_CLOUDFLARED_BINARY", bin)
+
+	var capturedBin string
+	prevExec := execCommand
+	prevDelay := cloudflaredStartupDelay
+	execCommand = func(command string, args ...string) *exec.Cmd {
+		capturedBin = command
+		cmdArgs := []string{"-test.run=TestCloudflaredHelperProcess", "--", command}
+		cmd := exec.Command(os.Args[0], cmdArgs...)
+		cmd.Env = append(os.Environ(),
+			"GO_WANT_CLOUDFLARED_HELPER=1",
+			"CLOUDFLARED_HELPER_MODE=ready",
+		)
+		return cmd
+	}
+	cloudflaredStartupDelay = 500 * time.Millisecond
+	t.Cleanup(func() {
+		execCommand = prevExec
+		cloudflaredStartupDelay = prevDelay
+		Kill()
+	})
+
+	if err := RunCloudflared(); err != nil {
+		t.Fatalf("RunCloudflared with WAIT_CLOUDFLARED_BINARY failed: %v", err)
+	}
+	if capturedBin != bin {
+		t.Fatalf("exec command=%q, want %q", capturedBin, bin)
+	}
 }

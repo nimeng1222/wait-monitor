@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"os"
 	"strconv"
 	"time"
 
@@ -88,10 +89,12 @@ func OAuth2FAVerify(c *gin.Context) {
 		return
 	}
 	utils.SetCookieSameSite(c, "session_token", session, 2592000, "/", "", true, http.SameSiteStrictMode)
-	if err := api.EnsureCSRFCookie(c); err != nil {
+	if err := api.RotateCSRFCookie(c); err != nil {
 		api.RespondError(c, http.StatusInternalServerError, "Failed to initialize CSRF token")
 		return
 	}
+	// review-2026-12-10: remove plaintext bootstrap credentials after successful OAuth 2FA login.
+	_ = os.Remove(initialAdminCredentialsPath)
 	outcome = loginAttemptSucceeded
 	auditlog.Log(c.ClientIP(), uuid, "logged in (OAuth + 2FA)", "login")
 	api.RespondSuccess(c, nil)

@@ -6,11 +6,16 @@ on:
       - dev
   workflow_dispatch:
 
+concurrency:
+  group: deploy-dev
+  cancel-in-progress: false
+
 permissions: {}
 
 jobs:
   build-binaries:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: read
 
@@ -19,11 +24,6 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-
-      #- name: Create dummy index.html
-      #  run: |
-      #    mkdir -p public/defaultTheme/dist
-      #    echo "<html><body><h1>This is wait development server.</h1></body></html>" > public/defaultTheme/dist/index.html
 
       - name: Verify embedded frontend assets
         run: |
@@ -34,25 +34,50 @@ jobs:
         uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version: "1.26.11"
+          cache-dependency-path: go.sum
+
+      - name: Cache Go tools (govulncheck)
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ~/go/bin
+          key: ${{ runner.os }}-go-tools-1.26.11-govulncheck-v1.6.0
+
+      - name: Run quality gate (test, vet, govulncheck)
+        run: |
+          set -euo pipefail
+          go test -race ./...
+          go vet ./...
+          GOVULNCHECK_BIN="$(go env GOPATH)/bin/govulncheck"
+          if [ ! -x "${GOVULNCHECK_BIN}" ]; then
+            go install golang.org/x/vuln/cmd/govulncheck@v1.6.0
+          fi
+          "${GOVULNCHECK_BIN}" ./...
 
       - name: Build application
         env:
           GOOS: linux
           GOARCH: amd64
+          CGO_ENABLED: "1"
           VERSION_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          go build -ldflags "-X github.com/wait/wait/utils.CurrentVersion=dev -X github.com/wait/wait/utils.VersionHash=${VERSION_SHA}" -o wait .
+          go build -trimpath \
+            -ldflags="-s -w -X github.com/wait/wait/utils.CurrentVersion=dev -X github.com/wait/wait/utils.VersionHash=${VERSION_SHA}" \
+            -o wait-linux-amd64 .
+          sha256sum wait-linux-amd64 > wait-linux-amd64.sha256
 
-      - name: Upload binary as artifact
+      - name: Upload binary and checksum artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: wait
-          path: wait
+          name: wait-linux-amd64
+          path: |
+            wait-linux-amd64
+            wait-linux-amd64.sha256
 
   deploy-to-production:
     needs: build-binaries
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     # review M5：原实现 push 到 dev 即直接部署生产、无审批、TOFU known_hosts。
     # environment 字段会让本 job 走 GitHub environment protection（需在 repo
     # Settings → Environments 新建 "production"，开启 required reviewers 与
@@ -65,10 +90,10 @@ jobs:
     if: github.ref == 'refs/heads/dev'
 
     steps:
-      - name: Download binary
+      - name: Download binary and checksum
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: wait
+          name: wait-linux-amd64
 
       - name: Setup SSH Key
         uses: webfactory/ssh-agent@d4b9b8ff72958532804b70bbe600ad43b36d5f2e # v0.8.0
@@ -91,17 +116,106 @@ jobs:
           printf '%s\n' "${PRODUCTION_HOST_KEY}" >> ~/.ssh/known_hosts
           chmod 600 ~/.ssh/known_hosts
 
-      - name: Deploy to production
+      - name: Deploy to production with checksum verification and rollback
         run: |
           set -euo pipefail
-          if [ -z "${PRODUCTION_SERVER}" ]; then
-            echo "Missing variable PRODUCTION_SERVER" >&2
+          if [ -z "${PRODUCTION_SERVER}" ] || [[ ! "${PRODUCTION_SERVER}" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "Missing or invalid variable PRODUCTION_SERVER" >&2
             exit 1
           fi
-          chmod +x wait
-          ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -- "root@${PRODUCTION_SERVER}" 'mkdir -p /opt/wait-monitor'
-          ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -- "root@${PRODUCTION_SERVER}" 'systemctl stop wait-monitor.service || true'
-          ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -- "root@${PRODUCTION_SERVER}" 'rm -f /opt/wait-monitor/wait-monitor.old'
-          ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -- "root@${PRODUCTION_SERVER}" 'mv /opt/wait-monitor/wait-monitor /opt/wait-monitor/wait-monitor.old || true'
-          scp -o BatchMode=yes -o StrictHostKeyChecking=yes -- wait "root@${PRODUCTION_SERVER}:/opt/wait-monitor/wait-monitor"
-          ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -- "root@${PRODUCTION_SERVER}" 'systemctl start wait-monitor.service'
+          sha256sum -c wait-linux-amd64.sha256
+          chmod 0755 wait-linux-amd64
+
+          REMOTE_STAGE="$(ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -- "root@${PRODUCTION_SERVER}" 'umask 077 && mktemp -d /tmp/wait-deploy.XXXXXX')"
+          if [[ ! "${REMOTE_STAGE}" =~ ^/tmp/wait-deploy\.[A-Za-z0-9]+$ ]]; then
+            echo "Unexpected remote staging directory: ${REMOTE_STAGE}" >&2
+            exit 1
+          fi
+
+          scp -o BatchMode=yes -o StrictHostKeyChecking=yes -- \
+            wait-linux-amd64 wait-linux-amd64.sha256 \
+            "root@${PRODUCTION_SERVER}:${REMOTE_STAGE}/"
+
+          ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -- "root@${PRODUCTION_SERVER}" bash -s -- "${REMOTE_STAGE}" <<'EOF'
+          set -euo pipefail
+          STAGE_DIR="$1"
+          TARGET_BIN="/usr/local/bin/wait-monitor"
+          LEGACY_BIN="/opt/wait-monitor/wait-monitor"
+          SERVICE_UNIT="wait-monitor.service"
+          SERVICE_FILE="/etc/systemd/system/${SERVICE_UNIT}"
+
+          cleanup() {
+            rm -rf -- "${STAGE_DIR}"
+          }
+          trap cleanup EXIT
+
+          (cd "${STAGE_DIR}" && sha256sum -c wait-linux-amd64.sha256)
+
+          if [ -L /usr/local/bin ] || [ -L "${TARGET_BIN}" ]; then
+            echo "Refusing to deploy through symlink: ${TARGET_BIN}" >&2
+            exit 1
+          fi
+
+          BACKUP_SRC=""
+          MIGRATING_LEGACY=0
+          if [ -f "${TARGET_BIN}" ] && [ ! -L "${TARGET_BIN}" ]; then
+            BACKUP_SRC="${TARGET_BIN}"
+          elif [ -f "${LEGACY_BIN}" ] && [ ! -L "${LEGACY_BIN}" ]; then
+            BACKUP_SRC="${LEGACY_BIN}"
+            MIGRATING_LEGACY=1
+          fi
+
+          systemctl stop "${SERVICE_UNIT}" || true
+
+          HAD_BACKUP=0
+          if [ -n "${BACKUP_SRC}" ]; then
+            cp -P -p "${BACKUP_SRC}" "${STAGE_DIR}/wait-monitor.backup"
+            HAD_BACKUP=1
+          fi
+
+          MIGRATED_UNIT=0
+          if [ -f "${SERVICE_FILE}" ] && [ ! -L "${SERVICE_FILE}" ] && grep -Fq "ExecStart=${LEGACY_BIN}" "${SERVICE_FILE}"; then
+            cp -p "${SERVICE_FILE}" "${STAGE_DIR}/wait-monitor.service.backup"
+            sed "s|^ExecStart=${LEGACY_BIN}|ExecStart=${TARGET_BIN}|" "${STAGE_DIR}/wait-monitor.service.backup" > "${STAGE_DIR}/wait-monitor.service.new"
+            install -o root -g root -m 0644 "${STAGE_DIR}/wait-monitor.service.new" "${SERVICE_FILE}"
+            MIGRATED_UNIT=1
+            systemctl daemon-reload
+          fi
+
+          install -o root -g root -m 0755 "${STAGE_DIR}/wait-linux-amd64" "${TARGET_BIN}"
+          systemctl start "${SERVICE_UNIT}"
+
+          HEALTH_OK=0
+          for _ in 1 2 3 4 5 6 7 8 9 10; do
+            if systemctl is-active --quiet "${SERVICE_UNIT}"; then
+              HEALTH_OK=1
+              break
+            fi
+            sleep 1
+          done
+
+          if [ "${HEALTH_OK}" != "1" ]; then
+            echo "Deployment health check failed; rolling back" >&2
+            systemctl stop "${SERVICE_UNIT}" || true
+            if [ "${HAD_BACKUP}" = "1" ]; then
+              if [ "${MIGRATING_LEGACY}" = "1" ]; then
+                rm -f "${TARGET_BIN}"
+                install -o root -g root -m 0755 "${STAGE_DIR}/wait-monitor.backup" "${LEGACY_BIN}"
+              else
+                install -o root -g root -m 0755 "${STAGE_DIR}/wait-monitor.backup" "${TARGET_BIN}"
+              fi
+            else
+              rm -f "${TARGET_BIN}"
+            fi
+            if [ "${MIGRATED_UNIT}" = "1" ] && [ -f "${STAGE_DIR}/wait-monitor.service.backup" ]; then
+              install -o root -g root -m 0644 "${STAGE_DIR}/wait-monitor.service.backup" "${SERVICE_FILE}"
+              systemctl daemon-reload
+            fi
+            systemctl start "${SERVICE_UNIT}" || true
+            exit 1
+          fi
+
+          if [ -f "${LEGACY_BIN}" ] && [ ! -L "${LEGACY_BIN}" ]; then
+            rm -f "${LEGACY_BIN}"
+          fi
+          EOF

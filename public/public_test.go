@@ -5,11 +5,14 @@ import (
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/wait/wait/api"
 	"github.com/wait/wait/config"
 	"github.com/wait/wait/database/dbcore"
 	"github.com/wait/wait/utils/sharetoken"
@@ -66,8 +69,11 @@ func TestStaticTempKeySetsHttpOnlyCookie(t *testing.T) {
 	w := httptest.NewRecorder()
 	router.ServeHTTP(w, req)
 
-	if w.Code != http.StatusOK {
-		t.Fatalf("expected temp key request to serve spa index, got %d", w.Code)
+	if w.Code != http.StatusSeeOther {
+		t.Fatalf("expected temp key request to redirect with 303 See Other, got %d", w.Code)
+	}
+	if loc := w.Header().Get("Location"); loc != "/dashboard" {
+		t.Fatalf("expected temp_key to be stripped from Location, got %q", loc)
 	}
 
 	var tempCookie *http.Cookie
@@ -168,8 +174,8 @@ func TestStaticTempKeyFailuresAreRateLimitedAndAudited(t *testing.T) {
 			t.Fatalf("failure %d status = %d", i+1, w.Code)
 		}
 	}
-	if w := doRequest(validToken); w.Code != http.StatusOK || len(w.Result().Cookies()) == 0 {
-		t.Fatalf("valid exchange did not reset failure budget: status=%d", w.Code)
+	if w := doRequest(validToken); w.Code != http.StatusSeeOther || len(w.Result().Cookies()) == 0 || w.Header().Get("Location") != "/" {
+		t.Fatalf("valid exchange did not redirect cleanly or reset failure budget: status=%d loc=%q", w.Code, w.Header().Get("Location"))
 	}
 	for i := 0; i < 5; i++ {
 		if w := doRequest(wrongToken); w.Code != http.StatusOK {
@@ -392,5 +398,141 @@ func TestReplaceOrInjectTitleAndDescriptionPreserveDollarSequences(t *testing.T)
 	outDesc := replaceOrInjectDescription(base, `Save $1 & $& today`)
 	if !strings.Contains(outDesc, `<meta name="description" content="Save $1 & $& today" />`) {
 		t.Fatalf("description expanded $ sequence: %q", outDesc)
+	}
+}
+
+func TestStaticPrivateSiteSkipsCustomHTMLForUnauthenticatedVisitors(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	if _, err := dbcore.GetDB(); err != nil {
+		t.Fatalf("init db: %v", err)
+	}
+
+	origPrivate, _ := config.GetAs[bool](config.PrivateSiteKey, false)
+	origHead, _ := config.GetAs[string](config.CustomHeadKey, "")
+	origBody, _ := config.GetAs[string](config.CustomBodyKey, "")
+	t.Cleanup(func() {
+		_ = config.SetMany(map[string]any{
+			config.PrivateSiteKey: origPrivate,
+			config.CustomHeadKey:  origHead,
+			config.CustomBodyKey:  origBody,
+		})
+	})
+
+	if err := config.SetMany(map[string]any{
+		config.PrivateSiteKey: true,
+		config.CustomHeadKey:  `<meta name="custom-probe" content="secret-head">`,
+		config.CustomBodyKey:  `<div class="custom-probe">secret-body</div>`,
+	}); err != nil {
+		t.Fatalf("seed config: %v", err)
+	}
+
+	router := gin.New()
+	router.Use(func(c *gin.Context) {
+		if c.GetHeader("X-Test-Admin") == "1" {
+			c.Set("role", api.RoleAdmin)
+		}
+		c.Next()
+	})
+	Static(router.Group("/"), router.NoRoute)
+
+	// Unauthenticated guest: custom_head and custom_body must be omitted.
+	guestW := httptest.NewRecorder()
+	router.ServeHTTP(guestW, httptest.NewRequest(http.MethodGet, "/", nil))
+	if guestW.Code != http.StatusOK {
+		t.Fatalf("guest status = %d", guestW.Code)
+	}
+	if strings.Contains(guestW.Body.String(), "secret-head") || strings.Contains(guestW.Body.String(), "secret-body") {
+		t.Fatalf("unauthenticated visitor received custom HTML under private_site=true")
+	}
+
+	// Authenticated admin: custom_head and custom_body are injected.
+	adminReq := httptest.NewRequest(http.MethodGet, "/", nil)
+	adminReq.Header.Set("X-Test-Admin", "1")
+	adminW := httptest.NewRecorder()
+	router.ServeHTTP(adminW, adminReq)
+	if !strings.Contains(adminW.Body.String(), "secret-head") || !strings.Contains(adminW.Body.String(), "secret-body") {
+		t.Fatalf("admin did not receive custom HTML under private_site=true")
+	}
+}
+
+func TestThemesRouteRestrictsInactiveThemesSandboxesSVGAndBlocksSymlinkEscape(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	if _, err := dbcore.GetDB(); err != nil {
+		t.Fatalf("init db: %v", err)
+	}
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmp := t.TempDir()
+	if err := os.Chdir(tmp); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	origTheme, _ := config.GetAs[string](config.ThemeKey, DefaultTheme)
+	if err := config.Set(config.ThemeKey, DefaultTheme); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = config.Set(config.ThemeKey, origTheme) })
+
+	// Create an installed inactive theme with an SVG preview and an escaping symlink.
+	inactiveDir := filepath.Join(tmp, "data", "theme", "inactive-theme")
+	if err := os.MkdirAll(inactiveDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(inactiveDir, "preview.svg"), []byte("<svg></svg>"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	outsideSecret := filepath.Join(tmp, "secret.txt")
+	if err := os.WriteFile(outsideSecret, []byte("TOP-SECRET"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideSecret, filepath.Join(inactiveDir, "leak.txt")); err != nil {
+		t.Fatal(err)
+	}
+
+	router := gin.New()
+	router.Use(func(c *gin.Context) {
+		if c.GetHeader("X-Test-Admin") == "1" {
+			c.Set("role", api.RoleAdmin)
+		}
+		c.Next()
+	})
+	Static(router.Group("/"), router.NoRoute)
+
+	// Invalid theme ID '.' must be rejected.
+	dotW := httptest.NewRecorder()
+	router.ServeHTTP(dotW, httptest.NewRequest(http.MethodGet, "/themes/./wait-theme.json", nil))
+	if dotW.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for '.' theme ID, got %d", dotW.Code)
+	}
+
+	// Guest cannot access inactive theme assets.
+	guestW := httptest.NewRecorder()
+	router.ServeHTTP(guestW, httptest.NewRequest(http.MethodGet, "/themes/inactive-theme/preview.svg", nil))
+	if guestW.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for guest fetching inactive theme, got %d", guestW.Code)
+	}
+
+	// Admin CAN fetch inactive theme preview, and SVG gets CSP: sandbox.
+	adminReq := httptest.NewRequest(http.MethodGet, "/themes/inactive-theme/preview.svg", nil)
+	adminReq.Header.Set("X-Test-Admin", "1")
+	adminW := httptest.NewRecorder()
+	router.ServeHTTP(adminW, adminReq)
+	if adminW.Code != http.StatusOK {
+		t.Fatalf("expected admin to fetch inactive theme preview, got %d", adminW.Code)
+	}
+	if csp := adminW.Header().Get("Content-Security-Policy"); csp != "sandbox" {
+		t.Fatalf("expected CSP sandbox for SVG on /themes/:id/*path, got %q", csp)
+	}
+
+	// Symlink escaping themeBasePath must be blocked even for admin via os.OpenRoot.
+	leakReq := httptest.NewRequest(http.MethodGet, "/themes/inactive-theme/leak.txt", nil)
+	leakReq.Header.Set("X-Test-Admin", "1")
+	leakW := httptest.NewRecorder()
+	router.ServeHTTP(leakW, leakReq)
+	if leakW.Code != http.StatusNotFound || strings.Contains(leakW.Body.String(), "TOP-SECRET") {
+		t.Fatalf("symlink escaped theme root: status=%d body=%q", leakW.Code, leakW.Body.String())
 	}
 }

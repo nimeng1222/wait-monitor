@@ -91,7 +91,12 @@ func ensureEmptyProvider() {
 	providerMu.Unlock()
 }
 
+const maxNotificationTemplateBytes = 8 * 1024 // 8 KiB
+
 func parseTemplate(messageTemplate string, event models.EventMessage) string {
+	if len(messageTemplate) > maxNotificationTemplateBytes {
+		messageTemplate = messageTemplate[:maxNotificationTemplateBytes]
+	}
 	// Aggregate client names. If Name is empty, fall back to UUID.
 	clientNames := make([]string, 0, len(event.Clients))
 	for _, c := range event.Clients {
@@ -104,18 +109,16 @@ func parseTemplate(messageTemplate string, event models.EventMessage) string {
 	}
 	joinedClients := strings.Join(clientNames, ", ")
 
-	replaceMap := map[string]string{
-		"{{event}}":   event.Event,
-		"{{client}}":  joinedClients,
-		"{{time}}":    event.Time.Format(time.RFC3339),
-		"{{message}}": event.Message,
-		"{{emoji}}":   event.Emoji,
-	}
-	result := messageTemplate
-	for placeholder, value := range replaceMap {
-		result = strings.ReplaceAll(result, placeholder, value)
-	}
-	return result
+	// review-2026-12-10: use single-pass strings.NewReplacer so values containing
+	// placeholder syntax (e.g. "{{client}}" inside Message) cannot be re-expanded.
+	replacer := strings.NewReplacer(
+		"{{event}}", event.Event,
+		"{{client}}", joinedClients,
+		"{{time}}", event.Time.Format(time.RFC3339),
+		"{{message}}", event.Message,
+		"{{emoji}}", event.Emoji,
+	)
+	return replacer.Replace(messageTemplate)
 }
 
 // marshalProviderConfig JSON-encodes a provider configuration pointer.

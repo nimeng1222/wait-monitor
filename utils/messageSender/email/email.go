@@ -2,17 +2,22 @@ package email
 
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"mime"
 	"mime/quotedprintable"
 	"net"
 	"net/mail"
 	"net/smtp"
+	"net/textproto"
+	"os"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/wait/wait/utils/httpguard"
 	"github.com/wait/wait/utils/messageSender/factory"
 )
 
@@ -21,6 +26,44 @@ const (
 	smtpDialTimeout = 15 * time.Second
 	smtpIOTimeout   = 30 * time.Second
 )
+
+// allowPrivateSMTP permits private/loopback SMTP servers only when explicitly
+// opted in via WAIT_ALLOW_PRIVATE_SMTP=true or WAIT_ALLOW_PRIVATE_WEBHOOK=true.
+// review-2026-12-10 M-H4
+func allowPrivateSMTP() bool {
+	return strings.EqualFold(strings.TrimSpace(os.Getenv("WAIT_ALLOW_PRIVATE_SMTP")), "true") ||
+		strings.EqualFold(strings.TrimSpace(os.Getenv("WAIT_ALLOW_PRIVATE_WEBHOOK")), "true")
+}
+
+// scrubSMTPError removes raw SMTP hostnames, IPs, and server banners from
+// returned errors so internal service banners cannot leak into audit logs.
+// review-2026-12-10 M-H4
+func scrubSMTPError(stage string, err error) error {
+	if err == nil {
+		return nil
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "private/internal addresses are not allowed") {
+		return fmt.Errorf("%s: requests to private/internal addresses are not allowed", stage)
+	}
+	var tpErr *textproto.Error
+	if errors.As(err, &tpErr) {
+		return fmt.Errorf("%s: SMTP server returned code %d", stage, tpErr.Code)
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return fmt.Errorf("%s: connection timed out", stage)
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return fmt.Errorf("%s: DNS resolution failed", stage)
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		return fmt.Errorf("%s: network error", stage)
+	}
+	return fmt.Errorf("%s", stage)
+}
 
 type EmailSender struct {
 	Addition
@@ -168,77 +211,90 @@ func (e *EmailSender) SendTextMessage(message, title string) error {
 	}
 
 	addr := net.JoinHostPort(e.Addition.Host, strconv.Itoa(e.Addition.Port))
-	dialer := &net.Dialer{Timeout: smtpDialTimeout}
+	// review-2026-12-10 M-H4: dial SMTP through httpguard.NewDialContext to block
+	// SSRF against private/loopback/metadata endpoints by default.
+	dialContext := httpguard.NewDialContext(allowPrivateSMTP(), smtpDialTimeout)
 	tlsCfg := &tls.Config{ServerName: e.Addition.Host, MinVersion: tls.VersionTLS12}
 
 	sendOverClient := func(c *smtp.Client) error {
 		if err = c.Auth(auth); err != nil {
-			return fmt.Errorf("failed to authenticate: %w", err)
+			return scrubSMTPError("failed to authenticate", err)
 		}
 		if err = c.Mail(senderAddr); err != nil {
-			return fmt.Errorf("failed to set sender: %w", err)
+			return scrubSMTPError("failed to set sender", err)
 		}
 		for _, rcpt := range rcptList {
 			if err = c.Rcpt(rcpt); err != nil {
-				return fmt.Errorf("failed to add recipient %s: %w", rcpt, err)
+				return scrubSMTPError("failed to add recipient", err)
 			}
 		}
 		w, err := c.Data()
 		if err != nil {
-			return fmt.Errorf("failed to get data writer: %w", err)
+			return scrubSMTPError("failed to get data writer", err)
 		}
 		if _, err = w.Write(fullMsg); err != nil {
-			return fmt.Errorf("failed to write message: %w", err)
+			return scrubSMTPError("failed to write message", err)
 		}
 		if err = w.Close(); err != nil {
-			return fmt.Errorf("failed to close data writer: %w", err)
+			return scrubSMTPError("failed to close data writer", err)
 		}
-		return c.Quit()
+		if err = c.Quit(); err != nil {
+			return scrubSMTPError("failed to quit SMTP session", err)
+		}
+		return nil
 	}
 
-	// review-2026-11-30 P2-2: apply explicit dial + I/O deadlines on all SMTP paths
-	// and refuse plaintext SMTP authentication when TLS/STARTTLS is not active.
-	if e.Addition.UseSSL && e.Addition.Port == 465 {
-		// Implicit TLS (SMTPS)
-		conn, err := tls.DialWithDialer(dialer, "tcp", addr, tlsCfg)
-		if err != nil {
-			return fmt.Errorf("failed to establish implicit TLS connection: %w", err)
-		}
-		defer conn.Close()
-		_ = conn.SetDeadline(time.Now().Add(smtpIOTimeout))
+	dialCtx, dialCancel := context.WithTimeout(context.Background(), smtpDialTimeout)
+	defer dialCancel()
 
-		c, err := smtp.NewClient(conn, e.Addition.Host)
+	// review-2026-11-30 P2-2 / review-2026-12-10 M-H4: apply SSRF-safe dial + I/O
+	// deadlines on all SMTP paths and refuse plaintext auth without active TLS.
+	if e.Addition.UseSSL && e.Addition.Port == 465 {
+		// Implicit TLS (SMTPS): dial SSRF-validated TCP connection first, then handshake TLS.
+		rawConn, err := dialContext(dialCtx, "tcp", addr)
 		if err != nil {
-			return fmt.Errorf("failed to create SMTP client over TLS: %w", err)
+			return scrubSMTPError("failed to establish implicit TLS connection", err)
+		}
+		tlsConn := tls.Client(rawConn, tlsCfg)
+		if err := tlsConn.HandshakeContext(dialCtx); err != nil {
+			_ = rawConn.Close()
+			return scrubSMTPError("failed to establish implicit TLS connection", err)
+		}
+		defer tlsConn.Close()
+		_ = tlsConn.SetDeadline(time.Now().Add(smtpIOTimeout))
+
+		c, err := smtp.NewClient(tlsConn, e.Addition.Host)
+		if err != nil {
+			return scrubSMTPError("failed to create SMTP client over TLS", err)
 		}
 		defer c.Close()
 
 		return sendOverClient(c)
 	}
 
-	rawConn, err := dialer.Dial("tcp", addr)
+	rawConn, err := dialContext(dialCtx, "tcp", addr)
 	if err != nil {
-		return fmt.Errorf("failed to dial SMTP server: %w", err)
+		return scrubSMTPError("failed to dial SMTP server", err)
 	}
 	defer rawConn.Close()
 	_ = rawConn.SetDeadline(time.Now().Add(smtpIOTimeout))
 
 	c, err := smtp.NewClient(rawConn, e.Addition.Host)
 	if err != nil {
-		return fmt.Errorf("failed to create SMTP client: %w", err)
+		return scrubSMTPError("failed to create SMTP client", err)
 	}
 	defer c.Close()
 
 	if e.Addition.UseSSL {
 		if err = c.StartTLS(tlsCfg); err != nil {
-			return fmt.Errorf("failed to start TLS: %w", err)
+			return scrubSMTPError("failed to start TLS", err)
 		}
 	} else {
 		if ok, _ := c.Extension("STARTTLS"); !ok {
 			return fmt.Errorf("refusing plaintext SMTP authentication without TLS: server does not support STARTTLS")
 		}
 		if err = c.StartTLS(tlsCfg); err != nil {
-			return fmt.Errorf("failed to upgrade SMTP connection with STARTTLS before authentication: %w", err)
+			return scrubSMTPError("failed to upgrade SMTP connection with STARTTLS before authentication", err)
 		}
 	}
 	if _, tlsActive := c.TLSConnectionState(); !tlsActive {

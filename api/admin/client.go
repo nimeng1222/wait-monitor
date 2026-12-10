@@ -2,9 +2,11 @@ package admin
 
 import (
 	"errors"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 	"github.com/wait/wait/api"
@@ -17,6 +19,7 @@ import (
 	"github.com/wait/wait/utils/connectionregistry"
 	"github.com/wait/wait/utils/notifier"
 	"github.com/wait/wait/ws"
+	"gorm.io/gorm"
 )
 
 var (
@@ -35,7 +38,38 @@ var (
 const (
 	defaultClientListLimit = 200
 	maxClientListLimit     = 200
+	maxClientListPage      = 100000 // review-2026-12-10: cap page to prevent offset overflow
+	maxAdminClientNameLen  = 128
 )
+
+func validateAdminClientName(name string) (string, bool) {
+	trimmed := strings.TrimSpace(name)
+	if utf8.RuneCountInString(trimmed) > maxAdminClientNameLen || hasControlRune(trimmed) {
+		return "", false
+	}
+	return trimmed, true
+}
+
+func isClientValidationError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	for _, prefix := range []string{
+		"invalid client UUID",
+		"no fields to update",
+		"billing_cycle must be",
+		"purchase_date must be",
+		"expired_at must be",
+		"traffic_reset_type must be",
+		"traffic_limit must be",
+	} {
+		if strings.HasPrefix(msg, prefix) {
+			return true
+		}
+	}
+	return false
+}
 
 var editableClientFields = map[string]struct{}{
 	"name":               {},
@@ -104,7 +138,20 @@ func AddClient(c *gin.Context) {
 	var req struct {
 		Name string `json:"name"`
 	}
-	if err := c.ShouldBindJSON(&req); err != nil || req.Name == "" {
+	// review-2026-12-10: allow empty request body (auto-named client), but reject
+	// malformed JSON with 400 and validate name length/control characters.
+	if err := c.ShouldBindJSON(&req); err != nil {
+		if !errors.Is(err, io.EOF) {
+			api.RespondErrorInternal(c, http.StatusBadRequest, "Invalid request body", err)
+			return
+		}
+	}
+	cleanName, ok := validateAdminClientName(req.Name)
+	if !ok {
+		api.RespondError(c, http.StatusBadRequest, "Client name must be at most 128 characters with no control characters")
+		return
+	}
+	if cleanName == "" {
 		uuid, token, err := clients.CreateClient()
 		if err != nil {
 			api.RespondErrorInternal(c, http.StatusInternalServerError, "Request failed", err)
@@ -114,7 +161,7 @@ func AddClient(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"status": "success", "uuid": uuid, "token": token})
 		return
 	}
-	uuid, token, err := clients.CreateClientWithName(req.Name)
+	uuid, token, err := clients.CreateClientWithName(cleanName)
 	if err != nil {
 		api.RespondErrorInternal(c, http.StatusInternalServerError, "Request failed", err)
 		return
@@ -162,9 +209,31 @@ func EditClient(c *gin.Context) {
 		api.RespondError(c, http.StatusBadRequest, "No editable client fields provided")
 		return
 	}
+	if nameVal, hasName := updates["name"]; hasName {
+		nameStr, isStr := nameVal.(string)
+		if !isStr {
+			api.RespondError(c, http.StatusBadRequest, "Client name must be a string")
+			return
+		}
+		cleanName, ok := validateAdminClientName(nameStr)
+		if !ok {
+			api.RespondError(c, http.StatusBadRequest, "Client name must be at most 128 characters with no control characters")
+			return
+		}
+		updates["name"] = cleanName
+	}
 	updates["uuid"] = uuid
 	err := clients.SaveClient(updates)
 	if err != nil {
+		// review-2026-12-10: return 400 on validation errors and 404 on missing client instead of 500.
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			api.RespondError(c, http.StatusNotFound, "Client not found")
+			return
+		}
+		if isClientValidationError(err) {
+			api.RespondError(c, http.StatusBadRequest, err.Error())
+			return
+		}
 		api.RespondErrorInternal(c, http.StatusInternalServerError, "Request failed", err)
 		return
 	}
@@ -293,6 +362,9 @@ func parseClientListPage(value string) int {
 	page, err := strconv.Atoi(value)
 	if err != nil || page <= 0 {
 		return 1
+	}
+	if page > maxClientListPage {
+		return maxClientListPage
 	}
 	return page
 }

@@ -171,8 +171,9 @@ func TestGetNodesGuestSingleUUIDReturnsWhitelistDTO(t *testing.T) {
 	assertJSONRpcNodeWhitelist(t, node, "getNodes(single)")
 }
 
-// TestGetNodesAdminKeepsFullModel 验证 admin 路径行为不变：
-// 仍返回完整 models.Client（含 name/token/ipv4/ipv6/remark/version 与 Hidden 节点）。
+// TestGetNodesAdminKeepsFullModel 验证 admin 路径行为：
+// 返回完整非秘密管理字段（含 name/ipv4/ipv6/remark/version 与 Hidden 节点），
+// 同时因 models.Client.Token 已标注 json:"-"（review-2026-12-10），token 不再被序列化。
 func TestGetNodesAdminKeepsFullModel(t *testing.T) {
 	_ = dbcore.GetDBInstance()
 	publicUUID := "rpc-getnodes-admin-public"
@@ -198,10 +199,13 @@ func TestGetNodesAdminKeepsFullModel(t *testing.T) {
 	if !ok {
 		t.Fatalf("admin lost node %s", publicUUID)
 	}
-	// admin 行为不变：完整字段仍可见。
+	// review-2026-12-10: models.Client.Token is json:"-" and must NEVER serialize in common:getNodes.
+	if tok, exists := adminNode["token"]; exists {
+		t.Fatalf("admin common:getNodes must omit secret token field, got %#v", tok)
+	}
+	// 非秘密管理字段完整保留。
 	fullFieldExpectations := map[string]any{
 		"name":          "hostname-" + publicUUID,
-		"token":         "token-" + publicUUID,
 		"ipv4":          "203.0.113.7",
 		"ipv6":          "2001:db8::7",
 		"remark":        "private-remark-" + publicUUID,

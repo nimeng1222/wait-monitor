@@ -16,11 +16,26 @@ import (
 	"gorm.io/gorm"
 )
 
+// syntheticCheckInput is an explicit admin input DTO so callers cannot inject
+// server-managed runtime fields (LastStatus, LastCheckedAt, ConsecutiveFailures,
+// OpenAIRelayID, etc.). review-2026-12-10 M-M1
 type syntheticCheckInput struct {
-	models.SyntheticCheck
-	Enabled                     *bool `json:"enabled"`
-	NotificationEnabled         *bool `json:"notification_enabled"`
-	RecoveryNotificationEnabled *bool `json:"recovery_notification_enabled"`
+	Name                        string `json:"name"`
+	Type                        string `json:"type"`
+	Target                      string `json:"target"`
+	Method                      string `json:"method"`
+	ExpectedStatus              int    `json:"expected_status"`
+	ExpectedValue               string `json:"expected_value"`
+	DNSRecordType               string `json:"dns_record_type"`
+	TLSWarnDays                 int    `json:"tls_warn_days"`
+	IntervalSeconds             int    `json:"interval_seconds"`
+	TimeoutSeconds              int    `json:"timeout_seconds"`
+	FailureThreshold            int    `json:"failure_threshold"`
+	RecoveryThreshold           int    `json:"recovery_threshold"`
+	CooldownSeconds             int    `json:"cooldown_seconds"`
+	Enabled                     *bool  `json:"enabled"`
+	NotificationEnabled         *bool  `json:"notification_enabled"`
+	RecoveryNotificationEnabled *bool  `json:"recovery_notification_enabled"`
 }
 
 func ListChecks(c *gin.Context) {
@@ -67,21 +82,36 @@ func bindSyntheticCheck(c *gin.Context, notificationEnabledDefault, recoveryNoti
 	if len(enabledDefaults) > 0 {
 		enabledDefault = enabledDefaults[0]
 	}
-	input := syntheticCheckInput{SyntheticCheck: models.SyntheticCheck{Enabled: enabledDefault}}
+	var input syntheticCheckInput
 	if err := c.ShouldBindJSON(&input); err != nil {
 		api.RespondErrorInternal(c, http.StatusBadRequest, "Invalid request body", err)
 		return models.SyntheticCheck{}, false
 	}
-	check := input.SyntheticCheck
+	check := models.SyntheticCheck{
+		Name:                        input.Name,
+		Type:                        input.Type,
+		Target:                      input.Target,
+		Method:                      input.Method,
+		ExpectedStatus:              input.ExpectedStatus,
+		ExpectedValue:               input.ExpectedValue,
+		DNSRecordType:               input.DNSRecordType,
+		TLSWarnDays:                 input.TLSWarnDays,
+		IntervalSeconds:             input.IntervalSeconds,
+		TimeoutSeconds:              input.TimeoutSeconds,
+		FailureThreshold:            input.FailureThreshold,
+		RecoveryThreshold:           input.RecoveryThreshold,
+		CooldownSeconds:             input.CooldownSeconds,
+		Enabled:                     enabledDefault,
+		NotificationEnabled:         notificationEnabledDefault,
+		RecoveryNotificationEnabled: recoveryNotificationEnabledDefault,
+	}
 	// review-2026-09-20 R07: preserve explicit false, default only omitted input.
 	if input.Enabled != nil {
 		check.Enabled = *input.Enabled
 	}
-	check.NotificationEnabled = notificationEnabledDefault
 	if input.NotificationEnabled != nil {
 		check.NotificationEnabled = *input.NotificationEnabled
 	}
-	check.RecoveryNotificationEnabled = recoveryNotificationEnabledDefault
 	if input.RecoveryNotificationEnabled != nil {
 		check.RecoveryNotificationEnabled = *input.RecoveryNotificationEnabled
 	}

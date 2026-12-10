@@ -2,7 +2,6 @@ package api
 
 import (
 	"testing"
-	"time"
 
 	"github.com/wait/wait/common"
 )
@@ -43,33 +42,17 @@ func TestSanitizeClientReportDoesNotMutateOriginal(t *testing.T) {
 	}
 }
 
-func TestGetHiddenClientUUIDMapCachedUsesTTLAndClonesResults(t *testing.T) {
+// review-2026-12-10: getHiddenClientUUIDMapCached delegates directly to the shared
+// database/clients cache (no stale local 30s cache) and returns a safe clone.
+func TestGetHiddenClientUUIDMapCachedClonesAndReflectsUpdatesImmediately(t *testing.T) {
 	originalLoader := hiddenClientMapLoader
-	originalNow := hiddenClientMapNow
-	originalTTL := hiddenClientMapTTL
-	defer func() {
+	t.Cleanup(func() {
 		hiddenClientMapLoader = originalLoader
-		hiddenClientMapNow = originalNow
-		hiddenClientMapTTL = originalTTL
-		hiddenClientMapCacheMu.Lock()
-		hiddenClientMapCache = nil
-		hiddenClientMapCacheExpiresAt = time.Time{}
-		hiddenClientMapCacheMu.Unlock()
-	}()
+	})
 
-	hiddenClientMapCacheMu.Lock()
-	hiddenClientMapCache = nil
-	hiddenClientMapCacheExpiresAt = time.Time{}
-	hiddenClientMapCacheMu.Unlock()
-
-	base := time.Date(2026, 4, 19, 10, 0, 0, 0, time.UTC)
-	current := base
-	loads := 0
-	hiddenClientMapTTL = time.Minute
-	hiddenClientMapNow = func() time.Time { return current }
+	current := map[string]bool{"hidden-client": true}
 	hiddenClientMapLoader = func() (map[string]bool, error) {
-		loads++
-		return map[string]bool{"hidden-client": true}, nil
+		return current, nil
 	}
 
 	first, err := getHiddenClientUUIDMapCached()
@@ -80,24 +63,36 @@ func TestGetHiddenClientUUIDMapCachedUsesTTLAndClonesResults(t *testing.T) {
 
 	second, err := getHiddenClientUUIDMapCached()
 	if err != nil {
-		t.Fatalf("failed to read cached hidden client map: %v", err)
-	}
-	if loads != 1 {
-		t.Fatalf("expected loader to be called once within ttl, got %d", loads)
+		t.Fatalf("failed to read hidden client map: %v", err)
 	}
 	if second["mutated"] {
-		t.Fatalf("expected cached map to be cloned before returning, got %#v", second)
+		t.Fatalf("expected hidden client map to be cloned before returning, got %#v", second)
 	}
 
-	current = base.Add(2 * time.Minute)
+	// Changing the underlying cached set takes effect immediately (no stale 30s local TTL).
+	current = map[string]bool{"hidden-client-2": true}
 	third, err := getHiddenClientUUIDMapCached()
 	if err != nil {
 		t.Fatalf("failed to refresh hidden client map: %v", err)
 	}
-	if !third["hidden-client"] {
-		t.Fatalf("expected refreshed hidden map entry, got %#v", third)
+	if third["hidden-client"] || !third["hidden-client-2"] {
+		t.Fatalf("expected immediate reflection of underlying cache update, got %#v", third)
 	}
-	if loads != 2 {
-		t.Fatalf("expected cache refresh after ttl expiry, got %d loads", loads)
+}
+
+// review-2026-12-10 M-M8: guest WS quota saturation must not starve admin WS slots.
+func TestAdminWSQuotaPoolIsIsolatedFromGuestPool(t *testing.T) {
+	if publicClientsWSQuota == adminClientsWSQuota {
+		t.Fatal("expected admin WS quota pool to be separate from public WS quota pool")
 	}
+	guestLease, ok := publicClientsWSQuota.Acquire("198.51.100.1")
+	if !ok {
+		t.Fatal("expected guest acquire to succeed")
+	}
+	defer guestLease.Release()
+	adminLease, ok := adminClientsWSQuota.Acquire("198.51.100.1")
+	if !ok {
+		t.Fatal("expected admin acquire to succeed independently")
+	}
+	adminLease.Release()
 }

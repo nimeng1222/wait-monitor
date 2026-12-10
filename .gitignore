@@ -30,8 +30,12 @@ wait.db
 go.work
 go.work.sum
 
-# env file
+# env & secret material
 .env
+.env.*
+*.pem
+*.key
+.release-secrets/
 
 # build
 komari

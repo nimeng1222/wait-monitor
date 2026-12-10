@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"testing"
@@ -533,5 +534,104 @@ func TestDeliverNotificationConfirmsOnlyOnDeliveredStatus(t *testing.T) {
 	}
 	if confirmed.DedupeKey != notification.DedupeKey || confirmed.Message != notification.Message {
 		t.Fatalf("confirmed notification = %#v, want identity %#v", confirmed, notification)
+	}
+}
+
+// review-2026-12-10 M-M1: DNS target validation rejects IP literals, single-label
+// names, and private/internal suffixes; probeDNS returns generic errors and never
+// echoes raw resolved records on expected-value mismatch.
+func TestDNSValidationAndProbeHardening(t *testing.T) {
+	invalidTargets := []string{
+		"127.0.0.1",
+		"::1",
+		"localhost",
+		"printer.local",
+		"db.internal",
+		"nas.lan",
+		"router.home.arpa",
+		"api.localhost",
+		"singlelabel",
+		"bad host.example.com",
+		"bad\n.example.com",
+	}
+	for _, target := range invalidTargets {
+		check := models.SyntheticCheck{
+			Name:              "dns-bad",
+			Type:              "dns",
+			Target:            target,
+			IntervalSeconds:   60,
+			TimeoutSeconds:    10,
+			FailureThreshold:  1,
+			RecoveryThreshold: 1,
+		}
+		if err := NormalizeAndValidate(&check); err == nil {
+			t.Fatalf("expected DNS target %q to be rejected", target)
+		}
+	}
+
+	valid := models.SyntheticCheck{
+		Name:              "dns-ok",
+		Type:              "dns",
+		Target:            "Example.COM.",
+		DNSRecordType:     "A",
+		IntervalSeconds:   60,
+		TimeoutSeconds:    10,
+		FailureThreshold:  1,
+		RecoveryThreshold: 1,
+	}
+	if err := NormalizeAndValidate(&valid); err != nil {
+		t.Fatalf("expected valid public FQDN, got %v", err)
+	}
+
+	origIP := dnsLookupIPFn
+	origCNAME := dnsLookupCNAMEFn
+	origMX := dnsLookupMXFn
+	t.Cleanup(func() {
+		dnsLookupIPFn = origIP
+		dnsLookupCNAMEFn = origCNAME
+		dnsLookupMXFn = origMX
+	})
+
+	// Private A record must return generic error (not leaking the private IP).
+	dnsLookupIPFn = func(ctx context.Context, host string) ([]net.IP, error) {
+		return []net.IP{net.ParseIP("10.0.0.5")}, nil
+	}
+	err := probeDNS(context.Background(), models.SyntheticCheck{Target: "svc.example.com", DNSRecordType: "A"})
+	if err == nil || strings.Contains(err.Error(), "10.0.0.5") {
+		t.Fatalf("expected generic error without private IP leak, got %v", err)
+	}
+
+	// Expected-value mismatch must NOT echo raw resolved records.
+	dnsLookupIPFn = func(ctx context.Context, host string) ([]net.IP, error) {
+		return []net.IP{net.ParseIP("93.184.216.34")}, nil
+	}
+	err = probeDNS(context.Background(), models.SyntheticCheck{
+		Target:        "svc.example.com",
+		DNSRecordType: "A",
+		ExpectedValue: "1.1.1.1",
+	})
+	if err == nil || strings.Contains(err.Error(), "93.184.216.34") {
+		t.Fatalf("expected mismatch error without echoing resolved record, got %v", err)
+	}
+
+	// CNAME pointing to private suffix must be rejected generically.
+	dnsLookupCNAMEFn = func(ctx context.Context, host string) (string, error) {
+		return "secret-host.internal.", nil
+	}
+	err = probeDNS(context.Background(), models.SyntheticCheck{Target: "alias.example.com", DNSRecordType: "CNAME"})
+	if err == nil || strings.Contains(err.Error(), "secret-host.internal") {
+		t.Fatalf("expected CNAME to internal suffix to fail generically, got %v", err)
+	}
+
+	// MX pointing to host resolving to private IP must be rejected generically.
+	dnsLookupMXFn = func(ctx context.Context, host string) ([]*net.MX, error) {
+		return []*net.MX{{Host: "mail.example.com.", Pref: 10}}, nil
+	}
+	dnsLookupIPFn = func(ctx context.Context, host string) ([]net.IP, error) {
+		return []net.IP{net.ParseIP("192.168.1.20")}, nil
+	}
+	err = probeDNS(context.Background(), models.SyntheticCheck{Target: "example.com", DNSRecordType: "MX"})
+	if err == nil || strings.Contains(err.Error(), "192.168.1.20") {
+		t.Fatalf("expected MX resolving to private IP to fail generically, got %v", err)
 	}
 }

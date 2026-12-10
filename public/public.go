@@ -3,6 +3,7 @@ package public
 import (
 	"embed"
 	"html"
+	"io"
 	"io/fs"
 	"log"
 	"mime"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/wait/wait/api"
 	"github.com/wait/wait/config"
 	"github.com/wait/wait/database/auditlog"
 	"github.com/wait/wait/utils"
@@ -38,8 +40,9 @@ const (
 	DefaultTheme = "default"
 
 	// 主题内部结构定义
-	DistDir   = "dist"       // 静态资源存放目录
-	IndexFile = "index.html" // 相对于 DistDir
+	DistDir           = "dist"       // 静态资源存放目录
+	IndexFile         = "index.html" // 相对于 DistDir
+	maxIndexHTMLBytes = 2 << 20
 )
 
 const retirementServiceWorker = `self.addEventListener("install", () => self.skipWaiting());
@@ -56,6 +59,7 @@ self.addEventListener("activate", (event) => {
 var (
 	titleTagPattern         = regexp.MustCompile(`(?is)<title>.*?</title>`)
 	metaDescriptionPattern  = regexp.MustCompile(`(?is)<meta\b[^>]*\bname=["']description["'][^>]*>`)
+	validThemeIDPattern     = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 	tempShareAttemptLimiter = ratelimit.New(
 		ratelimit.WithMaxBurst(5),
 		ratelimit.WithWindow(time.Minute),
@@ -63,10 +67,47 @@ var (
 	auditTempShareExchange = auditlog.Log
 )
 
+func isValidThemeID(themeID string) bool {
+	return validThemeIDPattern.MatchString(themeID)
+}
+
+func isSandboxThemeAssetExt(ext string) bool {
+	switch strings.ToLower(ext) {
+	case ".html", ".htm", ".svg":
+		return true
+	default:
+		return false
+	}
+}
+
+func cleanThemeRelativePath(relativePath string) (string, bool) {
+	if strings.ContainsRune(relativePath, '\x00') || strings.ContainsRune(relativePath, '\\') {
+		return "", false
+	}
+	clean := strings.TrimPrefix(path.Clean("/"+relativePath), "/")
+	if clean == "" || clean == "." || clean == ".." || strings.HasPrefix(clean, "../") {
+		return "", false
+	}
+	return clean, true
+}
+
+func buildTempKeyCleanRedirect(c *gin.Context) string {
+	// Collapse leading slashes to prevent open-redirect via //evil.example.
+	redirectPath := "/" + strings.TrimLeft(c.Request.URL.Path, "/")
+	q := c.Request.URL.Query()
+	q.Del("temp_key")
+	if encoded := q.Encode(); encoded != "" {
+		redirectPath += "?" + encoded
+	}
+	return redirectPath
+}
+
 // exchangeTempShareToken converts a valid URL credential to an HttpOnly
-// cookie. The limiter budget is cleared only after a successful exchange, so
+// cookie and redirects with 303 See Other to strip ?temp_key= from the URL
+// (eliminating same-origin Referer and browser-history leakage).
+// The limiter budget is cleared only after a successful exchange, so
 // it tracks consecutive failures without penalizing ordinary page loads.
-// review-2026-08-16 P3-16
+// review-2026-08-16 P3-16 / review-2026-12-10 W-M3
 func exchangeTempShareToken(c *gin.Context) bool {
 	tempKey := c.Query("temp_key")
 	if tempKey == "" {
@@ -101,7 +142,8 @@ func exchangeTempShareToken(c *gin.Context) bool {
 	utils.SetCookieSameSite(c, "temp_key", tempKey, expireSeconds, "/", "", true, http.SameSiteLaxMode)
 	tempShareAttemptLimiter.Reset(clientIP)
 	auditTempShareExchange(clientIP, "", "accepted temporary share token", "auth")
-	return true
+	c.Redirect(http.StatusSeeOther, buildTempKeyCleanRedirect(c))
+	return false
 }
 
 func replaceOrInjectTitle(htmlStr string, escapedTitle string) string {
@@ -171,59 +213,143 @@ func Static(r *gin.RouterGroup, noRoute func(handlers ...gin.HandlerFunc)) {
 	}
 
 	getConfig := func() map[string]any {
-		cfg, _ := config.GetMany(map[string]any{
+		cfg, err := config.GetMany(map[string]any{
 			config.DescriptionKey: "A simple server monitor tool.",
 			config.CustomHeadKey:  "",
 			config.CustomBodyKey:  "",
 			config.SitenameKey:    "wait",
 			config.ThemeKey:       DefaultTheme,
+			config.PrivateSiteKey: false,
 		})
+		if err != nil || cfg == nil {
+			// Fail closed on private_site if config read fails.
+			return map[string]any{
+				config.DescriptionKey: "A simple server monitor tool.",
+				config.CustomHeadKey:  "",
+				config.CustomBodyKey:  "",
+				config.SitenameKey:    "wait",
+				config.ThemeKey:       DefaultTheme,
+				config.PrivateSiteKey: true,
+			}
+		}
 		return cfg
 	}
 
-	// 核心逻辑：获取文件内容
-	// filePath: 相对于主题根目录的路径 (例如 "theme.json" 或 "dist/assets/a.js")
-	// 返回: content, contentType, exists
-	getFileContent := func(themeID string, relativePath string) ([]byte, string, bool) {
-		cleanPath := strings.TrimPrefix(relativePath, "/")
-
-		cleanPath = filepath.Clean(cleanPath)
+	// readThemeBytes reads a bounded file from a custom theme via os.OpenRoot,
+	// falling back to embedded defaultThemeFS. review-2026-12-10
+	readThemeBytes := func(themeID string, relativePath string, maxBytes int64) ([]byte, bool) {
+		if !isValidThemeID(themeID) {
+			return nil, false
+		}
+		cleanRel, ok := cleanThemeRelativePath(relativePath)
+		if !ok {
+			return nil, false
+		}
 
 		if themeID != DefaultTheme {
-			if strings.Contains(themeID, "..") || strings.Contains(themeID, "/") || strings.Contains(themeID, "\\") {
-				return nil, "", false
-			}
-
 			themeBasePath := filepath.Join(DataDir, ThemesDir, themeID)
-
-			if !isSafePath(themeBasePath, cleanPath) {
-				return nil, "", false
-			}
-
-			localPath := filepath.Join(themeBasePath, cleanPath)
-			// 检查文件是否存在且不是目录
-			if info, err := os.Stat(localPath); err == nil && !info.IsDir() {
-				content, err := os.ReadFile(localPath)
-				if err == nil {
-					return content, mime.TypeByExtension(filepath.Ext(localPath)), true
+			if root, err := os.OpenRoot(themeBasePath); err == nil {
+				var localBytes []byte
+				var localOK bool
+				func() {
+					defer root.Close()
+					f, openErr := root.Open(cleanRel)
+					if openErr != nil {
+						return
+					}
+					defer f.Close()
+					info, statErr := f.Stat()
+					if statErr != nil || !info.Mode().IsRegular() || info.Size() > maxBytes {
+						return
+					}
+					data, readErr := io.ReadAll(io.LimitReader(f, maxBytes+1))
+					if readErr == nil && int64(len(data)) <= maxBytes {
+						localBytes = data
+						localOK = true
+					}
+				}()
+				if localOK {
+					return localBytes, true
 				}
 			}
-			// 本地文件不存在，或读取失败 -> 继续向下回退
 		}
 
-		// 2. 尝试从嵌入式 defaultTheme/{cleanPath} 读取
-		// fs.ReadFile 处理 embed 路径时使用 "/"
-		embedPath := filepath.ToSlash(cleanPath)
+		if content, err := fs.ReadFile(defaultThemeFS, cleanRel); err == nil && int64(len(content)) <= maxBytes {
+			return content, true
+		}
+		return nil, false
+	}
 
-		if strings.Contains(embedPath, "..") {
-			return nil, "", false
+	// serveThemeAsset streams a theme asset via http.ServeContent using os.OpenRoot
+	// (preventing symlink escapes and avoiding full-file RAM buffering).
+	// When sandboxMarkup is true, .html/.htm/.svg responses receive CSP: sandbox.
+	// review-2026-12-10
+	serveThemeAsset := func(c *gin.Context, themeID string, relativePath string, allowDefaultFallback bool, sandboxMarkup bool) bool {
+		if !isValidThemeID(themeID) {
+			return false
+		}
+		cleanRel, ok := cleanThemeRelativePath(relativePath)
+		if !ok {
+			return false
 		}
 
-		if content, err := fs.ReadFile(defaultThemeFS, embedPath); err == nil {
-			return content, mime.TypeByExtension(filepath.Ext(embedPath)), true
+		applyHeaders := func(ext string) {
+			if mt := mime.TypeByExtension(ext); mt != "" {
+				c.Header("Content-Type", mt)
+			}
+			if sandboxMarkup && isSandboxThemeAssetExt(ext) {
+				c.Header("Content-Security-Policy", "sandbox")
+			}
 		}
 
-		return nil, "", false
+		if themeID != DefaultTheme {
+			themeBasePath := filepath.Join(DataDir, ThemesDir, themeID)
+			if root, err := os.OpenRoot(themeBasePath); err == nil {
+				served := false
+				func() {
+					defer root.Close()
+					f, openErr := root.Open(cleanRel)
+					if openErr != nil {
+						return
+					}
+					defer f.Close()
+					info, statErr := f.Stat()
+					if statErr != nil || !info.Mode().IsRegular() {
+						return
+					}
+					applyHeaders(path.Ext(cleanRel))
+					http.ServeContent(c.Writer, c.Request, info.Name(), info.ModTime(), f)
+					served = true
+				}()
+				if served {
+					return true
+				}
+			}
+			if !allowDefaultFallback {
+				return false
+			}
+		}
+
+		f, err := defaultThemeFS.Open(cleanRel)
+		if err != nil {
+			return false
+		}
+		defer f.Close()
+		info, err := f.Stat()
+		if err != nil || info.IsDir() {
+			return false
+		}
+		applyHeaders(path.Ext(cleanRel))
+		if rs, ok := f.(io.ReadSeeker); ok {
+			http.ServeContent(c.Writer, c.Request, info.Name(), info.ModTime(), rs)
+			return true
+		}
+		content, err := io.ReadAll(io.LimitReader(f, 32<<20))
+		if err != nil {
+			return false
+		}
+		c.Data(http.StatusOK, mime.TypeByExtension(path.Ext(cleanRel)), content)
+		return true
 	}
 
 	// 核心逻辑：渲染 Index.html
@@ -231,7 +357,10 @@ func Static(r *gin.RouterGroup, noRoute func(handlers ...gin.HandlerFunc)) {
 		reqPath := c.Request.URL.Path
 		cfg := getConfig()
 
-		currentTheme := cfg[config.ThemeKey].(string)
+		currentTheme, _ := cfg[config.ThemeKey].(string)
+		if !isValidThemeID(currentTheme) {
+			currentTheme = DefaultTheme
+		}
 		shouldReplace := true
 
 		// 特殊页面：强制使用 default 主题，且不进行内容替换
@@ -242,10 +371,10 @@ func Static(r *gin.RouterGroup, noRoute func(handlers ...gin.HandlerFunc)) {
 
 		// 获取 dist/index.html (相对于主题根目录)
 		targetFile := path.Join(DistDir, IndexFile)
-		content, _, exists := getFileContent(currentTheme, targetFile)
+		content, exists := readThemeBytes(currentTheme, targetFile, maxIndexHTMLBytes)
 
 		if !exists {
-			c.String(http.StatusNotFound, "Index file missing (checked %s/dist/index.html and default).", currentTheme)
+			c.String(http.StatusNotFound, "Index file missing.")
 			return
 		}
 
@@ -257,16 +386,28 @@ func Static(r *gin.RouterGroup, noRoute func(handlers ...gin.HandlerFunc)) {
 
 		// 执行 HTML 内容替换
 		htmlStr := string(content)
-		escapedSitename := html.EscapeString(cfg[config.SitenameKey].(string))
-		escapedDescription := html.EscapeString(cfg[config.DescriptionKey].(string))
+		sitename, _ := cfg[config.SitenameKey].(string)
+		description, _ := cfg[config.DescriptionKey].(string)
+		escapedSitename := html.EscapeString(sitename)
+		escapedDescription := html.EscapeString(description)
+
 		customHead, _ := cfg[config.CustomHeadKey].(string)
-		if config.ValidateCustomHTML(customHead) != nil {
-			customHead = ""
-		}
 		customBody, _ := cfg[config.CustomBodyKey].(string)
-		if config.ValidateCustomHTML(customBody) != nil {
+		// review-2026-12-10 M-H5: when private_site=true, skip custom_head/custom_body
+		// injection for unauthenticated visitors without a valid admin session or temp_key.
+		privateSite, _ := cfg[config.PrivateSiteKey].(bool)
+		if privateSite && api.GetRole(c) != api.RoleAdmin && !api.ValidateTempKeyCookie(c) {
+			customHead = ""
 			customBody = ""
+		} else {
+			if config.ValidateCustomHTML(customHead) != nil {
+				customHead = ""
+			}
+			if config.ValidateCustomHTML(customBody) != nil {
+				customBody = ""
+			}
 		}
+
 		htmlStr = replaceOrInjectTitle(htmlStr, escapedSitename)
 		htmlStr = replaceOrInjectDescription(htmlStr, escapedDescription)
 		replacer := strings.NewReplacer(
@@ -289,20 +430,32 @@ func Static(r *gin.RouterGroup, noRoute func(handlers ...gin.HandlerFunc)) {
 
 	// 1. Favicon 优先策略
 	r.GET("/favicon.ico", func(c *gin.Context) {
-		// 优先：./data/favicon.ico
-		localFavicon := filepath.Join(DataDir, FaviconFile)
-		if _, err := os.Stat(localFavicon); err == nil {
-			c.File(localFavicon)
-			return
+		// 优先：./data/favicon.ico（通过 os.OpenRoot 防符号链接越界）
+		if root, err := os.OpenRoot(DataDir); err == nil {
+			served := false
+			func() {
+				defer root.Close()
+				f, openErr := root.Open(FaviconFile)
+				if openErr != nil {
+					return
+				}
+				defer f.Close()
+				info, statErr := f.Stat()
+				if statErr != nil || !info.Mode().IsRegular() {
+					return
+				}
+				http.ServeContent(c.Writer, c.Request, info.Name(), info.ModTime(), f)
+				served = true
+			}()
+			if served {
+				return
+			}
 		}
 
-		// 其次：当前主题的 dist/favicon.ico 或 theme_root/favicon.ico ?
-		// 通常构建后的资源在 dist 中，这里假设优先找 dist 内的，如果你的 favicon 在根目录，去掉 DistDir 拼接即可
 		cfg := getConfig()
+		currentTheme, _ := cfg[config.ThemeKey].(string)
 		themeFaviconPath := path.Join(DistDir, FaviconFile)
-		content, mimeType, exists := getFileContent(cfg[config.ThemeKey].(string), themeFaviconPath)
-		if exists {
-			c.Data(http.StatusOK, mimeType, content)
+		if serveThemeAsset(c, currentTheme, themeFaviconPath, true, false) {
 			return
 		}
 
@@ -310,15 +463,28 @@ func Static(r *gin.RouterGroup, noRoute func(handlers ...gin.HandlerFunc)) {
 	})
 
 	// 2. 静态资源路由 /themes/:id/*path
-	// 允许访问 /themes/MyTheme/theme.json 和 /themes/MyTheme/dist/assets/a.js
+	// 允许访问激活主题资源；未激活主题仅限已认证管理员读取（如主题管理页预览图）。
+	// .html/.htm/.svg 一律附带 Content-Security-Policy: sandbox（review-2026-12-10）。
 	r.GET("/themes/:id/*path", func(c *gin.Context) {
 		themeID := c.Param("id")
-		// c.Param("path") 包含了开头的 /，getFileContent 会处理
+		if !isValidThemeID(themeID) {
+			c.Status(http.StatusNotFound)
+			return
+		}
 		filePath := c.Param("path")
+		cfg := getConfig()
+		currentTheme, _ := cfg[config.ThemeKey].(string)
+		if !isValidThemeID(currentTheme) {
+			currentTheme = DefaultTheme
+		}
+		isAdmin := api.GetRole(c) == api.RoleAdmin
+		if themeID != currentTheme && !isAdmin {
+			c.Status(http.StatusNotFound)
+			return
+		}
 
-		content, mimeType, exists := getFileContent(themeID, filePath)
-		if exists {
-			c.Data(http.StatusOK, mimeType, content)
+		allowFallback := themeID == DefaultTheme
+		if serveThemeAsset(c, themeID, filePath, allowFallback, true) {
 			return
 		}
 		c.Status(http.StatusNotFound)
@@ -335,14 +501,14 @@ func Static(r *gin.RouterGroup, noRoute func(handlers ...gin.HandlerFunc)) {
 		}
 		reqPath := c.Request.URL.Path
 		cfg := getConfig()
-		currentTheme := cfg[config.ThemeKey].(string)
+		currentTheme, _ := cfg[config.ThemeKey].(string)
+		if !isValidThemeID(currentTheme) {
+			currentTheme = DefaultTheme
+		}
 
-		// SPA 静态资源回退
+		// SPA 静态资源回退（流式传输，避免整文件读入内存）
 		distPath := path.Join(DistDir, reqPath)
-
-		content, mimeType, exists := getFileContent(currentTheme, distPath)
-		if exists {
-			c.Data(http.StatusOK, mimeType, content)
+		if serveThemeAsset(c, currentTheme, distPath, true, false) {
 			return
 		}
 

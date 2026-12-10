@@ -7,6 +7,7 @@ import (
 
 	"github.com/wait/wait/database/accounts"
 	"github.com/wait/wait/database/auditlog"
+	"github.com/wait/wait/database/clients"
 	"github.com/wait/wait/database/dbcore"
 	"github.com/wait/wait/database/models"
 	logutil "github.com/wait/wait/utils/log"
@@ -22,6 +23,13 @@ func InitDatabase() error {
 	}
 	if err := db.Model(&models.User{}).Count(&count).Error; err != nil {
 		return fmt.Errorf("failed to count existing users: %w", err)
+	}
+	// review-2026-12-10: migrate legacy plaintext 2FA secrets and client tokens at startup.
+	if err := accounts.MigrateLegacy2FASecrets(); err != nil {
+		return fmt.Errorf("failed to migrate legacy 2FA secrets: %w", err)
+	}
+	if err := clients.MigrateLegacyClientTokens(); err != nil {
+		return fmt.Errorf("failed to migrate legacy client tokens: %w", err)
 	}
 	if count == 0 {
 		user, passwd, err := accounts.CreateDefaultAdminAccount()

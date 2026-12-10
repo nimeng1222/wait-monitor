@@ -13,6 +13,21 @@ import (
 	"github.com/wait/wait/database/models"
 )
 
+// isValidThemeIdent matches the admin theme identifier allowlist ([A-Za-z0-9_-]+).
+// review-2026-12-10
+func isValidThemeIdent(theme string) bool {
+	if theme == "" {
+		return false
+	}
+	for _, r := range theme {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') ||
+			(r >= '0' && r <= '9') || r == '_' || r == '-') {
+			return false
+		}
+	}
+	return true
+}
+
 func GetPublicInfo() (map[string]interface{}, error) {
 	cstPtr, err := config.GetManyAs[config.Legacy]()
 	if err != nil {
@@ -62,6 +77,18 @@ func GetPublicInfo() (map[string]interface{}, error) {
 		}
 	}
 
+	// review-2026-12-10: validate theme identifier before touching filesystem paths
+	// and drop unsafe custom_head/custom_body HTML in public info responses.
+	if cst.Theme != "default" && !isValidThemeIdent(cst.Theme) {
+		cst.Theme = "default"
+	}
+	if config.ValidateCustomHTML(cst.CustomHead) != nil {
+		cst.CustomHead = ""
+	}
+	if config.ValidateCustomHTML(cst.CustomBody) != nil {
+		cst.CustomBody = ""
+	}
+
 	db := dbcore.GetDBInstance()
 	tc := models.ThemeConfiguration{}
 	err = db.Model(&models.ThemeConfiguration{}).Where("short = ?", cst.Theme).First(&tc).Error
@@ -75,49 +102,52 @@ func GetPublicInfo() (map[string]interface{}, error) {
 	}
 	// Try to load theme declaration file and merge defaults for managed configuration
 	// Theme declarations live in ./data/theme/<short>/wait-theme.json
-	if cst.Theme != "" && cst.Theme != "default" {
-		themeConfigPath := filepath.Join("./data/theme", cst.Theme, "wait-theme.json")
-		if _, err := os.Stat(themeConfigPath); err == nil {
-			b, err := os.ReadFile(themeConfigPath)
-			if err == nil {
-				var themeDecl struct {
-					Configuration struct {
-						Type string                                 `json:"type"`
-						Data []models.ManagedThemeConfigurationItem `json:"data"`
-					} `json:"configuration"`
-				}
-				if err := json.Unmarshal(b, &themeDecl); err == nil {
-					if themeDecl.Configuration.Type == "managed" {
-						for _, item := range themeDecl.Configuration.Data {
-							if item.Key == "" {
-								continue
-							}
-							// missing
-							if _, exists := tc_data[item.Key]; !exists {
-								var def any = item.Default
-								// select
-								if item.Type == "select" {
-									if def == nil || def == "" {
-										if item.Options != "" {
-											opts := strings.Split(item.Options, ",")
-											if len(opts) > 0 {
-												def = strings.TrimSpace(opts[0])
+	if cst.Theme != "" && cst.Theme != "default" && isValidThemeIdent(cst.Theme) {
+		themeRoot, rootErr := filepath.Abs("./data/theme")
+		themeConfigPath, pathErr := filepath.Abs(filepath.Join("./data/theme", cst.Theme, "wait-theme.json"))
+		if rootErr == nil && pathErr == nil && strings.HasPrefix(themeConfigPath, themeRoot+string(filepath.Separator)) {
+			if _, err := os.Stat(themeConfigPath); err == nil {
+				b, err := os.ReadFile(themeConfigPath)
+				if err == nil {
+					var themeDecl struct {
+						Configuration struct {
+							Type string                                 `json:"type"`
+							Data []models.ManagedThemeConfigurationItem `json:"data"`
+						} `json:"configuration"`
+					}
+					if err := json.Unmarshal(b, &themeDecl); err == nil {
+						if themeDecl.Configuration.Type == "managed" {
+							for _, item := range themeDecl.Configuration.Data {
+								if item.Key == "" {
+									continue
+								}
+								// missing
+								if _, exists := tc_data[item.Key]; !exists {
+									var def any = item.Default
+									// select
+									if item.Type == "select" {
+										if def == nil || def == "" {
+											if item.Options != "" {
+												opts := strings.Split(item.Options, ",")
+												if len(opts) > 0 {
+													def = strings.TrimSpace(opts[0])
+												}
 											}
 										}
 									}
-								}
-								// number->0, string->"", switch->false
-								if def == nil {
-									switch item.Type {
-									case "number":
-										def = 0
-									case "switch":
-										def = false
-									default:
-										def = ""
+									// number->0, string->"", switch->false
+									if def == nil {
+										switch item.Type {
+										case "number":
+											def = 0
+										case "switch":
+											def = false
+										default:
+											def = ""
+										}
 									}
+									tc_data[item.Key] = def
 								}
-								tc_data[item.Key] = def
 							}
 						}
 					}

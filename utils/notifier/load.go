@@ -4,8 +4,9 @@ import (
 	"context"
 	"fmt"
 	"log"
-	"reflect"
+	"math"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -14,9 +15,33 @@ import (
 	"github.com/wait/wait/database/models"
 	messageevent "github.com/wait/wait/database/models/messageEvent"
 	dmonitoring "github.com/wait/wait/database/monitoring"
-	"github.com/wait/wait/database/records"
 	"github.com/wait/wait/utils/messageSender"
 )
+
+// allowedLoadMetrics enumerates the only metric names permitted for load rules.
+// review-2026-12-10: replaces arbitrary reflect.FieldByName fallback.
+var allowedLoadMetrics = map[string]struct{}{
+	"cpu":             {},
+	"ram":             {},
+	"load":            {},
+	"disk":            {},
+	"net_in":          {},
+	"net_out":         {},
+	"swap":            {},
+	"temp":            {},
+	"process":         {},
+	"connections":     {},
+	"connections_udp": {},
+}
+
+// IsAllowedLoadMetric reports whether metric is in the explicit load alert allowlist.
+// review-2026-12-10
+func IsAllowedLoadMetric(metric string) bool {
+	_, ok := allowedLoadMetrics[strings.ToLower(strings.TrimSpace(metric))]
+	return ok
+}
+
+const maxConcurrentLoadExecutions = 16
 
 // LoadNotificationService 管理定时器和任务
 type LoadNotificationService struct {
@@ -33,9 +58,12 @@ var LoadNotificationManager = &LoadNotificationService{
 }
 
 var (
-	loadGetClientsByUUIDs  = clients.GetClientsByUUIDs
-	loadGetRecordsFn       = getRecordsForClient
-	loadRecordIncidentFn   = dmonitoring.RecordExternalIncident
+	loadGetClientsByUUIDs = clients.GetClientsByUUIDs
+	// loadGetRecordsFn is a per-client test seam (nil in production -> uses batched query).
+	loadGetRecordsFn      func(clientUUID string, start, end time.Time) ([]models.Record, error)
+	loadGetRecordsBatchFn = getRecordsForClientsBatch
+	loadRecordIncidentFn  = dmonitoring.RecordExternalIncident
+	loadExecSlots         = make(chan struct{}, maxConcurrentLoadExecutions)
 )
 
 // SetBaseContext binds load scheduler reloads to the server shutdown context.
@@ -117,7 +145,15 @@ func (m *LoadNotificationService) Reload(loadNotifications []models.LoadNotifica
 					return
 				case <-ticker.C:
 					for _, task := range tasks {
-						go executeLoadNotificationTask(task)
+						select {
+						case loadExecSlots <- struct{}{}:
+							go func(t models.LoadNotification) {
+								defer func() { <-loadExecSlots }()
+								executeLoadNotificationTask(t)
+							}(task)
+						default:
+							log.Printf("[notifier] load execution concurrency limit reached; skipping task %d", task.Id)
+						}
 					}
 				}
 			}
@@ -144,21 +180,34 @@ func executeLoadNotificationTask(task models.LoadNotification) {
 	clientInfo := loadClientInfoMap(task.Clients)
 	overloadClients := make([]string, 0)
 	erroredClients := make(map[string]struct{})
-	for _, clientUUID := range task.Clients {
-		// 获取客户端在时间窗口内的记录
-		records, err := loadGetRecordsFn(clientUUID, windowStart, now)
+
+	// review-2026-12-10: batch records query per load rule using client IN ? on read pool.
+	// When unit tests override loadGetRecordsFn, honor the per-client seam cleanly.
+	if perClientFn := loadGetRecordsFn; perClientFn != nil {
+		for _, clientUUID := range task.Clients {
+			recs, err := perClientFn(clientUUID, windowStart, now)
+			if err != nil {
+				erroredClients[clientUUID] = struct{}{}
+				continue
+			}
+			if checkMetricThreshold(recs, task, clientInfo[clientUUID]) {
+				overloadClients = append(overloadClients, clientUUID)
+			}
+		}
+	} else {
+		recordsByClient, err := loadGetRecordsBatchFn(task.Clients, windowStart, now)
 		if err != nil {
-			// review-2026-11-30: track errored UUIDs so a transient record-read
-			// failure does not falsely resolve an active overload incident.
-			erroredClients[clientUUID] = struct{}{}
-			continue
+			log.Printf("Failed to batch-load records for load task %d: %v", task.Id, err)
+			for _, clientUUID := range task.Clients {
+				erroredClients[clientUUID] = struct{}{}
+			}
+		} else {
+			for _, clientUUID := range task.Clients {
+				if checkMetricThreshold(recordsByClient[clientUUID], task, clientInfo[clientUUID]) {
+					overloadClients = append(overloadClients, clientUUID)
+				}
+			}
 		}
-
-		// 检查指标是否达到阈值
-		if checkMetricThreshold(records, task, clientInfo[clientUUID]) {
-			overloadClients = append(overloadClients, clientUUID)
-		}
-
 	}
 	sendLoadNotification(overloadClients, erroredClients, task, clientInfo, !shouldSkipNotification(task))
 }
@@ -176,14 +225,81 @@ func shouldSkipNotification(task models.LoadNotification) bool {
 	return timeSinceLastNotified < cooldownPeriod
 }
 
-// getRecordsForClient 获取指定客户端在时间窗口内的记录
-func getRecordsForClient(clientUUID string, start, end time.Time) ([]models.Record, error) {
-	return records.GetRecordsByClientAndTime(clientUUID, start, end)
+// getRecordsForClientsBatch fetches records for all clients in a load rule
+// with O(1) batched `client IN ?` queries on the read-only SQLite pool.
+// review-2026-12-10
+func getRecordsForClientsBatch(clientUUIDs []string, start, end time.Time) (map[string][]models.Record, error) {
+	result := make(map[string][]models.Record, len(clientUUIDs))
+	if len(clientUUIDs) == 0 {
+		return result, nil
+	}
+	seen := make(map[string]struct{}, len(clientUUIDs))
+	unique := make([]string, 0, len(clientUUIDs))
+	for _, id := range clientUUIDs {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		unique = append(unique, id)
+	}
+	if len(unique) == 0 {
+		return result, nil
+	}
+
+	db := dbcore.GetReadDB()
+	startParam := models.FromTime(start)
+	endParam := models.FromTime(end)
+	fourHoursAgo := time.Now().Add(-4*time.Hour - time.Minute)
+
+	const batchChunkSize = 500
+	for i := 0; i < len(unique); i += batchChunkSize {
+		endIdx := i + batchChunkSize
+		if endIdx > len(unique) {
+			endIdx = len(unique)
+		}
+		chunk := unique[i:endIdx]
+
+		if end.After(fourHoursAgo) {
+			recentStart := start
+			if recentStart.Before(fourHoursAgo) {
+				recentStart = fourHoursAgo
+			}
+			var recent []models.Record
+			if err := db.Where("client IN ? AND time >= ? AND time <= ?", chunk, models.FromTime(recentStart), endParam).
+				Order("time ASC").Find(&recent).Error; err != nil {
+				return nil, err
+			}
+			for _, rec := range recent {
+				result[rec.Client] = append(result[rec.Client], rec)
+			}
+		}
+
+		if start.Before(fourHoursAgo) {
+			var longTerm []models.Record
+			if err := db.Table("records_long_term").
+				Where("client IN ? AND time >= ? AND time <= ?", chunk, startParam, endParam).
+				Order("time ASC").Find(&longTerm).Error; err != nil {
+				return nil, err
+			}
+			for _, rec := range longTerm {
+				result[rec.Client] = append(result[rec.Client], rec)
+			}
+		}
+	}
+	return result, nil
 }
 
 // checkMetricThreshold 检查指标是否达到阈值
 func checkMetricThreshold(records []models.Record, task models.LoadNotification, client models.Client) bool {
 	if len(records) == 0 {
+		return false
+	}
+	if math.IsNaN(float64(task.Threshold)) || math.IsInf(float64(task.Threshold), 0) ||
+		math.IsNaN(float64(task.Ratio)) || math.IsInf(float64(task.Ratio), 0) {
 		return false
 	}
 
@@ -226,9 +342,10 @@ func metricSampleAvailable(record models.Record, metric string) bool {
 	return true
 }
 
-// getMetricValue 根据指标名称获取记录中的对应值
+// getMetricValue 根据指标名称获取记录中的对应值（显式白名单，移除任意 reflect.FieldByName）。
+// review-2026-12-10
 func getMetricValue(record models.Record, metric string, client models.Client) float32 {
-	switch metric {
+	switch strings.ToLower(strings.TrimSpace(metric)) {
 	case "cpu":
 		return record.Cpu
 	case "gpu":
@@ -256,20 +373,13 @@ func getMetricValue(record models.Record, metric string, client models.Client) f
 			return float32(record.Disk) / float32(client.DiskTotal) * 100
 		}
 		return 0
+	case "process":
+		return float32(record.Process)
+	case "connections":
+		return float32(record.Connections)
+	case "connections_udp":
+		return float32(record.ConnectionsUdp)
 	default:
-		// 尝试通过反射获取字段值
-		v := reflect.ValueOf(record)
-		field := v.FieldByName(metric)
-		if field.IsValid() && field.CanInterface() {
-			switch field.Kind() {
-			case reflect.Float32:
-				return float32(field.Float())
-			case reflect.Float64:
-				return float32(field.Float())
-			case reflect.Int, reflect.Int32, reflect.Int64:
-				return float32(field.Int())
-			}
-		}
 		return 0
 	}
 }

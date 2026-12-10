@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -413,6 +414,7 @@ func TestLoginRejectsBeforePasswordCheckWhenGlobalSlotsAreFull(t *testing.T) {
 	router.POST("/login", Login)
 	body, _ := json.Marshal(LoginRequest{Username: "capacity-user", Password: "password"})
 	request := httptest.NewRequest(http.MethodPost, "/login", bytes.NewReader(body))
+	request.Header.Set("Content-Type", "application/json")
 	request.RemoteAddr = "192.0.2.50:1234"
 	recorder := httptest.NewRecorder()
 	router.ServeHTTP(recorder, request)
@@ -446,5 +448,115 @@ func TestLoginFailsClosedWhenDisablePasswordLoginErrors(t *testing.T) {
 
 	if w.Code != http.StatusServiceUnavailable {
 		t.Fatalf("expected 503 when disable_password_login lookup errors, got %d: %s", w.Code, w.Body.String())
+	}
+}
+
+func TestLoginRequiresJSONContentTypeAndRotatesCSRF(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	resetLoginAttemptStateForTests()
+	t.Cleanup(resetLoginAttemptStateForTests)
+
+	account, err := accounts.CreateAccount("csrf_rotate_user", "correctpassword")
+	if err != nil {
+		t.Fatalf("create account: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = accounts.DeleteAccountByUsername(account.Username)
+		_ = accounts.DeleteAllSessions()
+	})
+
+	router := gin.New()
+	router.POST("/login", Login)
+
+	body, _ := json.Marshal(LoginRequest{Username: "csrf_rotate_user", Password: "correctpassword"})
+
+	// Non-JSON content type rejected with 415.
+	badReq := httptest.NewRequest(http.MethodPost, "/login", bytes.NewReader(body))
+	badReq.Header.Set("Content-Type", "text/plain")
+	badW := httptest.NewRecorder()
+	router.ServeHTTP(badW, badReq)
+	if badW.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("expected 415 for text/plain, got %d", badW.Code)
+	}
+
+	// JSON with charset accepted and rotates pre-existing CSRF cookie.
+	okReq := httptest.NewRequest(http.MethodPost, "/login", bytes.NewReader(body))
+	okReq.Header.Set("Content-Type", "application/json; charset=utf-8")
+	okReq.AddCookie(&http.Cookie{Name: "csrf_token", Value: "stale-pre-login-csrf"})
+	okW := httptest.NewRecorder()
+	router.ServeHTTP(okW, okReq)
+	if okW.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", okW.Code, okW.Body.String())
+	}
+	var rotatedCSRF string
+	for _, ck := range okW.Result().Cookies() {
+		if ck.Name == "csrf_token" {
+			rotatedCSRF = ck.Value
+		}
+	}
+	if rotatedCSRF == "" || rotatedCSRF == "stale-pre-login-csrf" {
+		t.Fatalf("expected fresh rotated csrf_token cookie, got %q", rotatedCSRF)
+	}
+}
+
+func TestLoginForeignIPFailuresDoNotLockOutAdminIPAndMapsAreBounded(t *testing.T) {
+	resetLoginAttemptStateForTests()
+	t.Cleanup(resetLoginAttemptStateForTests)
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+
+	// Attacker fails 5 times from foreign IP 198.51.100.1 -> attacker IP locked.
+	for i := 0; i < 3; i++ {
+		res, retryAfter := reserveLoginAttempt("198.51.100.1", "admin", now)
+		if res == nil || retryAfter != 0 {
+			t.Fatalf("foreign attempt %d unexpectedly blocked: %v", i+1, retryAfter)
+		}
+		completeLoginAttempt(res, loginAttemptFailed, now)
+	}
+	if res, retryAfter := reserveLoginAttempt("198.51.100.1", "admin", now); res != nil || retryAfter <= 0 {
+		t.Fatalf("attacker IP should be locked out, got res=%v retryAfter=%v", res, retryAfter)
+	}
+
+	// Legitimate admin from a different IP is NOT locked out!
+	adminRes, retryAfter := reserveLoginAttempt("203.0.113.99", "admin", now)
+	if adminRes == nil || retryAfter != 0 {
+		t.Fatalf("legitimate admin IP was locked out by foreign IP failures: retryAfter=%v", retryAfter)
+	}
+	completeLoginAttempt(adminRes, loginAttemptSucceeded, now)
+
+	// Verify map cap eviction keeps size <= loginAttemptMapMaxEntries.
+	loginAttemptMu.Lock()
+	for i := 0; i < loginAttemptMapMaxEntries+5; i++ {
+		st := getLoginAttemptState(loginAttemptsByIP, "ip-"+strconv.Itoa(i), now.Add(time.Duration(i)*time.Millisecond))
+		st.LastActivity = now.Add(time.Duration(i) * time.Millisecond)
+	}
+	size := len(loginAttemptsByIP)
+	loginAttemptMu.Unlock()
+	if size > loginAttemptMapMaxEntries {
+		t.Fatalf("loginAttemptsByIP exceeded max entries: %d > %d", size, loginAttemptMapMaxEntries)
+	}
+}
+
+func TestLogoutAuditsRequesterUUID(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	origAudit := auditLoginEvent
+	t.Cleanup(func() { auditLoginEvent = origAudit })
+	var loggedUUID, loggedType string
+	auditLoginEvent = func(_, uuid, _, msgType string) {
+		loggedUUID = uuid
+		loggedType = msgType
+	}
+
+	router := gin.New()
+	router.POST("/logout", func(c *gin.Context) {
+		c.Set("uuid", "admin-uuid-123")
+		Logout(c)
+	})
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/logout", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", w.Code)
+	}
+	if loggedUUID != "admin-uuid-123" || loggedType != "logout" {
+		t.Fatalf("expected audit uuid=admin-uuid-123 type=logout, got uuid=%q type=%q", loggedUUID, loggedType)
 	}
 }

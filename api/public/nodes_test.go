@@ -9,6 +9,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/wait/wait/api"
+	"github.com/wait/wait/database/clients"
 	"github.com/wait/wait/database/dbcore"
 	"github.com/wait/wait/database/models"
 )
@@ -24,8 +25,10 @@ func seedPublicNodeClient(t *testing.T, client models.Client) {
 	if err := db.Create(&client).Error; err != nil {
 		t.Fatalf("failed to seed client %s: %v", client.UUID, err)
 	}
+	clients.InvalidateClientCache()
 	t.Cleanup(func() {
 		db.Unscoped().Delete(&models.Client{}, "uuid = ?", client.UUID)
+		clients.InvalidateClientCache()
 	})
 }
 

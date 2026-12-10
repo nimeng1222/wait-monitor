@@ -1,0 +1,1 @@
+import{o as e,s as t,u as n}from"./http-BixfKep7.js";function r(n){let r=e(n,`Expected version payload object`);return{version:t(r.version,`Expected version string`),hash:t(r.hash,`Expected version hash`)}}async function i(e){return(await n(`/api/version`,{signal:e},r)).data}export{i as t};

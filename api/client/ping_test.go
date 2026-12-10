@@ -12,6 +12,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/wait/wait/database/dbcore"
 	"github.com/wait/wait/database/models"
+	"github.com/wait/wait/database/tasks"
 )
 
 func TestUploadPingResultRejectsOversizedBody(t *testing.T) {
@@ -40,7 +41,11 @@ func TestUploadPingResultAcceptsValidBody(t *testing.T) {
 	if err := db.Create(&task).Error; err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { db.Delete(&task) })
+	tasks.InvalidatePingTaskMembershipCache()
+	t.Cleanup(func() {
+		db.Delete(&task)
+		tasks.InvalidatePingTaskMembershipCache()
+	})
 	gin.SetMode(gin.TestMode)
 
 	router := gin.New()
@@ -86,5 +91,41 @@ func TestUploadPingResultRejectsMissingClientUUID(t *testing.T) {
 
 	if w.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401 when client_uuid is missing, got %d: %s", w.Code, w.Body.String())
+	}
+}
+
+// review-2026-12-10: UploadPingResult uses async batched writer and handles
+// ErrPingQueueFull gracefully without failing the agent request.
+func TestUploadPingResultHandlesAsyncQueueFullGracefully(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	prevSave := savePingRecordAsyncFn
+	var called bool
+	savePingRecordAsyncFn = func(models.PingRecord) error {
+		called = true
+		return tasks.ErrPingQueueFull
+	}
+	t.Cleanup(func() { savePingRecordAsyncFn = prevSave })
+
+	router := gin.New()
+	router.POST("/api/clients/ping/result", func(c *gin.Context) {
+		c.Set("client_uuid", "client-qfull")
+		UploadPingResult(c)
+	})
+	payload, _ := json.Marshal(map[string]any{
+		"task_id":     99,
+		"value":       12,
+		"ping_type":   "icmp",
+		"finished_at": time.Now().Format(time.RFC3339),
+	})
+	req := httptest.NewRequest(http.MethodPost, "/api/clients/ping/result", bytes.NewReader(payload))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+
+	if !called {
+		t.Fatal("expected savePingRecordAsyncFn to be called")
+	}
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected graceful 200 on ErrPingQueueFull, got %d (%s)", w.Code, w.Body.String())
 	}
 }

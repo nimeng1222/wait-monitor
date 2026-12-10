@@ -15,7 +15,8 @@ const (
 	// img-src 不含裸 https:（review-2026-07-21 F2）：OS 图标已自托管，前端无外链图片，
 	// 收紧为仅同源 + data:/blob:（内联图、本地预览）。
 	// review-2026-09-20 R09: exact FX hosts, never arbitrary HTTPS.
-	defaultContentSecurityPolicy = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ws: wss: https://api.frankfurter.dev https://api.frankfurter.app; object-src 'none'; base-uri 'self'; frame-ancestors 'self'"
+	// review-2026-12-10 M-H5: include form-action 'self' to prevent form exfiltration.
+	defaultContentSecurityPolicy = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ws: wss: https://api.frankfurter.dev https://api.frankfurter.app; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'"
 )
 
 // DynamicCORSMiddleware returns a gin middleware that conditionally applies CORS
@@ -24,10 +25,12 @@ const (
 func DynamicCORSMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		if DynamicCorsEnabled.Load() {
+			// review-2026-12-10: always emit Vary: Origin when dynamic CORS is enabled,
+			// even for non-allowlisted origins, to prevent cache poisoning.
+			c.Header("Vary", "Origin")
 			origin := c.GetHeader("Origin")
 			if origin != "" && ws.OriginInCORSAllowlist(origin) {
 				c.Header("Access-Control-Allow-Origin", origin)
-				c.Header("Vary", "Origin")
 				c.Header("Access-Control-Allow-Credentials", "true")
 			}
 			c.Header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS")

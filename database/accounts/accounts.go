@@ -4,7 +4,9 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
+	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"strings"
 	"sync"
@@ -14,14 +16,20 @@ import (
 	"github.com/wait/wait/database/dbcore"
 	"github.com/wait/wait/database/models"
 	"github.com/wait/wait/utils"
+	logutil "github.com/wait/wait/utils/log"
 
 	"github.com/google/uuid"
 	"golang.org/x/crypto/bcrypt"
+	"gorm.io/gorm"
 )
 
 var (
 	ErrLastSSOBinding = fmt.Errorf("cannot remove the last SSO binding while password login is disabled")
 	loginMethodMu     sync.Mutex
+
+	// review-2026-12-10: raise bcrypt cost for newly hashed passwords from 10 to 12.
+	// Package-level var allows targeted unit tests to override if needed.
+	bcryptCost = 12
 
 	// review-2026-11-30 N21: dummy bcrypt hash evaluated when a username does not
 	// exist so CheckPassword consumes comparable CPU time and prevents username
@@ -32,7 +40,7 @@ var (
 
 func getDummyBcryptHash() []byte {
 	dummyBcryptHashOnce.Do(func() {
-		hash, err := bcrypt.GenerateFromPassword([]byte("wait-dummy-timing-equalizer"), bcrypt.DefaultCost)
+		hash, err := bcrypt.GenerateFromPassword([]byte("wait-dummy-timing-equalizer"), bcryptCost)
 		if err == nil {
 			dummyBcryptHash = hash
 		}
@@ -73,33 +81,63 @@ func CheckPassword(username, passwd string) (uuid string, success bool) {
 		// 静默处理错误，不显示日志
 		return "", false
 	}
-	if err := bcrypt.CompareHashAndPassword([]byte(user.Passwd), []byte(passwd)); err == nil {
-		return user.UUID, true
-	}
-	if subtle.ConstantTimeCompare([]byte(legacyHashPasswd(passwd)), []byte(user.Passwd)) != 1 {
+	if strings.HasPrefix(user.Passwd, "$2") {
+		if err := bcrypt.CompareHashAndPassword([]byte(user.Passwd), []byte(passwd)); err == nil {
+			return user.UUID, true
+		}
 		return "", false
 	}
-	if upgradedHash, err := hashPasswd(passwd); err == nil {
-		if err := db.Model(&models.User{}).Where("uuid = ?", user.UUID).Updates(map[string]interface{}{
-			"passwd":     upgradedHash,
-			"updated_at": models.FromTime(time.Now()),
-		}).Error; err != nil {
-			return "", false
+
+	// review-2026-12-10: legacy static-salt SHA-256 verification path.
+	// Equalize timing on failure with a dummy bcrypt compare, and upgrade
+	// verified legacy passwords directly with bcrypt (including short legacy
+	// passwords < MinPasswordLength so they are not stuck on SHA-256).
+	if subtle.ConstantTimeCompare([]byte(legacyHashPasswd(passwd)), []byte(user.Passwd)) != 1 {
+		if dummy := getDummyBcryptHash(); len(dummy) > 0 {
+			_ = bcrypt.CompareHashAndPassword(dummy, []byte(passwd))
 		}
+		return "", false
+	}
+	if len(passwd) > 72 {
+		logutil.Warn("AUTH", "legacy password exceeds bcrypt 72-byte limit; refusing login until password reset",
+			slog.String("user_uuid", user.UUID),
+		)
+		return "", false
+	}
+	upgradedHash, err := bcrypt.GenerateFromPassword([]byte(passwd), bcryptCost)
+	if err != nil {
+		logutil.Warn("AUTH", "failed to upgrade legacy password hash to bcrypt",
+			slog.String("user_uuid", user.UUID),
+			slog.String("error", err.Error()),
+		)
+		return "", false
+	}
+	if err := db.Model(&models.User{}).Where("uuid = ?", user.UUID).Updates(map[string]interface{}{
+		"passwd":     string(upgradedHash),
+		"updated_at": models.FromTime(time.Now()),
+	}).Error; err != nil {
+		return "", false
 	}
 	return user.UUID, true
 }
 
-// ForceResetPassword 强制重置用户密码
+// ForceResetPassword 强制重置用户密码并撤销该用户所有现有会话。review-2026-12-10
 func ForceResetPassword(username, passwd string) (err error) {
 	db := dbcore.GetDBInstance()
 	hashedPassword, err := hashPasswd(passwd)
 	if err != nil {
 		return err
 	}
-	result := db.Model(&models.User{}).Where("LOWER(username) = LOWER(?)", username).Updates(map[string]interface{}{
+	var user models.User
+	if err := db.Where("LOWER(username) = LOWER(?)", username).First(&user).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return fmt.Errorf("user not found")
+		}
+		return err
+	}
+	result := db.Model(&models.User{}).Where("uuid = ?", user.UUID).Updates(map[string]interface{}{
 		"passwd":     hashedPassword,
-		"updated_at": time.Now(),
+		"updated_at": models.FromTime(time.Now()),
 	})
 	if result.Error != nil {
 		return result.Error
@@ -107,7 +145,7 @@ func ForceResetPassword(username, passwd string) (err error) {
 	if result.RowsAffected == 0 {
 		return fmt.Errorf("user not found")
 	}
-	return nil
+	return DeleteSessionsByUUID(user.UUID)
 }
 
 // legacyHashPasswd 保留旧版固定盐 SHA-256 逻辑，用于平滑迁移已存在账号。
@@ -124,7 +162,7 @@ func hashPasswd(passwd string) (string, error) {
 	if len(passwd) < MinPasswordLength {
 		return "", fmt.Errorf("password must be at least %d characters long", MinPasswordLength)
 	}
-	hashedPassword, err := bcrypt.GenerateFromPassword([]byte(passwd), bcrypt.DefaultCost)
+	hashedPassword, err := bcrypt.GenerateFromPassword([]byte(passwd), bcryptCost)
 	if err != nil {
 		return "", err
 	}
@@ -137,10 +175,13 @@ func CreateAccount(username, passwd string) (user models.User, err error) {
 	if err != nil {
 		return models.User{}, err
 	}
+	now := models.Now()
 	user = models.User{
-		UUID:     uuid.New().String(),
-		Username: normalizeUsername(username),
-		Passwd:   hashedPassword,
+		UUID:      uuid.New().String(),
+		Username:  normalizeUsername(username),
+		Passwd:    hashedPassword,
+		CreatedAt: now,
+		UpdatedAt: now,
 	}
 	err = db.Create(&user).Error
 	if err != nil {
@@ -303,7 +344,7 @@ func UpdateUser(uuid string, name, password, sso_type *string) error {
 	if sso_type != nil {
 		updates["sso_type"] = *sso_type
 	}
-	updates["updated_at"] = time.Now()
+	updates["updated_at"] = models.FromTime(time.Now())
 	err := db.Model(&models.User{}).Where("uuid = ?", uuid).Updates(updates).Error
 	if err != nil {
 		return err

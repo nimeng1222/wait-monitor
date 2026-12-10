@@ -18,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/wait/wait/database/models"
 	dmonitoring "github.com/wait/wait/database/monitoring"
@@ -29,18 +30,31 @@ import (
 const maxHTTPResponseBytes = 1 << 20
 
 var (
-	running                sync.Map
-	probeSlots             = make(chan struct{}, 32)
-	ErrProbeBusy           = errors.New("probe concurrency limit reached or check already running")
-	notificationDeliveries sync.Map
-	deliveredUnconfirmed   sync.Map
-	getOpenAIRelay         = dmonitoring.GetOpenAIRelay
-	decryptOpenAIAPIKey    = secretstore.Decrypt
-	newSyntheticHTTPClient = httpguard.NewSafeClient
+	running                   sync.Map
+	probeSlots                = make(chan struct{}, 32)
+	notificationDispatchSlots = make(chan struct{}, 32)
+	ErrProbeBusy              = errors.New("probe concurrency limit reached or check already running")
+	notificationDeliveries    sync.Map
+	deliveredUnconfirmed      sync.Map
+	getOpenAIRelay            = dmonitoring.GetOpenAIRelay
+	decryptOpenAIAPIKey       = secretstore.Decrypt
+	newSyntheticHTTPClient    = httpguard.NewSafeClient
 	// review-2026-11-30 P2-2: OpenAI relay probes carry Authorization Bearer credentials
 	// and must refuse cross-origin redirects via httpguard.NewCredentialClient.
 	newOpenAIHTTPClient = httpguard.NewCredentialClient
 	dialPublicContext   = httpguard.PublicOnlyDialContext
+	dnsLookupIPFn       = func(ctx context.Context, host string) ([]net.IP, error) {
+		return net.DefaultResolver.LookupIP(ctx, "ip", host)
+	}
+	dnsLookupCNAMEFn = func(ctx context.Context, host string) (string, error) {
+		return net.DefaultResolver.LookupCNAME(ctx, host)
+	}
+	dnsLookupTXTFn = func(ctx context.Context, host string) ([]string, error) {
+		return net.DefaultResolver.LookupTXT(ctx, host)
+	}
+	dnsLookupMXFn = func(ctx context.Context, host string) ([]*net.MX, error) {
+		return net.DefaultResolver.LookupMX(ctx, host)
+	}
 	newTLSClientConfig     = func(serverName string) *tls.Config {
 		return &tls.Config{ServerName: serverName, MinVersion: tls.VersionTLS12}
 	}
@@ -130,8 +144,8 @@ func NormalizeAndValidate(check *models.SyntheticCheck) error {
 			return fmt.Errorf("tls_warn_days must be between 0 and 3650")
 		}
 	case "dns":
-		if strings.ContainsAny(check.Target, "/:@") {
-			return fmt.Errorf("DNS target must be a hostname")
+		if err := validatePublicDNSName(check.Target); err != nil {
+			return err
 		}
 		if check.DNSRecordType == "" {
 			check.DNSRecordType = "A"
@@ -159,6 +173,67 @@ func NormalizeAndValidate(check *models.SyntheticCheck) error {
 		check.Method = http.MethodPost
 	default:
 		return fmt.Errorf("type must be http, tcp, dns, tls, or openai")
+	}
+	return nil
+}
+
+var forbiddenPrivateDNSSuffixes = []string{
+	".local",
+	".internal",
+	".lan",
+	".home.arpa",
+	".localhost",
+}
+
+// validatePublicDNSName enforces public FQDN syntax and rejects IP literals and
+// internal/private DNS suffixes to prevent DNS-based internal reconnaissance.
+// review-2026-12-10 M-M1
+func validatePublicDNSName(raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || len(trimmed) > 253 {
+		return fmt.Errorf("DNS target must be a valid public domain name")
+	}
+	for _, r := range trimmed {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return fmt.Errorf("DNS target must not contain whitespace or control characters")
+		}
+	}
+	if strings.ContainsAny(trimmed, "/:@\\?#") {
+		return fmt.Errorf("DNS target must be a valid public domain name")
+	}
+	host := strings.TrimSuffix(trimmed, ".")
+	if host == "" || strings.HasPrefix(host, ".") || !strings.Contains(host, ".") {
+		return fmt.Errorf("DNS target must be a valid public FQDN")
+	}
+	if net.ParseIP(host) != nil {
+		return fmt.Errorf("DNS target must be a hostname, not an IP address")
+	}
+	lower := strings.ToLower(host)
+	if lower == "localhost" {
+		return fmt.Errorf("DNS target must not be an internal domain")
+	}
+	for _, suffix := range forbiddenPrivateDNSSuffixes {
+		if strings.HasSuffix(lower, suffix) {
+			return fmt.Errorf("DNS target must not use an internal domain suffix")
+		}
+	}
+	labels := strings.Split(lower, ".")
+	if len(labels) < 2 {
+		return fmt.Errorf("DNS target must be a valid public FQDN")
+	}
+	for _, label := range labels {
+		if len(label) == 0 || len(label) > 63 {
+			return fmt.Errorf("DNS target contains an invalid label")
+		}
+		if label[0] == '-' || label[len(label)-1] == '-' {
+			return fmt.Errorf("DNS target contains an invalid label")
+		}
+		for i := 0; i < len(label); i++ {
+			ch := label[i]
+			if !((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-') {
+				return fmt.Errorf("DNS target contains an invalid character")
+			}
+		}
 	}
 	return nil
 }
@@ -256,11 +331,18 @@ func ExecuteAndRecord(parent context.Context, check models.SyntheticCheck) (mode
 		return result, err
 	}
 	if notification != nil {
-		go func(n dmonitoring.Notification) {
-			if err := deliverNotification(n); err != nil {
-				log.Printf("[synthetic] send notification failed: %v", err)
-			}
-		}(*notification)
+		// review-2026-12-10: bound async notification dispatch goroutines.
+		select {
+		case notificationDispatchSlots <- struct{}{}:
+			go func(n dmonitoring.Notification) {
+				defer func() { <-notificationDispatchSlots }()
+				if err := deliverNotification(n); err != nil {
+					log.Printf("[synthetic] send notification failed: %v", err)
+				}
+			}(*notification)
+		default:
+			log.Printf("[synthetic] notification dispatch concurrency limit reached; skipping check %d", check.Id)
+		}
 	}
 	return result, nil
 }
@@ -567,37 +649,88 @@ func probeTCP(ctx context.Context, target string) error {
 	return conn.Close()
 }
 
+func validateResolvedPublicHost(ctx context.Context, target string) error {
+	clean := strings.TrimSuffix(strings.TrimSpace(target), ".")
+	if err := validatePublicDNSName(clean); err != nil {
+		return fmt.Errorf("DNS query failed")
+	}
+	ips, err := dnsLookupIPFn(ctx, clean)
+	if err != nil {
+		return fmt.Errorf("DNS query failed")
+	}
+	for _, ip := range ips {
+		if httpguard.IsForbiddenIP(ip) {
+			return fmt.Errorf("DNS query failed")
+		}
+	}
+	return nil
+}
+
 func probeDNS(ctx context.Context, check models.SyntheticCheck) error {
+	// review-2026-12-10 M-M1: reject non-public FQDNs, avoid leaking internal
+	// hostname existence/banners, validate CNAME/MX targets, and never echo raw
+	// resolved records into SyntheticResult.Message.
+	if err := validatePublicDNSName(check.Target); err != nil {
+		return fmt.Errorf("DNS query failed")
+	}
 	var values []string
 	var err error
 	switch check.DNSRecordType {
 	case "A", "AAAA":
 		var ips []net.IP
-		ips, err = net.DefaultResolver.LookupIP(ctx, "ip", check.Target)
+		ips, err = dnsLookupIPFn(ctx, check.Target)
+		if err != nil {
+			return fmt.Errorf("DNS query failed")
+		}
 		for _, ip := range ips {
+			if httpguard.IsForbiddenIP(ip) {
+				return fmt.Errorf("DNS query failed")
+			}
 			if (check.DNSRecordType == "A" && ip.To4() == nil) || (check.DNSRecordType == "AAAA" && ip.To4() != nil) {
 				continue
-			}
-			if httpguard.IsForbiddenIP(ip) {
-				return fmt.Errorf("DNS result contains a private/internal address")
 			}
 			values = append(values, ip.String())
 		}
 	case "CNAME":
 		var value string
-		value, err = net.DefaultResolver.LookupCNAME(ctx, check.Target)
-		values = append(values, strings.TrimSuffix(value, "."))
+		value, err = dnsLookupCNAMEFn(ctx, check.Target)
+		if err != nil {
+			return fmt.Errorf("DNS query failed")
+		}
+		cleaned := strings.TrimSuffix(strings.TrimSpace(value), ".")
+		if cleaned == "" {
+			return fmt.Errorf("DNS query failed")
+		}
+		if err := validateResolvedPublicHost(ctx, cleaned); err != nil {
+			return fmt.Errorf("DNS query failed")
+		}
+		values = append(values, cleaned)
 	case "TXT":
-		values, err = net.DefaultResolver.LookupTXT(ctx, check.Target)
+		values, err = dnsLookupTXTFn(ctx, check.Target)
+		if err != nil {
+			return fmt.Errorf("DNS query failed")
+		}
 	case "MX":
 		var records []*net.MX
-		records, err = net.DefaultResolver.LookupMX(ctx, check.Target)
-		for _, record := range records {
-			values = append(values, strings.TrimSuffix(record.Host, "."))
+		records, err = dnsLookupMXFn(ctx, check.Target)
+		if err != nil {
+			return fmt.Errorf("DNS query failed")
 		}
-	}
-	if err != nil {
-		return err
+		for _, record := range records {
+			if record == nil {
+				continue
+			}
+			cleaned := strings.TrimSuffix(strings.TrimSpace(record.Host), ".")
+			if cleaned == "" {
+				continue
+			}
+			if err := validateResolvedPublicHost(ctx, cleaned); err != nil {
+				return fmt.Errorf("DNS query failed")
+			}
+			values = append(values, cleaned)
+		}
+	default:
+		return fmt.Errorf("DNS query failed")
 	}
 	if len(values) == 0 {
 		return fmt.Errorf("DNS query returned no %s records", check.DNSRecordType)
@@ -610,7 +743,7 @@ func probeDNS(ctx context.Context, check models.SyntheticCheck) error {
 				return nil
 			}
 		}
-		return fmt.Errorf("DNS result %s does not contain expected value", strings.Join(values, ", "))
+		return fmt.Errorf("DNS result does not contain expected value")
 	}
 	return nil
 }

@@ -34,21 +34,38 @@ func ListOpenAIRelayStatusBundles() ([]OpenAIRelayBundle, error) {
 }
 
 func listOpenAIRelayBundles(omitCiphertext bool) ([]OpenAIRelayBundle, error) {
+	db := getDB()
 	var relays []models.OpenAIRelay
-	query := getDB().Order("name ASC").Order("id ASC")
+	query := db.Order("name ASC").Order("id ASC")
 	if omitCiphertext {
 		query = query.Omit("api_key_ciphertext")
 	}
 	if err := query.Find(&relays).Error; err != nil {
 		return nil, err
 	}
+	if len(relays) == 0 {
+		return []OpenAIRelayBundle{}, nil
+	}
+
+	// review-2026-12-10: batch-load all checks for all relays in a single IN query
+	// instead of 1 query per relay.
+	relayIDs := make([]uint, 0, len(relays))
+	for _, relay := range relays {
+		relayIDs = append(relayIDs, relay.Id)
+	}
+	var allChecks []models.SyntheticCheck
+	if err := db.Where("open_ai_relay_id IN ? AND type = ?", relayIDs, "openai").
+		Order("open_ai_relay_id ASC").Order("model ASC").Find(&allChecks).Error; err != nil {
+		return nil, err
+	}
+	checksByRelay := make(map[uint][]models.SyntheticCheck, len(relays))
+	for _, check := range allChecks {
+		checksByRelay[check.OpenAIRelayID] = append(checksByRelay[check.OpenAIRelayID], check)
+	}
+
 	bundles := make([]OpenAIRelayBundle, 0, len(relays))
 	for _, relay := range relays {
-		var checks []models.SyntheticCheck
-		if err := getDB().Where("open_ai_relay_id = ? AND type = ?", relay.Id, "openai").Order("model ASC").Find(&checks).Error; err != nil {
-			return nil, err
-		}
-		bundles = append(bundles, OpenAIRelayBundle{Relay: relay, Checks: checks})
+		bundles = append(bundles, OpenAIRelayBundle{Relay: relay, Checks: checksByRelay[relay.Id]})
 	}
 	return bundles, nil
 }
@@ -240,40 +257,145 @@ func ListResultsSince(checkID uint, since time.Time, limit int) ([]models.Synthe
 	return results, err
 }
 
-func GetOpenAIResultWindow(checkID uint, since24H, since7D time.Time) (OpenAIResultWindow, error) {
-	window := OpenAIResultWindow{}
-	var aggregate struct {
-		Samples24H   int `gorm:"column:samples_24h"`
-		Successes24H int `gorm:"column:successes_24h"`
-		Samples7D    int `gorm:"column:samples_7d"`
-		Successes7D  int `gorm:"column:successes_7d"`
+const openAIBatchCheckChunkSize = 500
+
+// GetOpenAIResultWindowsBatch fetches 24h/7d aggregates, sorted 24h successful
+// latencies, and up to 30 recent results for all checkIDs in O(1) SQL queries
+// (3 queries per chunk of 500 checks instead of 3*M sequential queries).
+// review-2026-12-10
+func GetOpenAIResultWindowsBatch(checkIDs []uint, since24H, since7D time.Time) (map[uint]OpenAIResultWindow, error) {
+	windows := make(map[uint]OpenAIResultWindow, len(checkIDs))
+	if len(checkIDs) == 0 {
+		return windows, nil
 	}
+
+	uniqueIDs := make([]uint, 0, len(checkIDs))
+	seen := make(map[uint]struct{}, len(checkIDs))
+	for _, id := range checkIDs {
+		if id == 0 {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		uniqueIDs = append(uniqueIDs, id)
+		windows[id] = OpenAIResultWindow{}
+	}
+	if len(uniqueIDs) == 0 {
+		return windows, nil
+	}
+
 	db := getDB()
-	err := db.Model(&models.SyntheticResult{}).
-		Where("check_id = ? AND checked_at >= ?", checkID, models.FromTime(since7D)).
-		Select(`COUNT(*) AS samples_7d,
-			COALESCE(SUM(CASE WHEN success = ? THEN 1 ELSE 0 END), 0) AS successes_7d,
-			COALESCE(SUM(CASE WHEN checked_at >= ? THEN 1 ELSE 0 END), 0) AS samples_24h,
-			COALESCE(SUM(CASE WHEN checked_at >= ? AND success = ? THEN 1 ELSE 0 END), 0) AS successes_24h`,
-			true, models.FromTime(since24H), models.FromTime(since24H), true).
-		Scan(&aggregate).Error
+	since24HParam := models.FromTime(since24H)
+	since7DParam := models.FromTime(since7D)
+
+	for start := 0; start < len(uniqueIDs); start += openAIBatchCheckChunkSize {
+		end := start + openAIBatchCheckChunkSize
+		if end > len(uniqueIDs) {
+			end = len(uniqueIDs)
+		}
+		chunk := uniqueIDs[start:end]
+
+		// 1. Grouped 24h & 7d aggregate counts per check_id.
+		var aggregates []struct {
+			CheckID      uint `gorm:"column:check_id"`
+			Samples24H   int  `gorm:"column:samples_24h"`
+			Successes24H int  `gorm:"column:successes_24h"`
+			Samples7D    int  `gorm:"column:samples_7d"`
+			Successes7D  int  `gorm:"column:successes_7d"`
+		}
+		if err := db.Model(&models.SyntheticResult{}).
+			Where("check_id IN ? AND checked_at >= ?", chunk, since7DParam).
+			Select(`check_id,
+				COUNT(*) AS samples_7d,
+				COALESCE(SUM(CASE WHEN success = ? THEN 1 ELSE 0 END), 0) AS successes_7d,
+				COALESCE(SUM(CASE WHEN checked_at >= ? THEN 1 ELSE 0 END), 0) AS samples_24h,
+				COALESCE(SUM(CASE WHEN checked_at >= ? AND success = ? THEN 1 ELSE 0 END), 0) AS successes_24h`,
+				true, since24HParam, since24HParam, true).
+			Group("check_id").
+			Scan(&aggregates).Error; err != nil {
+			return nil, err
+		}
+		for _, agg := range aggregates {
+			w := windows[agg.CheckID]
+			w.Samples24H = agg.Samples24H
+			w.Successes24H = agg.Successes24H
+			w.Samples7D = agg.Samples7D
+			w.Successes7D = agg.Successes7D
+			windows[agg.CheckID] = w
+		}
+
+		// 2. Sorted 24h successful latencies per check_id.
+		var latencyRows []struct {
+			CheckID   uint  `gorm:"column:check_id"`
+			LatencyMS int64 `gorm:"column:latency_ms"`
+		}
+		if err := db.Model(&models.SyntheticResult{}).
+			Where("check_id IN ? AND checked_at >= ? AND success = ?", chunk, since24HParam, true).
+			Select("check_id, latency_ms").
+			Order("check_id ASC").Order("latency_ms ASC").
+			Scan(&latencyRows).Error; err != nil {
+			return nil, err
+		}
+		for _, row := range latencyRows {
+			w := windows[row.CheckID]
+			w.SuccessfulLatencies24H = append(w.SuccessfulLatencies24H, row.LatencyMS)
+			windows[row.CheckID] = w
+		}
+
+		// 3. Top 30 recent results per check_id via window function.
+		var recentRows []models.SyntheticResult
+		if err := db.Raw(`
+			SELECT id, check_id, checked_at, success, latency_ms, status, http_status, message, certificate_ends
+			FROM (
+				SELECT id, check_id, checked_at, success, latency_ms, status, http_status, message, certificate_ends,
+					ROW_NUMBER() OVER (PARTITION BY check_id ORDER BY checked_at DESC, id DESC) AS rn
+				FROM synthetic_results
+				WHERE check_id IN ? AND checked_at >= ?
+			) ranked
+			WHERE rn <= 30
+			ORDER BY check_id ASC, checked_at DESC, id DESC
+		`, chunk, since7DParam).Scan(&recentRows).Error; err != nil {
+			return nil, err
+		}
+		for _, row := range recentRows {
+			w := windows[row.CheckID]
+			w.Recent = append(w.Recent, row)
+			windows[row.CheckID] = w
+		}
+	}
+
+	return windows, nil
+}
+
+// GetOpenAIStatusBatch loads all OpenAI relay status bundles (omitting API key
+// ciphertext) together with per-check result windows in O(1) SQL queries total.
+// review-2026-12-10
+func GetOpenAIStatusBatch(since24H, since7D time.Time) ([]OpenAIRelayBundle, map[uint]OpenAIResultWindow, error) {
+	bundles, err := ListOpenAIRelayStatusBundles()
 	if err != nil {
-		return window, err
+		return nil, nil, err
 	}
-	window.Samples24H = aggregate.Samples24H
-	window.Successes24H = aggregate.Successes24H
-	window.Samples7D = aggregate.Samples7D
-	window.Successes7D = aggregate.Successes7D
-	if err := db.Model(&models.SyntheticResult{}).
-		Where("check_id = ? AND checked_at >= ? AND success = ?", checkID, models.FromTime(since24H), true).
-		Order("latency_ms ASC").Pluck("latency_ms", &window.SuccessfulLatencies24H).Error; err != nil {
-		return window, err
+	checkIDs := make([]uint, 0)
+	for _, bundle := range bundles {
+		for _, check := range bundle.Checks {
+			checkIDs = append(checkIDs, check.Id)
+		}
 	}
-	if err := db.Where("check_id = ? AND checked_at >= ?", checkID, models.FromTime(since7D)).
-		Order("checked_at DESC").Order("id DESC").Limit(30).Find(&window.Recent).Error; err != nil {
-		return window, err
+	windows, err := GetOpenAIResultWindowsBatch(checkIDs, since24H, since7D)
+	if err != nil {
+		return nil, nil, err
 	}
-	return window, nil
+	return bundles, windows, nil
+}
+
+func GetOpenAIResultWindow(checkID uint, since24H, since7D time.Time) (OpenAIResultWindow, error) {
+	windows, err := GetOpenAIResultWindowsBatch([]uint{checkID}, since24H, since7D)
+	if err != nil {
+		return OpenAIResultWindow{}, err
+	}
+	return windows[checkID], nil
 }
 
 func deleteSyntheticCheckTx(tx *gorm.DB, id uint) ([]uint, error) {

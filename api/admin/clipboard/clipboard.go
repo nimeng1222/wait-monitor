@@ -51,38 +51,102 @@ func GetClipboard(c *gin.Context) {
 	api.RespondSuccess(c, cb)
 }
 
-// ListClipboard lists all clipboard entries
+const (
+	defaultClipboardListLimit = 500
+	maxClipboardListLimit     = 500
+	maxClipboardListPage      = 100000
+)
+
+type createClipboardRequest struct {
+	Text   string `json:"text"`
+	Name   string `json:"name"`
+	Weight int    `json:"weight"`
+	Remark string `json:"remark"`
+}
+
+// ListClipboard lists clipboard entries with bounded pagination (limit <= 500).
+// review-2026-12-10
 func ListClipboard(c *gin.Context) {
+	limit := defaultClipboardListLimit
+	if rawLimit := strings.TrimSpace(c.Query("limit")); rawLimit != "" {
+		parsed, err := strconv.Atoi(rawLimit)
+		if err != nil || parsed <= 0 {
+			api.RespondError(c, http.StatusBadRequest, "Invalid limit parameter")
+			return
+		}
+		if parsed > maxClipboardListLimit {
+			parsed = maxClipboardListLimit
+		}
+		limit = parsed
+	}
+	page := 1
+	if rawPage := strings.TrimSpace(c.Query("page")); rawPage != "" {
+		parsed, err := strconv.Atoi(rawPage)
+		if err != nil || parsed <= 0 || parsed > maxClipboardListPage {
+			api.RespondError(c, http.StatusBadRequest, "Invalid page parameter")
+			return
+		}
+		page = parsed
+	}
+
 	list, err := clipboardDB.ListClipboard()
 	if err != nil {
 		api.RespondErrorInternal(c, http.StatusInternalServerError, "Failed to list clipboard", err)
 		return
 	}
-	api.RespondSuccess(c, list)
+	total := len(list)
+	offset := (page - 1) * limit
+	var paged []models.Clipboard
+	if offset >= total {
+		paged = []models.Clipboard{}
+	} else {
+		end := offset + limit
+		if end > total {
+			end = total
+		}
+		paged = list[offset:end]
+	}
+	c.Header("X-Page", strconv.Itoa(page))
+	c.Header("X-Limit", strconv.Itoa(limit))
+	c.Header("X-Total-Count", strconv.Itoa(total))
+	api.RespondSuccess(c, paged)
 }
 
 // CreateClipboard creates a new clipboard entry
 func CreateClipboard(c *gin.Context) {
-	var req models.Clipboard
-	if err := c.ShouldBindJSON(&req); err != nil {
-		api.RespondErrorInternal(c, http.StatusBadRequest, "Invalid request", err)
-		return
-	}
-	if err := clipboardDB.CreateClipboard(&req); err != nil {
-		api.RespondErrorInternal(c, http.StatusInternalServerError, "Failed to create clipboard", err)
-		return
-	}
+	// review-2026-12-10: verify requester identity BEFORE DB mutation and bind an explicit DTO.
 	requesterUUID := api.RequesterUUIDFromContext(c)
 	if requesterUUID == "" {
 		api.RespondError(c, http.StatusUnauthorized, "Unauthorized")
 		return
 	}
-	auditlog.Log(c.ClientIP(), requesterUUID, "create clipboard:"+strconv.Itoa(req.Id), "info")
-	api.RespondSuccess(c, req)
+	var input createClipboardRequest
+	if err := c.ShouldBindJSON(&input); err != nil {
+		api.RespondErrorInternal(c, http.StatusBadRequest, "Invalid request", err)
+		return
+	}
+	entry := models.Clipboard{
+		Text:   input.Text,
+		Name:   input.Name,
+		Weight: input.Weight,
+		Remark: input.Remark,
+	}
+	if err := clipboardDB.CreateClipboard(&entry); err != nil {
+		api.RespondErrorInternal(c, http.StatusInternalServerError, "Failed to create clipboard", err)
+		return
+	}
+	auditlog.Log(c.ClientIP(), requesterUUID, "create clipboard:"+strconv.Itoa(entry.Id), "info")
+	api.RespondSuccess(c, entry)
 }
 
 // UpdateClipboard updates an existing clipboard entry
 func UpdateClipboard(c *gin.Context) {
+	// review-2026-12-10: verify requester identity BEFORE DB mutation.
+	requesterUUID := api.RequesterUUIDFromContext(c)
+	if requesterUUID == "" {
+		api.RespondError(c, http.StatusUnauthorized, "Unauthorized")
+		return
+	}
 	idStr := c.Param("id")
 	id, err := strconv.Atoi(idStr)
 	if err != nil {
@@ -107,17 +171,18 @@ func UpdateClipboard(c *gin.Context) {
 		api.RespondErrorInternal(c, http.StatusInternalServerError, "Failed to update clipboard", err)
 		return
 	}
-	requesterUUID := api.RequesterUUIDFromContext(c)
-	if requesterUUID == "" {
-		api.RespondError(c, http.StatusUnauthorized, "Unauthorized")
-		return
-	}
 	auditlog.Log(c.ClientIP(), requesterUUID, "update clipboard:"+strconv.Itoa(id), "info")
 	api.RespondSuccess(c, nil)
 }
 
 // DeleteClipboard deletes a clipboard entry
 func DeleteClipboard(c *gin.Context) {
+	// review-2026-12-10: verify requester identity BEFORE DB mutation.
+	requesterUUID := api.RequesterUUIDFromContext(c)
+	if requesterUUID == "" {
+		api.RespondError(c, http.StatusUnauthorized, "Unauthorized")
+		return
+	}
 	idStr := c.Param("id")
 	id, err := strconv.Atoi(idStr)
 	if err != nil {
@@ -128,17 +193,18 @@ func DeleteClipboard(c *gin.Context) {
 		api.RespondErrorInternal(c, http.StatusInternalServerError, "Failed to delete clipboard", err)
 		return
 	}
-	requesterUUID := api.RequesterUUIDFromContext(c)
-	if requesterUUID == "" {
-		api.RespondError(c, http.StatusUnauthorized, "Unauthorized")
-		return
-	}
 	auditlog.Log(c.ClientIP(), requesterUUID, "delete clipboard:"+strconv.Itoa(id), "warn")
 	api.RespondSuccess(c, nil)
 }
 
 // BatchDeleteClipboard deletes multiple clipboard entries
 func BatchDeleteClipboard(c *gin.Context) {
+	// review-2026-12-10: verify requester identity BEFORE DB mutation.
+	requesterUUID := api.RequesterUUIDFromContext(c)
+	if requesterUUID == "" {
+		api.RespondError(c, http.StatusUnauthorized, "Unauthorized")
+		return
+	}
 	var req struct {
 		IDs []int `json:"ids" binding:"required"`
 	}
@@ -152,11 +218,6 @@ func BatchDeleteClipboard(c *gin.Context) {
 	}
 	if err := clipboardDB.DeleteClipboardBatch(req.IDs); err != nil {
 		api.RespondErrorInternal(c, http.StatusInternalServerError, "Failed to batch delete clipboard", err)
-		return
-	}
-	requesterUUID := api.RequesterUUIDFromContext(c)
-	if requesterUUID == "" {
-		api.RespondError(c, http.StatusUnauthorized, "Unauthorized")
 		return
 	}
 	auditlog.Log(c.ClientIP(), requesterUUID, "batch delete clipboard: "+strconv.Itoa(len(req.IDs))+" items", "warn")

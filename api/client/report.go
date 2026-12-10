@@ -33,11 +33,37 @@ const clientReportReadLimit int64 = 1 << 20
 var reportHandshakeDeadline = 10 * time.Second
 
 const (
-	defaultReadWait    = 11 * time.Second
-	minReadWait        = 11 * time.Second
-	maxReadWait        = 5 * time.Minute
-	readWaitMultiplier = 3.0
+	defaultReadWait                 = 11 * time.Second
+	minReadWait                     = 11 * time.Second
+	maxReadWait                     = 5 * time.Minute
+	readWaitMultiplier              = 3.0
+	maxConsecutiveMalformedWSFrames = 10 // review-2026-12-10: disconnect cap on malformed agent WS frames
+	malformedWSBackoffStep          = 50 * time.Millisecond
+	malformedWSBackoffMax           = 500 * time.Millisecond
+	pingQueueWarnInterval           = 30 * time.Second
 )
+
+var (
+	// Test seams for deterministic WS error-backoff and async ping save testing.
+	malformedWSBackoffSleep = time.Sleep
+	savePingRecordAsyncFn   = tasks.SavePingRecordAsync
+	lastPingQueueWarnNanos  atomic.Int64
+)
+
+func logPingQueueFullWarn(transport, clientUUID string) {
+	now := time.Now().UnixNano()
+	last := lastPingQueueWarnNanos.Load()
+	if now-last < int64(pingQueueWarnInterval) {
+		return
+	}
+	if !lastPingQueueWarnNanos.CompareAndSwap(last, now) {
+		return
+	}
+	logutil.Warn("REPORT", "ping record async queue full; dropping sample",
+		slog.String("transport", transport),
+		slog.String("client_uuid", clientUUID),
+	)
+}
 
 type reportPendingAdmission struct {
 	byToken *streamlimit.Limiter
@@ -314,11 +340,19 @@ func WebSocketReport(c *gin.Context) {
 		notifier.OfflineNotification(uuid, conn.ID)
 	}()
 
-	// 首先处理第一次ws conn收到的消息
-	if !processMessage(conn, message, uuid, c.ClientIP()) {
+	// 首先处理第一次ws conn收到的消息（review-2026-12-10: single-pass decode + malformed frame cap）
+	consecutiveErrors := 0
+	readWait := defaultReadWait
+	res := processMessageDetailed(conn, message, uuid, c.ClientIP())
+	if !res.keepOpen {
 		return
 	}
-	readWait := heartbeatIntervalToReadWait(extractHeartbeatInterval(message))
+	if res.hasHeartbeat {
+		readWait = heartbeatIntervalToReadWait(res.heartbeatInterval)
+	}
+	if res.malformed {
+		consecutiveErrors++
+	}
 	for {
 		conn.SetReadDeadline(time.Now().Add(readWait))
 
@@ -332,85 +366,159 @@ func WebSocketReport(c *gin.Context) {
 			}
 			break
 		}
-		readWait = heartbeatIntervalToReadWait(extractHeartbeatInterval(message))
-		if !processMessage(conn, message, uuid, c.ClientIP()) {
+		res = processMessageDetailed(conn, message, uuid, c.ClientIP())
+		if !res.keepOpen {
 			return
 		}
+		if res.hasHeartbeat {
+			readWait = heartbeatIntervalToReadWait(res.heartbeatInterval)
+		}
+		if res.malformed {
+			consecutiveErrors++
+			if consecutiveErrors >= maxConsecutiveMalformedWSFrames {
+				logutil.Warn("REPORT", "disconnecting client after repeated malformed websocket frames",
+					slog.String("client_uuid", uuid),
+					slog.Int("consecutive_errors", consecutiveErrors),
+				)
+				_ = conn.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.ClosePolicyViolation, "too many malformed frames"))
+				return
+			}
+			backoff := time.Duration(consecutiveErrors) * malformedWSBackoffStep
+			if backoff > malformedWSBackoffMax {
+				backoff = malformedWSBackoffMax
+			}
+			malformedWSBackoffSleep(backoff)
+		} else {
+			consecutiveErrors = 0
+		}
 	}
 }
 
-// 将消息处理逻辑提取到一个函数中，方便复用
-func extractHeartbeatInterval(message []byte) float64 {
-	var payload struct {
-		HeartbeatInterval float64 `json:"heartbeat_interval"`
-	}
-	if err := json.Unmarshal(message, &payload); err != nil {
-		return 0
-	}
-	return payload.HeartbeatInterval
+// agentWSWireFrame decodes any agent WebSocket frame (report or ping_result)
+// in a single pass with strict unknown-field checking. review-2026-12-10
+type agentWSWireFrame struct {
+	common.Report
+	Type       string     `json:"type,omitempty"`
+	Error      string     `json:"error,omitempty"`
+	TaskID     *uint      `json:"task_id,omitempty"`
+	Value      *int       `json:"value,omitempty"`
+	PingType   *string    `json:"ping_type,omitempty"`
+	FinishedAt *time.Time `json:"finished_at,omitempty"`
 }
 
+type processMessageResult struct {
+	keepOpen          bool
+	malformed         bool
+	hasHeartbeat      bool
+	heartbeatInterval float64
+}
+
+func decodeAgentWSFrame(message []byte) (agentWSWireFrame, error) {
+	decoder := json.NewDecoder(bytes.NewReader(message))
+	decoder.DisallowUnknownFields()
+	var frame agentWSWireFrame
+	if err := decoder.Decode(&frame); err != nil {
+		return agentWSWireFrame{}, err
+	}
+	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		return agentWSWireFrame{}, errors.New("frame must contain exactly one JSON value")
+	}
+	return frame, nil
+}
+
+// processMessage keeps backwards-compatible boolean return for existing callers/tests.
 func processMessage(conn *ws.SafeConn, message []byte, uuid, remoteIP string) bool {
-	type MessageType struct {
-		Type string `json:"type"`
-	}
-	var msgType MessageType
-	err := json.Unmarshal(message, &msgType)
+	return processMessageDetailed(conn, message, uuid, remoteIP).keepOpen
+}
+
+func processMessageDetailed(conn *ws.SafeConn, message []byte, uuid, remoteIP string) processMessageResult {
+	frame, err := decodeAgentWSFrame(message)
 	if err != nil {
-		conn.WriteJSON(gin.H{"status": "error", "message": "Invalid JSON"})
-		return true
+		// Charge quota on malformed traffic too so authenticated clients cannot
+		// bypass cumulative byte/sample caps with invalid JSON.
+		if quotaErr := reportAdmission.allow(uuid, int64(len(message))); errors.Is(quotaErr, ErrReportQuotaExceeded) {
+			logReportRejection("websocket", uuid, remoteIP, len(message), quotaErr)
+			_ = conn.WriteJSON(gin.H{"status": "error", "message": "Report quota exceeded"})
+			_ = conn.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseTryAgainLater, "report quota exceeded"))
+			return processMessageResult{keepOpen: false, malformed: true}
+		}
+		if !json.Valid(message) {
+			_ = conn.WriteJSON(gin.H{"status": "error", "message": "Invalid JSON"})
+		} else {
+			logReportRejection("websocket", uuid, remoteIP, len(message), err)
+			_ = conn.WriteJSON(gin.H{"status": "error", "message": "Invalid report"})
+		}
+		return processMessageResult{keepOpen: true, malformed: true}
 	}
 
-	switch msgType.Type {
+	switch frame.Type {
 	case "", "report":
-		report, reportErr := IngestClientReportJSON(uuid, message)
-		err = reportErr
-		if err != nil {
+		if frame.TaskID != nil || frame.Value != nil || frame.PingType != nil || frame.FinishedAt != nil {
+			err := errors.Join(common.ErrInvalidReport, errors.New("unexpected ping fields in report frame"))
 			logReportRejection("websocket", uuid, remoteIP, len(message), err)
-			message, closeCode, closeConnection := websocketReportRejection(err)
-			_ = conn.WriteJSON(gin.H{"status": "error", "message": message})
+			_ = conn.WriteJSON(gin.H{"status": "error", "message": "Invalid report"})
+			return processMessageResult{keepOpen: true, malformed: true}
+		}
+		if frame.Error != "" {
+			err := errors.Join(common.ErrInvalidReport, errors.New("agent reported collection failure"))
+			logReportRejection("websocket", uuid, remoteIP, len(message), err)
+			_ = conn.WriteJSON(gin.H{"status": "error", "message": "Invalid report"})
+			return processMessageResult{keepOpen: true, malformed: true}
+		}
+		report, reportErr := IngestDecodedClientReport(uuid, frame.Report, int64(len(message)))
+		if reportErr != nil {
+			logReportRejection("websocket", uuid, remoteIP, len(message), reportErr)
+			msg, closeCode, closeConnection := websocketReportRejection(reportErr)
+			_ = conn.WriteJSON(gin.H{"status": "error", "message": msg})
 			if closeConnection {
 				_ = conn.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(closeCode, "report quota exceeded"))
-				return false
+				return processMessageResult{keepOpen: false, malformed: true}
 			}
-			return true
+			return processMessageResult{keepOpen: true, malformed: true}
 		}
 		ws.SetLatestReport(uuid, &report)
+		return processMessageResult{
+			keepOpen:          true,
+			malformed:         false,
+			hasHeartbeat:      report.HeartbeatInterval > 0,
+			heartbeatInterval: report.HeartbeatInterval,
+		}
 	case "ping_result":
-		var reqBody struct {
-			PingTaskID uint      `json:"task_id"`
-			PingResult int       `json:"value"`
-			PingType   string    `json:"ping_type"`
-			FinishedAt time.Time `json:"finished_at"`
+		if frame.TaskID == nil || *frame.TaskID == 0 || frame.Value == nil {
+			_ = conn.WriteJSON(gin.H{"status": "error", "message": "Invalid ping result format"})
+			return processMessageResult{keepOpen: true, malformed: true}
 		}
-		err = json.Unmarshal(message, &reqBody)
-		if err != nil {
-			conn.WriteJSON(gin.H{"status": "error", "message": "Invalid ping result format"})
-			return true
+		finishedAt := time.Now()
+		if frame.FinishedAt != nil && !frame.FinishedAt.IsZero() {
+			finishedAt = *frame.FinishedAt
 		}
-		// FinishedAt 的「未来时间戳 clamp」已下沉到 tasks.SavePingRecord（review-P2 #41），
-		// HTTP/WS 两条路径共用一份逻辑，此处不再重复 clamp。
+		// FinishedAt 的「未来时间戳 clamp」已下沉到 tasks.SavePingRecordAsync（review-P2 #41 / review-2026-12-10）。
 		pingResult := models.PingRecord{
 			Client: uuid,
-			TaskId: reqBody.PingTaskID,
-			Value:  reqBody.PingResult,
-			Time:   models.FromTime(reqBody.FinishedAt),
+			TaskId: *frame.TaskID,
+			Value:  *frame.Value,
+			Time:   models.FromTime(finishedAt),
 		}
-		if err := tasks.SavePingRecord(pingResult); err != nil {
-			logutil.Warn("REPORT", "failed to save ping result", slog.String("client_uuid", uuid), slog.String("error", err.Error()))
-			return true
+		if err := savePingRecordAsyncFn(pingResult); err != nil {
+			if errors.Is(err, tasks.ErrPingQueueFull) {
+				logPingQueueFullWarn("websocket", uuid)
+			} else {
+				logutil.Warn("REPORT", "failed to save ping result", slog.String("client_uuid", uuid), slog.String("error", err.Error()))
+				return processMessageResult{keepOpen: true, malformed: false}
+			}
 		}
-		if err := dmonitoring.RecordPingResult(reqBody.PingTaskID, uuid, reqBody.PingResult, time.Now()); err != nil {
+		if err := dmonitoring.RecordPingResult(*frame.TaskID, uuid, *frame.Value, time.Now()); err != nil {
 			logutil.Warn("REPORT", "failed to record ping incident", slog.String("client_uuid", uuid), slog.String("error", err.Error()))
 		}
+		return processMessageResult{keepOpen: true, malformed: false}
 	default:
 		logutil.Warn("REPORT", "received unknown report message type",
 			slog.String("client_uuid", uuid),
-			slog.String("message_type", msgType.Type),
+			slog.String("message_type", frame.Type),
 		)
-		conn.WriteJSON(gin.H{"status": "error", "message": "Unknown message type"})
+		_ = conn.WriteJSON(gin.H{"status": "error", "message": "Unknown message type"})
+		return processMessageResult{keepOpen: true, malformed: true}
 	}
-	return true
 }
 
 func websocketReportRejection(err error) (message string, closeCode int, closeConnection bool) {

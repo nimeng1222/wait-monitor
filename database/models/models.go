@@ -9,7 +9,7 @@ import (
 // Client represents a registered client device
 type Client struct {
 	UUID             string    `json:"uuid,omitempty" gorm:"type:varchar(36);primaryKey"`
-	Token            string    `json:"token,omitempty" gorm:"type:varchar(255);unique;not null"`
+	Token            string    `json:"-" gorm:"type:varchar(255);unique;not null"` // review-2026-12-10: never serialize agent token digest in JSON
 	Name             string    `json:"name" gorm:"type:varchar(100)"`
 	CpuName          string    `json:"cpu_name" gorm:"type:varchar(100)"`
 	Virtualization   string    `json:"virtualization" gorm:"type:varchar(50)"`
@@ -48,10 +48,10 @@ type Client struct {
 type User struct {
 	UUID      string    `json:"uuid,omitempty" gorm:"type:varchar(36);primaryKey"`
 	Username  string    `json:"username" gorm:"type:varchar(50);unique;not null"`
-	Passwd    string    `json:"passwd,omitempty" gorm:"type:varchar(255);not null"` // Hashed password
-	SSOType   string    `json:"sso_type" gorm:"type:varchar(20)"`                   // e.g., "github", "google"
-	SSOID     string    `json:"sso_id" gorm:"type:varchar(100)"`                    // OAuth provider's user ID
-	TwoFactor string    `json:"two_factor,omitempty" gorm:"type:varchar(255)"`      // 2FA secret
+	Passwd    string    `json:"-" gorm:"type:varchar(255);not null"`           // Hashed password; review-2026-12-10: never serialize
+	SSOType   string    `json:"sso_type" gorm:"type:varchar(20)"`              // e.g., "github", "google"
+	SSOID     string    `json:"sso_id" gorm:"type:varchar(100)"`               // OAuth provider's user ID
+	TwoFactor string    `json:"-" gorm:"type:varchar(255)"`                    // 2FA secret; review-2026-12-10: never serialize
 	Sessions  []Session `json:"sessions,omitempty" gorm:"foreignKey:UUID;references:UUID;constraint:OnDelete:CASCADE,OnUpdate:CASCADE"`
 	CreatedAt LocalTime `json:"created_at"`
 	UpdatedAt LocalTime `json:"updated_at"`
@@ -59,7 +59,7 @@ type User struct {
 
 // Session manages user sessions
 type Session struct {
-	UUID            string    `json:"uuid" gorm:"type:varchar(36)"`
+	UUID            string    `json:"uuid" gorm:"type:varchar(36);index"` // review-2026-12-10: index for per-user session revocation
 	Session         string    `json:"session" gorm:"type:varchar(255);primaryKey;uniqueIndex:idx_sessions_session;not null"`
 	UserAgent       string    `json:"user_agent" gorm:"type:text"`
 	Ip              string    `json:"ip" gorm:"type:varchar(100)"`
@@ -67,13 +67,15 @@ type Session struct {
 	LatestOnline    LocalTime `json:"latest_online" gorm:"type:timestamp"`
 	LatestUserAgent string    `json:"latest_user_agent" gorm:"type:text"`
 	LatestIp        string    `json:"latest_ip" gorm:"type:varchar(100)"`
-	Expires         LocalTime `json:"expires" gorm:"not null"`
+	Expires         LocalTime `json:"expires" gorm:"not null;index"` // review-2026-12-10: index for expired session pruning
 	CreatedAt       LocalTime `json:"created_at"`
 }
 
 // Record logs client metrics over time
 type Record struct {
-	Client    string    `json:"client" gorm:"type:varchar(36);index;index:,composite:client_time,priority:1"`
+	// review-2026-12-10: removed redundant single-column index on client;
+	// composite index (client, time) already covers client prefix queries.
+	Client    string    `json:"client" gorm:"type:varchar(36);index:,composite:client_time,priority:1"`
 	Time      LocalTime `json:"time" gorm:"index;index:,composite:client_time,priority:2"`
 	Cpu       float32   `json:"cpu" gorm:"type:decimal(5,2)"` // e.g., 75.50%
 	Gpu       float32   `json:"gpu" gorm:"type:decimal(5,2)"`
@@ -119,11 +121,18 @@ type GPURecord struct {
 type StringArray []string
 
 func (sa *StringArray) Scan(value interface{}) error {
-	bytes, ok := value.([]byte)
-	if !ok {
-		return fmt.Errorf("failed to scan StringArray: value is not []byte")
+	// review-2026-12-10: accept both []byte and string from SQLite drivers.
+	switch v := value.(type) {
+	case nil:
+		*sa = nil
+		return nil
+	case []byte:
+		return json.Unmarshal(v, sa)
+	case string:
+		return json.Unmarshal([]byte(v), sa)
+	default:
+		return fmt.Errorf("failed to scan StringArray: unsupported type %T", value)
 	}
-	return json.Unmarshal(bytes, sa)
 }
 
 func (sa StringArray) Value() (driver.Value, error) {

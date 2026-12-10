@@ -7,16 +7,27 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/wait/wait/api"
 	"github.com/wait/wait/cmd/flags"
+	"github.com/wait/wait/database/auditlog"
 	"github.com/wait/wait/database/dbcore"
+	"github.com/wait/wait/utils/ratelimit"
 	"github.com/wait/wait/utils/secretstore"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
+)
+
+var (
+	// review-2026-12-10 M-M7: serialize heavy SQLite VACUUM INTO + ZIP backups
+	// globally and rate-limit per IP so backup downloads cannot exhaust disk/CPU.
+	downloadBackupMu      sync.Mutex
+	downloadBackupLimiter = ratelimit.New(ratelimit.WithMaxBurst(4), ratelimit.WithWindow(time.Minute))
 )
 
 // copyFile 复制单个文件到目标路径（会确保父目录存在）
@@ -190,14 +201,15 @@ func sanitizeBackupDatabase(destDBPath string, sanitizedExport bool) error {
 		return err
 	}
 	type redaction struct{ table, column, expression string }
-	// message_sender_providers.addition、oidc_providers.addition 与 open_ai_relays.api_key_ciphertext
-	// 一样，两种导出一律清空：这里装的是 secretstore 密文（历史上甚至是明文
-	// 凭据），都不该离开服务器。恢复备份后需在后台重新填写 provider 凭据。
-	// review-2026-11-30 P2-5
+	// review-2026-11-30 P2-5 / review-2026-12-10 M-M7 (Option 2A):
+	// Always clear secretstore-encrypted provider credentials AND users.two_factor
+	// in both recoverable backups and sanitized exports so neither leaks 2FA secrets
+	// and cross-host restores never lock admins out.
 	rules := []redaction{
 		{"open_ai_relays", "api_key_ciphertext", "''"},
 		{"message_sender_providers", "addition", "'{}'"},
 		{"oidc_providers", "addition", "'{}'"},
+		{"users", "two_factor", "''"},
 	}
 	if sanitizedExport {
 		rules = append(rules,
@@ -205,7 +217,6 @@ func sanitizeBackupDatabase(destDBPath string, sanitizedExport bool) error {
 			redaction{"users", "passwd", "'!'"},
 			redaction{"users", "sso_id", "''"},
 			redaction{"users", "sso_type", "''"},
-			redaction{"users", "two_factor", "''"},
 		)
 	}
 	if err := sanitizerDB.Transaction(func(tx *gorm.DB) error {
@@ -214,11 +225,16 @@ func sanitizeBackupDatabase(destDBPath string, sanitizedExport bool) error {
 				return err
 			}
 		}
-		// review-2026-11-30 P2-5: clear audit/operational logs from sanitized exports
-		// so client IPs and operational metadata do not leak externally.
-		if sanitizedExport && tx.Migrator().HasTable("logs") {
-			if err := tx.Exec("DELETE FROM logs").Error; err != nil {
-				return err
+		// review-2026-11-30 P2-5 / review-2026-12-10 M-M7: clear audit logs,
+		// clipboards, tasks, and task_results from sanitized exports so operational
+		// scripts/outputs/IPs never leak externally.
+		if sanitizedExport {
+			for _, table := range []string{"logs", "clipboards", "tasks", "task_results"} {
+				if tx.Migrator().HasTable(table) {
+					if err := tx.Exec("DELETE FROM " + table).Error; err != nil {
+						return fmt.Errorf("clear %s: %w", table, err)
+					}
+				}
 			}
 		}
 		for _, rule := range rules {
@@ -259,14 +275,111 @@ func DownloadSanitizedExport(c *gin.Context) {
 	downloadBackup(c, true)
 }
 
+func buildBackupZipFile(stagingDir, destZipPath string) error {
+	f, err := os.OpenFile(destZipPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	zipWriter := zip.NewWriter(f)
+
+	walkErr := filepath.Walk(stagingDir, func(p string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(stagingDir, p)
+		if err != nil {
+			return err
+		}
+		if rel == "." {
+			return nil
+		}
+		zipPath := filepath.ToSlash(rel)
+		if info.IsDir() {
+			_, err := zipWriter.CreateHeader(&zip.FileHeader{
+				Name:     zipPath + "/",
+				Method:   zip.Deflate,
+				Modified: info.ModTime(),
+			})
+			return err
+		}
+		src, err := os.Open(p)
+		if err != nil {
+			return err
+		}
+		defer src.Close()
+		w, err := zipWriter.CreateHeader(&zip.FileHeader{
+			Name:     zipPath,
+			Method:   zip.Deflate,
+			Modified: info.ModTime(),
+		})
+		if err != nil {
+			return err
+		}
+		_, err = io.Copy(w, src)
+		return err
+	})
+	if walkErr != nil {
+		_ = zipWriter.Close()
+		_ = f.Close()
+		return walkErr
+	}
+
+	// 追加备份标记文件（放在 zip 根目录）
+	markupContent := "此文件为 wait 备份标记文件，请勿删除。\nThis is a wait backup markup file, please do not delete.\n\n备份时间 / Backup Time: " + time.Now().Format(time.RFC3339)
+	markupWriter, err := zipWriter.CreateHeader(&zip.FileHeader{
+		Name:     "wait-backup-markup",
+		Method:   zip.Deflate,
+		Modified: time.Now(),
+	})
+	if err != nil {
+		_ = zipWriter.Close()
+		_ = f.Close()
+		return err
+	}
+	if _, err = markupWriter.Write([]byte(markupContent)); err != nil {
+		_ = zipWriter.Close()
+		_ = f.Close()
+		return err
+	}
+
+	if err := zipWriter.Close(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
+}
+
 func downloadBackup(c *gin.Context, sanitizedExport bool) {
-	// 1) 创建临时目录
-	tempDir, err := os.MkdirTemp("", "wait-backup-*")
+	// review-2026-12-10 M-M7: per-IP rate limit + global single-flight lock + audit log.
+	if allowed, retryAfter := downloadBackupLimiter.Allow(c.ClientIP()); !allowed {
+		seconds := int((retryAfter + time.Second - 1) / time.Second)
+		if seconds < 1 {
+			seconds = 1
+		}
+		c.Header("Retry-After", strconv.Itoa(seconds))
+		api.RespondError(c, http.StatusTooManyRequests, "Too many backup download requests; please try again later")
+		return
+	}
+	if !downloadBackupMu.TryLock() {
+		api.RespondError(c, http.StatusTooManyRequests, "Another backup export is already in progress")
+		return
+	}
+	defer downloadBackupMu.Unlock()
+
+	// 1) 创建临时目录（staging 放收集内容，archive.zip 放完整归档，确保出错不会破坏已开始的 HTTP 响应）
+	workDir, err := os.MkdirTemp("", "wait-backup-*")
 	if err != nil {
 		api.RespondErrorInternal(c, http.StatusInternalServerError, "Failed to prepare backup directory", err)
 		return
 	}
-	defer os.RemoveAll(tempDir)
+	defer os.RemoveAll(workDir)
+	_ = os.Chmod(workDir, 0o700)
+
+	tempDir := filepath.Join(workDir, "staging")
+	if err := os.MkdirAll(tempDir, 0o700); err != nil {
+		api.RespondErrorInternal(c, http.StatusInternalServerError, "Failed to prepare backup staging directory", err)
+		return
+	}
 
 	// 2) 复制 ./data 下允许备份的资产到临时目录
 	if err := copyDataToTempExcludingDB(tempDir); err != nil {
@@ -305,75 +418,39 @@ func downloadBackup(c *gin.Context, sanitizedExport bool) {
 		api.RespondError(c, 422, err.Error())
 		return
 	}
-	// 4) 开始写出 ZIP（以临时目录为根）
+
+	// 4) 先在 tempDir 外同工作目录构建完整 0o600 ZIP 文件，再统一流式输出，
+	//    避免中途失败向已开始的 application/zip 响应追加 JSON 错误体。review-2026-12-10 M-M7
 	prefix := "backup"
 	if sanitizedExport {
 		prefix = "sanitized-export"
 	}
-	backupFileName := fmt.Sprintf("%s-%d.zip", prefix, time.Now().UnixMicro())
-	c.Writer.Header().Set("Content-Type", "application/zip")
-	c.Writer.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"%s\"", backupFileName))
-	c.Writer.Header().Set("X-Wait-Backup-Kind", prefix)
-
-	zipWriter := zip.NewWriter(c.Writer)
-	defer zipWriter.Close()
-
-	// 写入临时目录里的内容
-	err = filepath.Walk(tempDir, func(p string, info os.FileInfo, err error) error {
-		if err != nil {
-			return err
-		}
-		rel, err := filepath.Rel(tempDir, p)
-		if err != nil {
-			return err
-		}
-		if rel == "." {
-			return nil
-		}
-		// zip 内路径统一正斜杠
-		zipPath := filepath.ToSlash(rel)
-		if info.IsDir() {
-			_, err := zipWriter.CreateHeader(&zip.FileHeader{
-				Name:     zipPath + "/",
-				Method:   zip.Deflate,
-				Modified: info.ModTime(),
-			})
-			return err
-		}
-		f, err := os.Open(p)
-		if err != nil {
-			return err
-		}
-		defer f.Close()
-		w, err := zipWriter.CreateHeader(&zip.FileHeader{
-			Name:     zipPath,
-			Method:   zip.Deflate,
-			Modified: info.ModTime(),
-		})
-		if err != nil {
-			return err
-		}
-		_, err = io.Copy(w, f)
-		return err
-	})
-	if err != nil {
+	zipPath := filepath.Join(workDir, prefix+".zip")
+	if err := buildBackupZipFile(tempDir, zipPath); err != nil {
 		api.RespondErrorInternal(c, http.StatusInternalServerError, "Failed to archive backup contents", err)
 		return
 	}
 
-	// 5) 追加备份标记文件（放在 zip 根目录）
-	markupContent := "此文件为 wait 备份标记文件，请勿删除。\nThis is a wait backup markup file, please do not delete.\n\n备份时间 / Backup Time: " + time.Now().Format(time.RFC3339)
-	markupWriter, err := zipWriter.CreateHeader(&zip.FileHeader{
-		Name:     "wait-backup-markup",
-		Method:   zip.Deflate,
-		Modified: time.Now(),
-	})
+	zipFile, err := os.Open(zipPath)
 	if err != nil {
-		api.RespondErrorInternal(c, http.StatusInternalServerError, "Failed to create backup markup file", err)
+		api.RespondErrorInternal(c, http.StatusInternalServerError, "Failed to open backup archive", err)
 		return
 	}
-	if _, err = markupWriter.Write([]byte(markupContent)); err != nil {
-		api.RespondErrorInternal(c, http.StatusInternalServerError, "Failed to write backup markup file", err)
+	defer zipFile.Close()
+
+	zipStat, err := zipFile.Stat()
+	if err != nil {
+		api.RespondErrorInternal(c, http.StatusInternalServerError, "Failed to stat backup archive", err)
 		return
 	}
+
+	auditlog.Log(c.ClientIP(), api.RequesterUUIDFromContext(c), fmt.Sprintf("downloaded %s (%d bytes)", prefix, zipStat.Size()), "info")
+
+	backupFileName := fmt.Sprintf("%s-%d.zip", prefix, time.Now().UnixMicro())
+	c.Writer.Header().Set("Content-Type", "application/zip")
+	c.Writer.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"%s\"", backupFileName))
+	c.Writer.Header().Set("X-Wait-Backup-Kind", prefix)
+	c.Writer.Header().Set("Content-Length", strconv.FormatInt(zipStat.Size(), 10))
+	c.Status(http.StatusOK)
+	_, _ = io.Copy(c.Writer, zipFile)
 }

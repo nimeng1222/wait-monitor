@@ -145,3 +145,37 @@ func TestCheckOriginRejectsEmptyHostAndEnforcesSchemeMatch(t *testing.T) {
 		t.Fatal("expected trusted loopback proxy https Origin to match")
 	}
 }
+
+// review-2026-12-10: verify ws/origin shares the exact proxytrust policy with utils/gin.go:
+// RFC1918 private peers are NOT trusted unless listed in WAIT_TRUSTED_PROXIES, and
+// multi-hop X-Forwarded-Proto headers are parsed consistently.
+func TestCheckOriginUnifiedProxyTrustPolicy(t *testing.T) {
+	t.Setenv("WAIT_TRUST_PROXY_HEADERS", "")
+	t.Setenv("WAIT_TRUSTED_PROXIES", "")
+
+	// Arbitrary RFC1918 peer must NOT be trusted by default.
+	reqRFC1918 := httptest.NewRequest("GET", "http://wait.local/ws", nil)
+	reqRFC1918.Host = "wait.local"
+	reqRFC1918.RemoteAddr = "10.0.0.9:5555"
+	reqRFC1918.Header.Set("X-Forwarded-Proto", "https, http")
+	reqRFC1918.Header.Set("Origin", "https://wait.local")
+	if CheckOriginWithCORS(reqRFC1918, false) {
+		t.Fatal("expected RFC1918 peer not to be trusted by default")
+	}
+
+	// Empty RemoteAddr must fail closed.
+	reqEmptyRemote := httptest.NewRequest("GET", "http://wait.local/ws", nil)
+	reqEmptyRemote.Host = "wait.local"
+	reqEmptyRemote.RemoteAddr = ""
+	reqEmptyRemote.Header.Set("X-Forwarded-Proto", "https")
+	reqEmptyRemote.Header.Set("Origin", "https://wait.local")
+	if CheckOriginWithCORS(reqEmptyRemote, false) {
+		t.Fatal("expected empty RemoteAddr not to trust forwarded proto")
+	}
+
+	// Explicitly trusting the RFC1918 CIDR allows multi-hop X-Forwarded-Proto: https, http.
+	t.Setenv("WAIT_TRUSTED_PROXIES", "10.0.0.0/24")
+	if !CheckOriginWithCORS(reqRFC1918, false) {
+		t.Fatal("expected peer in WAIT_TRUSTED_PROXIES to trust multi-hop X-Forwarded-Proto")
+	}
+}

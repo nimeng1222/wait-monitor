@@ -17,7 +17,29 @@ import (
 	"github.com/wait/wait/utils/httpguard"
 )
 
-const maxResponseBodyBytes = 10 * 1024 * 1024 // 10 MB
+const (
+	maxResponseBodyBytes    = 10 * 1024 * 1024 // 10 MB
+	maxJSRequestBodyBytes   = 1 << 20          // 1 MiB
+	maxJSRequestHeaders     = 64
+	maxJSRequestHeaderBytes = 16 << 10 // 16 KiB
+)
+
+func validateJSRequestBounds(body string, headers map[string]string) error {
+	if len(body) > maxJSRequestBodyBytes {
+		return fmt.Errorf("request body exceeds limit of %d bytes", maxJSRequestBodyBytes)
+	}
+	if len(headers) > maxJSRequestHeaders {
+		return fmt.Errorf("request header count exceeds limit of %d", maxJSRequestHeaders)
+	}
+	totalHeaderBytes := 0
+	for k, v := range headers {
+		totalHeaderBytes += len(k) + len(v)
+		if totalHeaderBytes > maxJSRequestHeaderBytes {
+			return fmt.Errorf("request headers exceed limit of %d bytes", maxJSRequestHeaderBytes)
+		}
+	}
+	return nil
+}
 
 var lookupHost = net.LookupHost
 
@@ -122,6 +144,12 @@ func (j *JavaScriptSender) createFetchFunction() func(goja.FunctionCall) goja.Va
 		method := options["method"].(string)
 		requestBody := options["body"].(string)
 		headers := options["headers"].(map[string]string)
+
+		// review-2026-12-10: bound request body and header sizes before spawning goroutine.
+		if err := validateJSRequestBounds(requestBody, headers); err != nil {
+			_ = reject(vm.ToValue("fetch blocked: " + err.Error()))
+			return vm.ToValue(promise)
+		}
 
 		// review-2026-11-30 P1-2: bound concurrent async operations and tie HTTP
 		// requests to the active execution context so they cancel on timeout.
@@ -289,6 +317,9 @@ func (j *JavaScriptSender) createXHRConstructor() func(goja.ConstructorCall) *go
 			}
 			ctx := j.currentExecContext()
 			performRequest := func(reqCtx context.Context) xhrResult {
+				if err := validateJSRequestBounds(requestBodyCopy, requestHeaders); err != nil {
+					return xhrResult{err: err}
+				}
 				if err := validateURL(requestURL); err != nil {
 					return xhrResult{err: err}
 				}
@@ -354,6 +385,13 @@ func (j *JavaScriptSender) createXHRConstructor() func(goja.ConstructorCall) *go
 					})
 				}()
 			} else {
+				// review-2026-12-10: acquire asyncSlots for synchronous XHR too.
+				slots := j.currentAsyncSlots()
+				if !tryAcquireAsyncSlot(slots) {
+					_ = applyResult(xhrResult{err: errors.New("too many concurrent async operations")})
+					return goja.Undefined()
+				}
+				defer releaseAsyncSlot(slots)
 				_ = applyResult(performRequest(ctx))
 			}
 

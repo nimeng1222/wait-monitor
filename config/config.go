@@ -141,18 +141,25 @@ func setCachedConfigValue(key string, value any) {
 		expiresAt: time.Now().Add(configCacheTTL),
 	}
 	configCacheMu.Unlock()
+	if key == ApiKeyKey || key == ApiKeyHashKey {
+		ResetAPIKeyCache()
+	}
 }
 
 func invalidateConfigCacheKey(key string) {
 	configCacheMu.Lock()
 	delete(configCache, key)
 	configCacheMu.Unlock()
+	if key == ApiKeyKey || key == ApiKeyHashKey {
+		ResetAPIKeyCache()
+	}
 }
 
 func clearConfigCache() {
 	configCacheMu.Lock()
 	clear(configCache)
 	configCacheMu.Unlock()
+	ResetAPIKeyCache()
 }
 
 // Get 获取原始值 (反序列化为 interface{})
