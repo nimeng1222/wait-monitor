@@ -802,16 +802,6 @@ func downloadThemeToTempZip(rawURL, prefix string) (string, error) {
 	return tempPath, nil
 }
 
-// downloadThemeFromURL retained for compatibility; delegates to streaming downloadThemeToTempZip.
-func downloadThemeFromURL(rawURL string) ([]byte, error) {
-	tempPath, err := downloadThemeToTempZip(rawURL, "downloaded_theme-")
-	if err != nil {
-		return nil, err
-	}
-	defer os.Remove(tempPath)
-	return os.ReadFile(tempPath)
-}
-
 // getGitHubReleaseDownloadURL 从GitHub API获取最新release的下载链接
 func getGitHubReleaseDownloadURL(owner, repo string) (string, error) {
 	// review-2026-11-30 P2-2: strictly validate GitHub owner/repo path segments to prevent path injection.

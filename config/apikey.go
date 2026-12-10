@@ -205,10 +205,6 @@ func APIKeyMatchesCurrent(candidate string) (bool, error) {
 	return len(legacy) >= 12 && subtle.ConstantTimeCompare([]byte(legacy), []byte(candidate)) == 1, nil
 }
 
-func currentAPIKeyValues() (map[string]string, error) {
-	return readAPIKeyValues(db)
-}
-
 func readAPIKeyValues(database *gorm.DB) (map[string]string, error) {
 	if database == nil {
 		return nil, fmt.Errorf("API key configuration unavailable")

@@ -168,37 +168,6 @@ func init() {
 	_ = os.MkdirAll("./data/theme", 0o700)
 }
 
-// isSafePath 验证路径是否在指定的基础目录内，防止路径穿透攻击
-func isSafePath(basePath, targetPath string) bool {
-	// 获取基础目录的绝对路径
-	absBase, err := filepath.Abs(basePath)
-	if err != nil {
-		return false
-	}
-
-	// 清理目标路径，移除 ../ 等
-	cleanTarget := filepath.Clean(targetPath)
-
-	// 拼接完整路径
-	fullPath := filepath.Join(absBase, cleanTarget)
-
-	// 获取绝对路径
-	absTarget, err := filepath.Abs(fullPath)
-	if err != nil {
-		return false
-	}
-
-	// 检查目标路径是否以基础路径开头
-	// 使用 filepath.Rel 更可靠地检查路径关系
-	rel, err := filepath.Rel(absBase, absTarget)
-	if err != nil {
-		return false
-	}
-
-	// 如果相对路径以 .. 开头，说明目标在基础目录之外
-	return !strings.HasPrefix(rel, "..") && rel != ".."
-}
-
 // Static 注册静态资源和 SPA 路由处理
 func Static(r *gin.RouterGroup, noRoute func(handlers ...gin.HandlerFunc)) {
 	// 初始化嵌入式文件系统，指向 defaultTheme 根目录

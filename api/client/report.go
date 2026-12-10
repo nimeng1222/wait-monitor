@@ -426,11 +426,6 @@ func decodeAgentWSFrame(message []byte) (agentWSWireFrame, error) {
 	return frame, nil
 }
 
-// processMessage keeps backwards-compatible boolean return for existing callers/tests.
-func processMessage(conn *ws.SafeConn, message []byte, uuid, remoteIP string) bool {
-	return processMessageDetailed(conn, message, uuid, remoteIP).keepOpen
-}
-
 func processMessageDetailed(conn *ws.SafeConn, message []byte, uuid, remoteIP string) processMessageResult {
 	frame, err := decodeAgentWSFrame(message)
 	if err != nil {
