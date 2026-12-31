@@ -110,6 +110,9 @@ func RegisterRoutes(r *gin.Engine) {
 			updateGroup.POST("/mmdb", update.UpdateMmdbGeoIP)
 			updateGroup.POST("/user", update.UpdateUser)
 			updateGroup.POST("/favicon", update.DeleteFavicon)
+			updateGroup.GET("/system", update.GetSystemUpdateStatus)
+			updateGroup.GET("/system/check", update.CheckSystemUpdate)
+			updateGroup.POST("/system/upgrade", update.UpgradeSystem)
 		}
 		adminAuthrized.PUT("/update/favicon", api.LimitAdminRequestBodyWithDeadline(5<<20, time.Minute), update.UploadFavicon)
 

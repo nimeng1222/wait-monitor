@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"time"
 
@@ -17,17 +18,19 @@ import (
 	"github.com/wait/wait/database/tasks"
 	"github.com/wait/wait/database/trafficstate"
 	"github.com/wait/wait/utils/cloudflared"
+	"github.com/wait/wait/utils/systemupdate"
 	"github.com/wait/wait/ws"
 )
 
 var (
-	closeWSGoingAwayFn   = ws.CloseAllGoingAway
-	stopPingWriterFn     = tasks.StopPingRecordWriter
-	flushClientReportsFn = api.SaveClientReportToDB
-	flushTrafficStateFn  = trafficstate.FlushDirty
-	runDBOptimizeFn      = dbcore.RunOptimize
-	checkpointWALFn      = records.CheckpointWALTruncate
-	closeDBFn            = dbcore.CloseDB
+	closeWSGoingAwayFn      = ws.CloseAllGoingAway
+	stopPingWriterFn        = tasks.StopPingRecordWriter
+	flushClientReportsFn    = api.SaveClientReportToDB
+	flushTrafficStateFn     = trafficstate.FlushDirty
+	runDBOptimizeFn         = dbcore.RunOptimize
+	checkpointWALFn         = records.CheckpointWALTruncate
+	closeDBFn               = dbcore.CloseDB
+	confirmRunningUpgradeFn = systemupdate.ConfirmRunningUpgrade
 )
 
 const (
@@ -54,13 +57,23 @@ func listenAndServe(r *gin.Engine, stopCtx context.Context, stop context.CancelF
 	srv := newHTTPServer(flags.Listen, r)
 	log.Printf("Starting server on %s ...", flags.Listen)
 
+	ln, err := net.Listen("tcp", flags.Listen)
+	if err != nil {
+		OnFatal(err)
+		stop()
+		return fmt.Errorf("listen: %w", err)
+	}
+
 	serverErrCh := make(chan error, 1)
 	go func() {
-		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
 			OnFatal(err)
 			serverErrCh <- err
 		}
 	}()
+	// Listener is bound: a staged self-upgrade has been successfully started.
+	// Clear its pending marker so the next restart does not roll it back.
+	confirmRunningUpgradeFn()
 
 	select {
 	case err := <-serverErrCh:

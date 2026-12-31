@@ -238,6 +238,7 @@ func isHighRiskAPIKeyRoute(method, rawPath string) bool {
 			"/api/admin/theme",
 			"/api/admin/update/user",
 			"/api/admin/update/favicon",
+			"/api/admin/update/system/upgrade",
 			"/api/admin/2fa",
 			"/api/admin/oauth2",
 			"/api/admin/session":
@@ -266,15 +267,15 @@ func isHighRiskAPIKeyRoute(method, rawPath string) bool {
 // "/api/public/incidents/summary" so private-site mode protects incident summaries
 // and future "/api/public/*" subpaths cannot accidentally bypass private_site=true.
 var publicExactPaths = map[string]struct{}{
-	"/ping":                  {},
-	"/api/public":            {},
-	"/api/login":             {},
-	"/api/me":                {},
-	"/api/oauth":             {},
-	"/api/oauth_callback":    {},
-	"/api/oauth/2fa":         {},
-	"/api/oauth/2fa/cancel":  {},
-	"/api/version":           {},
+	"/ping":                 {},
+	"/api/public":           {},
+	"/api/login":            {},
+	"/api/me":               {},
+	"/api/oauth":            {},
+	"/api/oauth_callback":   {},
+	"/api/oauth/2fa":        {},
+	"/api/oauth/2fa/cancel": {},
+	"/api/version":          {},
 }
 
 var publicPaths = []string{

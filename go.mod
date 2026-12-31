@@ -13,6 +13,7 @@ go 1.26.0
 toolchain go1.26.12
 
 require (
+	github.com/blang/semver v3.5.1+incompatible
 	github.com/coreos/go-oidc/v3 v3.15.0
 	github.com/dop251/goja v0.0.0-20251008123653-cf18d89f3cf6
 	github.com/gin-gonic/gin v1.10.0
