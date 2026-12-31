@@ -4,9 +4,28 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"gorm.io/gorm"
 )
+
+// waitForConfigSubscribers waits for async config event subscribers to finish.
+// StoreAPIKey publishes a config event whose subscriber resets the API key
+// cache asynchronously; without waiting, that reset can land after the first
+// ValidateAPIKey call and cause an extra DB query (observed as 2 instead of 1).
+func waitForConfigSubscribers(t *testing.T) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		subscriberWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for config subscribers")
+	}
+}
 
 // review-2026-12-10: verify API key & auto-discovery key strength validators,
 // configured status helpers, and thread-safe api_key_hash caching + invalidation.
@@ -61,6 +80,7 @@ func TestAPIKeyStrengthConfiguredAndCache(t *testing.T) {
 	}
 
 	// Count DB queries across repeated ValidateAPIKey calls: should hit cache after first lookup.
+	waitForConfigSubscribers(t)
 	ResetAPIKeyCache()
 	var queryCount atomic.Int64
 	cbName := "count_apikey_selects_review_20261210"

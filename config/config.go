@@ -795,6 +795,9 @@ type ConfigSubscriber func(event ConfigEvent)
 var (
 	subscribersMu sync.RWMutex
 	subscribers   []ConfigSubscriber
+	// subscriberWG tracks in-flight subscriber goroutines so callers (tests)
+	// can wait for async side effects, e.g. API key cache invalidation.
+	subscriberWG sync.WaitGroup
 )
 
 // Subscribe registers a subscriber for all config events.
@@ -811,7 +814,9 @@ func publishEvent(oldVal, newVal map[string]any) {
 	for _, sub := range subscribers {
 		event := ConfigEvent{Old: oldVal, New: newVal}
 		fn := sub
+		subscriberWG.Add(1)
 		go func() {
+			defer subscriberWG.Done()
 			defer func() {
 				if r := recover(); r != nil {
 					slog.Error("config subscriber panicked", "error", r)
